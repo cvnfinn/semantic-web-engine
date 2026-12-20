@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/cvnfinn/semantic-web-engine/security/advisories/new
+    about: Privately report prompt-injection bypasses, policy escapes, or auth issues.
+  - name: Architecture & Servo Roadmap
+    url: https://github.com/cvnfinn/semantic-web-engine/blob/main/docs/ARCHITECTURE.md
+    about: Read the dual-backend architecture and Phase 2B Servo design contract.

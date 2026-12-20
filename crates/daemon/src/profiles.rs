@@ -1,0 +1,140 @@
+use action_policy::SafetyPolicy;
+use semantic_ir::LoadingMode;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProfileData {
+    pub name: String,
+    #[serde(default)]
+    pub cookies: HashMap<String, Vec<StoredCookie>>,
+    #[serde(default)]
+    pub site_loading_modes: HashMap<String, LoadingMode>,
+    #[serde(default)]
+    pub safety_policy: SafetyPolicy,
+}
+
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    #[error("invalid profile name `{0}`: must be 1..=64 ASCII alphanumeric, `-`, or `_` chars")]
+    InvalidName(String),
+    #[error("profile I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("profile JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Manages named persistent login/preference profiles on disk (while ephemeral tabs stay in RAM).
+#[derive(Debug, Clone)]
+pub struct ProfileStore {
+    root_dir: PathBuf,
+}
+
+impl ProfileStore {
+    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+        }
+    }
+
+    pub fn validate_name(name: &str) -> Result<(), ProfileError> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(ProfileError::InvalidName(name.to_string()));
+        }
+        Ok(())
+    }
+
+    fn path_for(&self, name: &str) -> Result<PathBuf, ProfileError> {
+        Self::validate_name(name)?;
+        Ok(self.root_dir.join("profiles").join(format!("{name}.json")))
+    }
+
+    pub fn load_or_create(&self, name: &str) -> Result<ProfileData, ProfileError> {
+        let path = self.path_for(name)?;
+        if path.exists() {
+            let text = std::fs::read_to_string(&path)?;
+            let mut data: ProfileData = serde_json::from_str(&text)?;
+            data.name = name.to_string();
+            Ok(data)
+        } else {
+            Ok(ProfileData {
+                name: name.to_string(),
+                ..Default::default()
+            })
+        }
+    }
+
+    pub fn save(&self, data: &ProfileData) -> Result<(), ProfileError> {
+        let path = self.path_for(&data.name)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(data)?;
+        std::fs::write(&path, json)?;
+        Ok(())
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_and_persists_valid_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(tmp.path());
+
+        assert!(matches!(
+            store.load_or_create("../escape"),
+            Err(ProfileError::InvalidName(_))
+        ));
+        assert!(matches!(
+            store.load_or_create(""),
+            Err(ProfileError::InvalidName(_))
+        ));
+
+        let mut p = store.load_or_create("work-profile").unwrap();
+        p.site_loading_modes
+            .insert("bank.example".into(), LoadingMode::Full);
+        p.cookies.insert(
+            "bank.example".into(),
+            vec![StoredCookie {
+                name: "sid".into(),
+                value: "opaque-session".into(),
+                domain: "bank.example".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+            }],
+        );
+        store.save(&p).unwrap();
+
+        let loaded = store.load_or_create("work-profile").unwrap();
+        assert_eq!(
+            loaded.site_loading_modes.get("bank.example"),
+            Some(&LoadingMode::Full)
+        );
+        assert_eq!(loaded.cookies.get("bank.example").unwrap().len(), 1);
+    }
+}

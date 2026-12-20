@@ -1,0 +1,36 @@
+{
+  "name": "@semantic-web-engine/mcp",
+  "version": "0.1.0",
+  "description": "Zero-compile npx launcher for the Zero-Overhead Semantic Web Engine MCP browser server (native zero-JS Chromium CDP + interactive takeover)",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cvnfinn/semantic-web-engine.git",
+    "directory": "packages/mcp-launcher"
+  },
+  "homepage": "https://github.com/cvnfinn/semantic-web-engine#readme",
+  "bugs": {
+    "url": "https://github.com/cvnfinn/semantic-web-engine/issues"
+  },
+  "type": "module",
+  "bin": {
+    "swe-mcp": "./bin/swe-mcp.mjs",
+    "semantic-web-engine-mcp": "./bin/swe-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser",
+    "ai-agent",
+    "semantic-web-engine",
+    "cdp",
+    "chromium"
+  ]
+}

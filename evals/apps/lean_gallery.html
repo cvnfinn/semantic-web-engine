@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Catalog Gallery — Smart Lean Loader &amp; Surgical Peek</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #fff; color: #0f172a; }
+    .grid { display: grid; grid-template-columns: repeat(4, 160px); gap: 16px; }
+    .card { border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; }
+    .card img { width: 120px; height: 90px; display: block; border: 1px solid #e2e8f0; }
+  </style>
+</head>
+<body>
+  <h1>Specialty Coffee Gear Catalog</h1>
+  <p>12 high-resolution product cards (deferred under Lean mode until surgical peek).</p>
+  <div class="grid" id="gallery"></div>
+  <script>
+    const names = [
+      'Precision Grinder', 'Gooseneck Kettle', 'Ceramic Dripper', 'Espresso Tamper',
+      'Scale Pro', 'Milk Pitcher', 'Vacuum Canister', 'Portafilter 58mm',
+      'Tasting Cup Set', 'Dosing Funnel', 'WDT Needle Tool', 'Knock Box Mini'
+    ];
+    const g = document.getElementById('gallery');
+    names.forEach((name, idx) => {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `<img src="/img/product-${idx + 1}.png" alt="${name}" width="120" height="90" /><div><strong>${name}</strong></div><div>$${29 + idx * 10}</div>`;
+      g.appendChild(card);
+    });
+  </script>
+</body>
+</html>

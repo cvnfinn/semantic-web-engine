@@ -1,0 +1,194 @@
+"""Thin Python client for the Zero-Overhead Semantic Web Engine daemon.
+
+Supports both Layer 2 compact text shorthand and Layer 1 `SWE1` framed
+Canonical Binary IR without requiring external dependencies.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+WIRE_MAGIC = b"SWE1"
+HEADER_FMT = ">4sBBI"
+HEADER_LEN = 10
+
+
+@dataclass
+class SweBinaryFrame:
+    kind: int
+    flags: int
+    payload_len: int
+    payload: bytes
+    decoded: Optional[Any] = None
+
+
+def parse_swe1_header(data: bytes) -> SweBinaryFrame:
+    """Parse a length-prefixed `SWE1` Canonical Binary IR frame."""
+    if len(data) < HEADER_LEN:
+        raise ValueError(f"incomplete SWE1 header: got {len(data)} bytes")
+    magic, kind, flags, payload_len = struct.unpack(HEADER_FMT, data[:HEADER_LEN])
+    if magic != WIRE_MAGIC:
+        raise ValueError(f"invalid SWE1 magic: {magic!r}")
+    if len(data) < HEADER_LEN + payload_len:
+        raise ValueError(
+            f"truncated SWE1 payload: expected {payload_len}, got {len(data) - HEADER_LEN}"
+        )
+    payload = data[HEADER_LEN : HEADER_LEN + payload_len]
+    decoded = None
+    try:
+        import msgpack  # type: ignore
+
+        decoded = msgpack.unpackb(payload, raw=False)
+    except ImportError:
+        pass
+    return SweBinaryFrame(
+        kind=kind,
+        flags=flags,
+        payload_len=payload_len,
+        payload=payload,
+        decoded=decoded,
+    )
+
+
+class SweClient:
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:7331",
+        timeout_s: float = 15.0,
+        auth_token: Optional[str] = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+        self.auth_token = auth_token
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        expect_bytes: bool = False,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers: Dict[str, str] = {}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            raw = resp.read()
+            if expect_bytes:
+                return raw
+            if not raw:
+                return None
+            return json.loads(raw.decode("utf-8"))
+
+    def health(self) -> Dict[str, Any]:
+        return self._req("GET", "/health")
+
+    def open_tab(
+        self,
+        url: Optional[str] = None,
+        html: Optional[str] = None,
+        profile: Optional[str] = None,
+        loading_mode: Optional[str] = None,
+        alerts_subscribed: bool = False,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"alerts_subscribed": alerts_subscribed}
+        if url is not None:
+            payload["url"] = url
+        if html is not None:
+            payload["html"] = html
+        if profile is not None:
+            payload["profile"] = profile
+        if loading_mode is not None:
+            payload["loading_mode"] = loading_mode
+        return self._req("POST", "/tabs", payload)
+
+    def list_tabs(self) -> List[Dict[str, Any]]:
+        return self._req("GET", "/tabs")
+
+    def close_tab(self, tab_id: str) -> None:
+        self._req("DELETE", f"/tabs/{urllib.parse.quote(tab_id, safe='')}")
+
+    def hibernate_tab(self, tab_id: str) -> Dict[str, Any]:
+        return self._req("POST", f"/tabs/{urllib.parse.quote(tab_id, safe='')}/hibernate", {})
+
+    def snapshot(self, tab_id: str) -> Dict[str, Any]:
+        return self._req("GET", f"/tabs/{urllib.parse.quote(tab_id, safe='')}/snapshot")
+
+    def snapshot_binary(self, tab_id: str) -> SweBinaryFrame:
+        raw = self._req(
+            "GET",
+            f"/tabs/{urllib.parse.quote(tab_id, safe='')}/snapshot?format=binary",
+            expect_bytes=True,
+        )
+        return parse_swe1_header(raw)
+
+    def navigate(self, tab_id: str, url: str) -> Dict[str, Any]:
+        return self._req(
+            "POST",
+            f"/tabs/{urllib.parse.quote(tab_id, safe='')}/navigate",
+            {"url": url},
+        )
+
+    def act(
+        self,
+        tab_id: str,
+        batch: List[Dict[str, Any]],
+        approval_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"batch": batch}
+        if approval_token is not None:
+            body["approval_token"] = approval_token
+        return self._req("POST", f"/tabs/{urllib.parse.quote(tab_id, safe='')}/act", body)
+
+    def peek(self, tab_id: str, handle: int, max_dim: int = 192) -> bytes:
+        return self._req(
+            "GET",
+            f"/tabs/{urllib.parse.quote(tab_id, safe='')}/peek/{handle}?max_dim={max_dim}",
+            expect_bytes=True,
+        )
+
+    def start_takeover(self, tab_id: str) -> Dict[str, Any]:
+        return self._req("POST", f"/tabs/{urllib.parse.quote(tab_id, safe='')}/takeover", {})
+
+    def render_takeover_html(self, token: str) -> str:
+        raw = self._req(
+            "GET",
+            f"/takeover/{urllib.parse.quote(token, safe='')}",
+            expect_bytes=True,
+        )
+        return raw.decode("utf-8")
+
+    def handback_takeover(self, token: str) -> str:
+        raw = self._req(
+            "POST",
+            f"/takeover/{urllib.parse.quote(token, safe='')}/handback",
+            expect_bytes=True,
+        )
+        return raw.decode("utf-8")
+
+    def set_site_loading_mode(self, tab_id: str, host_or_url: str, mode: str) -> None:
+        self._req(
+            "POST",
+            f"/tabs/{urllib.parse.quote(tab_id, safe='')}/loading_mode",
+            {"host_or_url": host_or_url, "mode": mode},
+        )
+
+    def configure_policy(self, tab_id: str, policy: Dict[str, Any]) -> None:
+        self._req("POST", f"/tabs/{urllib.parse.quote(tab_id, safe='')}/policy", policy)
+
+    def approve_policy(self, tab_id: str, token: str) -> Dict[str, Any]:
+        return self._req(
+            "POST",
+            f"/tabs/{urllib.parse.quote(tab_id, safe='')}/policy/approve",
+            {"token": token},
+        )

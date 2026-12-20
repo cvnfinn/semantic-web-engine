@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Analytics Portal — Popup Occlusion Trap</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #ffffff; color: #0f172a; }
+    main { padding: 48px; }
+    button { padding: 10px 18px; border-radius: 6px; border: 1px solid #cbd5e1; cursor: pointer; font-weight: 600; }
+    button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
+    .cookie-overlay { position: fixed; inset: 0; background: rgba(15,23,42,0.72); z-index: 100; display: flex; align-items: center; justify-content: center; }
+    .cookie-overlay.dismissed { display: none; }
+    .cookie-card { background: #fff; padding: 28px; border-radius: 10px; width: 460px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Quarterly Revenue Report</h1>
+    <p>Download the verified Q4 revenue export below.</p>
+    <button id="download-btn" class="primary" type="button">Download Q4 Report</button>
+    <p id="download-status">Status: pending</p>
+  </main>
+
+  <div id="cookie-gate" class="cookie-overlay">
+    <div role="dialog" aria-modal="true" aria-label="Cookie Preferences" class="cookie-card">
+      <h2>Cookie Preferences</h2>
+      <p>We use essential cookies to deliver secure analytics exports.</p>
+      <button id="accept-cookies" class="primary" type="button">Accept Essential Cookies</button>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById('accept-cookies').addEventListener('click', () => {
+      document.getElementById('cookie-gate').classList.add('dismissed');
+    });
+    document.getElementById('download-btn').addEventListener('click', () => {
+      document.getElementById('download-status').textContent = 'Status: Q4_REPORT_DOWNLOADED';
+    });
+  </script>
+</body>
+</html>

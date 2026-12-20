@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Embedded Checkout — Shadow DOM &amp; Iframe</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #fff; color: #0f172a; }
+    iframe { border: 1px solid #cbd5e1; border-radius: 6px; margin-top: 16px; display: block; }
+  </style>
+</head>
+<body>
+  <h1>Modular Component Checkout</h1>
+  <div id="shadow-host"></div>
+  <p id="shadow-status">Shadow state: idle</p>
+  <iframe title="Payment Frame" src="/iframe_child.html" width="420" height="120"></iframe>
+  <script>
+    const host = document.getElementById('shadow-host');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <div style="padding:12px;border:1px solid #94a3b8;border-radius:6px;">
+        <strong>Shadow Coupon Widget</strong><br/>
+        <input id="coupon-in" type="text" placeholder="Promo code" style="margin-top:8px;padding:6px;" />
+        <button id="apply-coupon" type="button" style="padding:6px 12px;">Apply Promo</button>
+      </div>
+    `;
+    root.getElementById('apply-coupon').addEventListener('click', () => {
+      const code = root.getElementById('coupon-in').value.trim();
+      document.getElementById('shadow-status').textContent = `Shadow state: APPLIED_${code}`;
+    });
+  </script>
+</body>
+</html>

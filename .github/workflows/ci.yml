@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  rust-core-and-live-chrome:
+    name: Rust fmt, clippy, unit & live Chromium tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Ensure Chrome / Chromium is available for live CDP tests
+        run: |
+          found=""
+          for bin in google-chrome google-chrome-stable chromium; do
+            if command -v "$bin" >/dev/null 2>&1; then
+              if ver="$("$bin" --version 2>/dev/null)" && [ -n "$ver" ]; then
+                echo "Using preinstalled $bin ($ver)"
+                found="$bin"
+                break
+              fi
+            fi
+          done
+          if [ -z "$found" ]; then
+            echo "No working system Chrome/Chromium found; building swe and installing pinned chrome-headless-shell..."
+            cargo build --release --bin swe
+            ./target/release/swe setup --force --variant chrome-headless-shell
+          fi
+
+      - name: Run full Rust workspace tests (including live Chromium CDP & takeover WS)
+        env:
+          SWE_CHROME_NO_SANDBOX: "1"
+        run: cargo test --workspace --all-targets --all-features
+
+      - name: Build release binary
+        run: cargo build --release --bin swe
+
+      - name: Verify swe setup --check-only
+        run: ./target/release/swe setup --check-only
+
+      - name: Run Python SDK E2E tests
+        run: python3 sdks/python/test_sdk.py
+
+      - name: Setup Node.js for TS SDK & MCP launcher checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run TypeScript/JS SDK E2E tests & declaration typecheck
+        run: |
+          node sdks/typescript/test_sdk.mjs
+          npx --yes -p typescript tsc --noEmit --strict --allowJs --checkJs sdks/typescript/src/index.d.ts
+
+      - name: Verify npx MCP launcher
+        run: |
+          node --check packages/mcp-launcher/bin/swe-mcp.mjs
+          node packages/mcp-launcher/bin/swe-mcp.mjs --print-bin
+
+  deterministic-local-eval:
+    name: Head-to-Head Local Eval (SWE vs Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release swe
+        run: cargo build --release --bin swe
+
+      - name: Install Python Playwright + Chromium
+        run: |
+          python3 -m pip install --upgrade playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run deterministic local head-to-head eval pack
+        env:
+          SWE_CHROME_NO_SANDBOX: "1"
+        run: |
+          ./target/release/swe setup --variant chrome-headless-shell
+          python3 evals/run_eval.py --mode deterministic --category local
+
+  docker-build-check:
+    name: Docker image build check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

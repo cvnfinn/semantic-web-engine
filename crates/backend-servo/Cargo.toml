@@ -1,0 +1,15 @@
+[package]
+name = "backend-servo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Enable in Phase 2 when linking against the paint-free Servo fork workspace.
+servo-native = []
+
+[dependencies]
+semantic-ir.workspace = true
+backend-trait.workspace = true

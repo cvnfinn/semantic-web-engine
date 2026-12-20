@@ -1,0 +1,33 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "swe"
+path = "src/main.rs"
+
+[dependencies]
+semantic-ir.workspace = true
+backend-trait.workspace = true
+extractor.workspace = true
+diff-engine.workspace = true
+shorthand.workspace = true
+action-policy.workspace = true
+backend-harness.workspace = true
+backend-chromium.workspace = true
+backend-servo.workspace = true
+daemon.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tiktoken-rs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

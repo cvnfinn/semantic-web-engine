@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a new capability, shorthand improvement, or Phase 2B Servo idea
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe the workflow, website pattern, or agent limitation you ran into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this behave in the shorthand DSL, Binary IR, daemon, MCP tools, or SDKs?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or token/performance tradeoffs
+      description: Any alternative designs or token-budget considerations.
+    validations:
+      required: false

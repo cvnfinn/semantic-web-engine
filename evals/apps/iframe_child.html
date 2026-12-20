@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Embedded Payment Frame</title></head>
+<body style="font-family:system-ui,sans-serif;margin:0;padding:12px;background:#f8fafc;">
+  <div><strong>Embedded Tokenized Card Frame</strong></div>
+  <button id="verify-card" type="button" style="margin-top:8px;padding:6px 12px;">Verify Card Ending 4242</button>
+  <span id="frame-status" style="margin-left:8px;">unverified</span>
+  <script>
+    document.getElementById('verify-card').addEventListener('click', () => {
+      document.getElementById('frame-status').textContent = 'CARD_VERIFIED_4242';
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+[package]
+name = "backend-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+semantic-ir.workspace = true
+backend-trait.workspace = true
+html5ever.workspace = true
+markup5ever_rcdom.workspace = true
+taffy.workspace = true
+png.workspace = true
+url.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+extractor.workspace = true
+shorthand.workspace = true
+diff-engine.workspace = true
+action-policy.workspace = true

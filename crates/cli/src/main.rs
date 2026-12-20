@@ -1,0 +1,591 @@
+mod bench;
+
+use backend_chromium::{
+    discover_browser, discovery::default_browsers_dir, install_chrome_for_testing, BackendMode,
+    Config as ChromiumConfig, Pool as ChromiumPool, RouterBackend, SetupVariant,
+};
+use backend_harness::{fixtures, HarnessBackend};
+use backend_trait::{EngineBackend, LeanLoaderPolicy};
+use clap::{Parser, Subcommand, ValueEnum};
+use daemon::{
+    build_router, run_mcp_stdio, serve_http, serve_unix_socket, spawn_idle_throttler, DaemonState,
+    McpServer, TabManager,
+};
+use diff_engine::{compute_semantic_diff, DiffConfig};
+use extractor::SemanticExtractor;
+use semantic_ir::{
+    wire::{encode_frame, WireMessage},
+    LoadingMode,
+};
+use shorthand::{CompactGridEncoder, ShorthandEncoder};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tiktoken_rs::o200k_base;
+
+#[derive(Parser)]
+#[command(
+    name = "swe",
+    version,
+    about = "Zero-Overhead Semantic Web Engine CLI, MCP Server, Daemon & Benchmark Runner"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum, Debug)]
+enum BackendChoice {
+    Auto,
+    Chromium,
+    Harness,
+    Servo,
+}
+
+impl From<BackendChoice> for BackendMode {
+    fn from(value: BackendChoice) -> Self {
+        match value {
+            BackendChoice::Auto => BackendMode::Auto,
+            BackendChoice::Chromium => BackendMode::Chromium,
+            BackendChoice::Harness => BackendMode::Harness,
+            BackendChoice::Servo => BackendMode::Servo,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Detect local Chrome/Chromium/Brave or install pinned Chrome-for-Testing for servers/CI.
+    Setup {
+        /// Download pinned Chrome-for-Testing even if a local system browser is already installed.
+        #[arg(long)]
+        force: bool,
+        /// Only detect and print browser availability without downloading anything.
+        #[arg(long)]
+        check_only: bool,
+        /// Chrome-for-Testing variant (`chrome-headless-shell` or `chrome`).
+        #[arg(long, default_value = "chrome-headless-shell")]
+        variant: String,
+        /// Optional custom data directory for managed browser installs (`<data_dir>/browsers`).
+        /// Omit to install into the user cache directory so all `swe` invocations find it automatically.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Inspect a live https:// URL, fixture:// URL, or local HTML file and print compact semantic shorthand & diagnostics.
+    Inspect {
+        target: String,
+        #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
+        backend: BackendChoice,
+        #[arg(long, default_value_t = 1280.0)]
+        width: f32,
+        #[arg(long, default_value_t = 800.0)]
+        height: f32,
+        /// Attach to an existing Chrome/Chromium DevTools endpoint (`http://127.0.0.1:9222` or `ws://...`; falls back to SWE_CDP_URL).
+        #[arg(long)]
+        cdp_url: Option<String>,
+        /// Explicit path to Chrome/Chromium/Brave executable (falls back to SWE_CHROME_PATH).
+        #[arg(long)]
+        chrome_path: Option<PathBuf>,
+        #[arg(long, default_value = ".swe-data")]
+        data_dir: PathBuf,
+        /// Load all images/fonts/media (LoadingMode::Full) instead of default Smart Lean Loader.
+        #[arg(long)]
+        full: bool,
+    },
+    /// List built-in real-world benchmark & test fixtures.
+    Fixtures,
+    /// Compute a compact semantic diff between two local HTML files (or fixture:// URLs).
+    Diff { before: String, after: String },
+    /// Run the background multi-tab HTTP/WebSocket/Unix daemon & interactive Live Takeover server.
+    Daemon {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 7331)]
+        port: u16,
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
+        #[arg(long, default_value = ".swe-data")]
+        data_dir: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        max_tabs: usize,
+        /// Backend routing mode (`auto` routes fixture:// -> harness, http(s):// -> live Chromium).
+        #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
+        backend: BackendChoice,
+        /// Attach to an already-running browser over CDP instead of spawning a managed Chromium (falls back to SWE_CDP_URL).
+        #[arg(long)]
+        cdp_url: Option<String>,
+        /// Explicit path to Chrome/Chromium/Brave executable (falls back to SWE_CHROME_PATH).
+        #[arg(long)]
+        chrome_path: Option<PathBuf>,
+        /// Launch Chrome with a visible desktop window (useful for local debugging).
+        #[arg(long)]
+        headed: bool,
+        /// Optional bearer token for remote HTTP/WebSocket auth (falls back to SWE_AUTH_TOKEN env var).
+        #[arg(long)]
+        auth_token: Option<String>,
+        /// Auto-throttle unsubscribed idle background tabs after this many seconds (0 disables).
+        #[arg(long, default_value_t = 30)]
+        idle_throttle_secs: u64,
+    },
+    /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+    Mcp {
+        #[arg(long, default_value = ".swe-data")]
+        data_dir: PathBuf,
+        #[arg(long, default_value_t = 100)]
+        max_tabs: usize,
+        /// Backend routing mode (`auto` routes fixture:// -> harness, http(s):// -> live Chromium).
+        #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
+        backend: BackendChoice,
+        /// Attach to an already-running browser over CDP instead of spawning a managed Chromium (falls back to SWE_CDP_URL).
+        #[arg(long)]
+        cdp_url: Option<String>,
+        /// Explicit path to Chrome/Chromium/Brave executable (falls back to SWE_CHROME_PATH).
+        #[arg(long)]
+        chrome_path: Option<PathBuf>,
+        /// Launch Chrome with a visible desktop window.
+        #[arg(long)]
+        headed: bool,
+        /// External takeover server base URL (if omitted, starts a local loopback takeover HTTP/WS server automatically).
+        #[arg(long)]
+        takeover_base_url: Option<String>,
+    },
+    /// Run the full BPE token, wire-byte, extraction latency, and 100-tab benchmark suite.
+    Bench {
+        #[arg(long, default_value_t = 100)]
+        iterations: usize,
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Count exact o200k_base BPE tokens from stdin (utility for eval & benchmark scripts).
+    CountTokens,
+}
+
+fn build_chromium_config(
+    cdp_url: Option<String>,
+    chrome_path: Option<PathBuf>,
+    data_dir: PathBuf,
+    headed: bool,
+    width: u32,
+    height: u32,
+) -> ChromiumConfig {
+    let mut cfg = ChromiumConfig {
+        data_dir,
+        headless: !headed,
+        viewport_width: width.max(320),
+        viewport_height: height.max(240),
+        ..Default::default()
+    };
+    if cdp_url.is_some() {
+        cfg.cdp_url = cdp_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if chrome_path.is_some() {
+        cfg.chrome_path = chrome_path;
+    }
+    cfg
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+
+    // Always log strictly to stderr so `swe mcp` stdout stays 100% pure JSON-RPC.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    match cli.command {
+        Commands::Setup {
+            force,
+            check_only,
+            variant,
+            data_dir,
+        } => {
+            if !force {
+                if let Some(detected) = discover_browser(None, data_dir.as_deref()) {
+                    println!(
+                        "Detected Chromium browser ({:?}): {}",
+                        detected.source,
+                        detected.path.display()
+                    );
+                    if let Some(v) = detected.version {
+                        println!("Version: {v}");
+                    }
+                    if check_only {
+                        println!("Status: ready (zero download needed)");
+                        return;
+                    }
+                    println!(
+                        "Already ready for live browsing! Pass `--force` to download pinned Chrome-for-Testing anyway."
+                    );
+                    return;
+                }
+            }
+
+            if check_only {
+                eprintln!(
+                    "No local Chrome/Chromium/Brave detected. Run `swe setup` to install pinned Chrome-for-Testing."
+                );
+                std::process::exit(1);
+            }
+
+            let parsed_variant = match variant.as_str() {
+                "chrome-headless-shell" => SetupVariant::ChromeHeadlessShell,
+                "chrome" => SetupVariant::Chrome,
+                other => {
+                    eprintln!(
+                        "error: unknown variant `{other}` (expected `chrome-headless-shell` or `chrome`)"
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let browsers_dir = default_browsers_dir(data_dir.as_deref());
+            eprintln!(
+                "Installing pinned Chrome-for-Testing ({}) into {}...",
+                parsed_variant.as_str(),
+                browsers_dir.display()
+            );
+            match install_chrome_for_testing(&browsers_dir, parsed_variant, force).await {
+                Ok(res) => {
+                    println!(
+                        "{}: {} {} ({})",
+                        if res.already_installed {
+                            "Already installed"
+                        } else {
+                            "Installed"
+                        },
+                        res.variant,
+                        res.version,
+                        res.platform
+                    );
+                    println!("Executable: {}", res.executable_path.display());
+                }
+                Err(e) => {
+                    eprintln!("setup failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Fixtures => {
+            println!("Built-in Semantic Web Engine fixtures:\n");
+            for f in fixtures::ALL_FIXTURES {
+                println!("  {:<36} {} — {}", f.url, f.name, f.description);
+            }
+        }
+        Commands::Inspect {
+            target,
+            backend,
+            width,
+            height,
+            cdp_url,
+            chrome_path,
+            data_dir,
+            full,
+        } => {
+            let mut lean_policy = LeanLoaderPolicy::default();
+            if full {
+                lean_policy.default_mode = LoadingMode::Full;
+            }
+            let chromium_cfg = build_chromium_config(
+                cdp_url,
+                chrome_path,
+                data_dir,
+                false,
+                width.round() as u32,
+                height.round() as u32,
+            );
+            let pool = Arc::new(ChromiumPool::new(chromium_cfg));
+
+            let is_local_file = std::path::Path::new(&target).exists();
+            let initial_url = if is_local_file {
+                None
+            } else {
+                Some(target.as_str())
+            };
+
+            let mut engine: Box<dyn EngineBackend> =
+                match RouterBackend::new(backend.into(), pool, None, lean_policy, initial_url) {
+                    Ok(r) => Box::new(r),
+                    Err(e) => {
+                        eprintln!("backend init error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+
+            if is_local_file {
+                let canon = std::fs::canonicalize(&target).unwrap();
+                let html = std::fs::read_to_string(&canon).unwrap_or_else(|e| {
+                    eprintln!("failed to read `{target}`: {e}");
+                    std::process::exit(1);
+                });
+                let url = format!("file://{}", canon.display());
+                if let Err(e) = engine.load_html(&url, &html) {
+                    eprintln!("load error: {e}");
+                    std::process::exit(1);
+                }
+            } else if let Err(e) = engine.navigate(&target) {
+                eprintln!("navigation error: {e}");
+                std::process::exit(1);
+            }
+
+            let t0 = Instant::now();
+            let raw = match engine.layout_frame() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("layout extraction error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let mut extractor = SemanticExtractor::default();
+            let frame = extractor.extract(&raw, 1);
+            let encoder = CompactGridEncoder::default();
+            let text = encoder.encode_frame(&frame);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let bin_len = encode_frame(&WireMessage::Snapshot(frame.clone()))
+                .unwrap()
+                .len();
+            let bpe = o200k_base().unwrap();
+            let short_tok = bpe.encode_with_special_tokens(&text).len();
+            let raw_html = engine.current_html().unwrap_or_default();
+            let raw_tok = if raw_html.is_empty() {
+                0
+            } else {
+                bpe.encode_with_special_tokens(&raw_html).len()
+            };
+
+            println!("{text}\n");
+            println!("--- diagnostics ---");
+            println!("backend:          {}", engine.backend_name());
+            println!("layout+extract:   {elapsed_ms:.2} ms");
+            println!(
+                "nodes emitted:    {} (from {} layout boxes)",
+                frame.nodes.len(),
+                raw.boxes.len()
+            );
+            println!("binary IR wire:   {bin_len} bytes");
+            if raw_tok > 0 {
+                println!(
+                    "o200k tokens:     {short_tok} (vs {raw_tok} raw HTML -> -{:.1}%)",
+                    (1.0 - short_tok as f64 / raw_tok as f64) * 100.0
+                );
+            } else {
+                println!("o200k tokens:     {short_tok}");
+            }
+            println!(
+                "hygiene stripped: hidden={}, zero_op={}, tiny={}, camo={}, offscreen={}, clipped={}, invis_chars={}, occluded={}",
+                frame.hygiene.stripped_hidden,
+                frame.hygiene.stripped_zero_opacity,
+                frame.hygiene.stripped_tiny_font,
+                frame.hygiene.stripped_camouflaged,
+                frame.hygiene.stripped_offscreen_trap,
+                frame.hygiene.stripped_clipped,
+                frame.hygiene.sanitized_invisible_chars,
+                frame.hygiene.occluded_nodes
+            );
+            println!(
+                "lean loader:      mode={:?}, trackers_blocked={}, images_deferred={}, media_skipped={}, est_bytes_saved={}",
+                raw.loading_mode,
+                raw.network_stats.trackers_blocked,
+                raw.network_stats.images_deferred,
+                raw.network_stats.media_skipped,
+                raw.network_stats.estimated_bytes_saved
+            );
+        }
+        Commands::Diff { before, after } => {
+            let mut backend = HarnessBackend::default();
+            let mut extractor = SemanticExtractor::default();
+            let encoder = CompactGridEncoder::default();
+
+            let load = |b: &mut HarnessBackend, target: &str| {
+                if std::path::Path::new(target).exists() {
+                    let canon = std::fs::canonicalize(target).map_err(|e| {
+                        backend_trait::BackendError::NavigationFailed {
+                            url: target.to_string(),
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    let html = std::fs::read_to_string(&canon).map_err(|e| {
+                        backend_trait::BackendError::NavigationFailed {
+                            url: target.to_string(),
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    b.load_html(&format!("file://{}", canon.display()), &html)
+                } else {
+                    b.navigate(target)
+                }
+            };
+
+            if let Err(e) = load(&mut backend, &before) {
+                eprintln!("before load error: {e}");
+                std::process::exit(1);
+            }
+            let r1 = backend.layout_frame().unwrap();
+            let f1 = extractor.extract(&r1, 1);
+
+            if let Err(e) = load(&mut backend, &after) {
+                eprintln!("after load error: {e}");
+                std::process::exit(1);
+            }
+            let r2 = backend.layout_frame().unwrap();
+            let f2 = extractor.extract(&r2, 2);
+
+            let diff = compute_semantic_diff(&f1, &f2, 0, None, &DiffConfig::default());
+            println!("{}", encoder.encode_diff(&diff));
+        }
+        Commands::Daemon {
+            host,
+            port,
+            unix_socket,
+            data_dir,
+            max_tabs,
+            backend,
+            cdp_url,
+            chrome_path,
+            headed,
+            auth_token,
+            idle_throttle_secs,
+        } => {
+            let resolved_token = auth_token
+                .or_else(|| std::env::var("SWE_AUTH_TOKEN").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let auth_label = if resolved_token.is_some() {
+                "bearer"
+            } else {
+                "none"
+            };
+            let chromium_cfg =
+                build_chromium_config(cdp_url, chrome_path, data_dir.clone(), headed, 1280, 800);
+            let tabs = Arc::new(Mutex::new(TabManager::with_router(
+                data_dir,
+                max_tabs,
+                backend.into(),
+                chromium_cfg,
+            )));
+            let base_url = if host.contains(':') && !host.starts_with('[') {
+                format!("http://[{host}]:{port}")
+            } else {
+                format!("http://{host}:{port}")
+            };
+            let state =
+                DaemonState::new(Arc::clone(&tabs), &base_url).with_auth_token(resolved_token);
+            let app = build_router(state);
+
+            let _throttler_handle = if idle_throttle_secs > 0 {
+                let threshold = std::time::Duration::from_secs(idle_throttle_secs);
+                let sweep = std::time::Duration::from_secs(idle_throttle_secs.clamp(1, 5));
+                Some(spawn_idle_throttler(Arc::clone(&tabs), threshold, sweep))
+            } else {
+                None
+            };
+
+            if let Some(sock) = unix_socket {
+                let tabs_unix = Arc::clone(&tabs);
+                let sock_display = sock.display().to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_unix_socket(&sock, tabs_unix).await {
+                        eprintln!("unix socket error: {e}");
+                    }
+                });
+                eprintln!("Unix IPC listening on {sock_display}");
+            }
+
+            let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+                .await
+                .expect("failed to bind TCP listener");
+            eprintln!(
+                "Semantic Web Engine daemon listening on {base_url} (backend={backend:?}, max_tabs={max_tabs}, auth={auth_label}, idle_throttle_secs={idle_throttle_secs})"
+            );
+            serve_http(listener, app)
+                .await
+                .expect("daemon server failed");
+        }
+        Commands::Mcp {
+            data_dir,
+            max_tabs,
+            backend,
+            cdp_url,
+            chrome_path,
+            headed,
+            takeover_base_url,
+        } => {
+            let chromium_cfg =
+                build_chromium_config(cdp_url, chrome_path, data_dir.clone(), headed, 1280, 800);
+            let tabs = Arc::new(Mutex::new(TabManager::with_router(
+                data_dir,
+                max_tabs,
+                backend.into(),
+                chromium_cfg,
+            )));
+
+            // If no external takeover server URL was supplied, bind a local loopback HTTP/WS
+            // server automatically so `takeover_start` returns a live interactive browser URL!
+            let effective_takeover_url = match takeover_base_url {
+                Some(url) => url,
+                None => match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                    Ok(listener) => {
+                        let addr = listener.local_addr().unwrap();
+                        let base = format!("http://{addr}");
+                        // Protect non-takeover daemon routes with a random ephemeral UUID bearer token
+                        // so only `/takeover/{token}` capability links and `/health` are reachable.
+                        let internal_token = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+                        let state = DaemonState::new(Arc::clone(&tabs), &base)
+                            .with_auth_token(Some(internal_token));
+                        let app = build_router(state);
+                        tokio::spawn(async move {
+                            let _ = serve_http(listener, app).await;
+                        });
+                        base
+                    }
+                    Err(_) => "http://127.0.0.1:7331".to_string(),
+                },
+            };
+
+            let mcp = McpServer::new(tabs, effective_takeover_url);
+            if let Err(e) = run_mcp_stdio(mcp).await {
+                eprintln!("mcp stdio error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Bench {
+            iterations,
+            markdown_out,
+            json_out,
+        } => {
+            let report = bench::run_benchmarks(iterations);
+            let md = bench::format_markdown_report(&report);
+            println!("{md}");
+            if let Some(p) = markdown_out {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&p, &md).expect("write markdown report");
+                eprintln!("Saved Markdown report to {}", p.display());
+            }
+            if let Some(p) = json_out {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let json = serde_json::to_string_pretty(&report).unwrap();
+                std::fs::write(&p, json).expect("write json report");
+                eprintln!("Saved JSON report to {}", p.display());
+            }
+        }
+        Commands::CountTokens => {
+            use std::io::Read;
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap_or(0);
+            let bpe = o200k_base().unwrap();
+            println!("{}", bpe.encode_with_special_tokens(&input).len());
+        }
+    }
+}

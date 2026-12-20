@@ -1,0 +1,7 @@
+target/
+.git/
+.swe-data/
+**/__pycache__/
+node_modules/
+evals/results.json
+*.sock

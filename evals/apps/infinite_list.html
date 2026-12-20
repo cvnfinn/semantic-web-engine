@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Fulfillment Queue — Infinite Scroll</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #fff; color: #0f172a; }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 14px 16px; border-bottom: 1px solid #e2e8f0; height: 54px; box-sizing: border-box; }
+    #picked { position: fixed; top: 12px; right: 20px; background: #0f172a; color: #fff; padding: 8px 14px; border-radius: 6px; z-index: 20; }
+  </style>
+</head>
+<body>
+  <div id="picked">Selected order: none</div>
+  <h1>Fulfillment Queue</h1>
+  <div id="list"></div>
+  <script>
+    const list = document.getElementById('list');
+    const picked = document.getElementById('picked');
+    let loaded = 0;
+
+    function appendBatch(count) {
+      for (let i = 0; i < count && loaded < 60; i++) {
+        loaded++;
+        const num = String(loaded).padStart(3, '0');
+        const label = loaded === 42 ? `Order #ORD-042 — Priority` : `Order #ORD-${num} — Standard`;
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.innerHTML = `<span>${label}</span><button type="button">Inspect ORD-${num}</button>`;
+        row.querySelector('button').addEventListener('click', () => {
+          picked.textContent = `Selected order: ORD-${num}`;
+        });
+        list.appendChild(row);
+      }
+    }
+    appendBatch(20);
+    window.addEventListener('scroll', () => {
+      if (window.scrollY + window.innerHeight >= document.body.scrollHeight - 250) {
+        appendBatch(25);
+      }
+    });
+  </script>
+</body>
+</html>

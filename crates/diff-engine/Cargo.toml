@@ -1,0 +1,9 @@
+[package]
+name = "diff-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+semantic-ir.workspace = true

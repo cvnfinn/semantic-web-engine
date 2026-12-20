@@ -1,0 +1,19 @@
+[package]
+name = "action-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+semantic-ir.workspace = true
+backend-trait.workspace = true
+extractor.workspace = true
+diff-engine.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

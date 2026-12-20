@@ -1,0 +1,1512 @@
+use crate::tab_manager::{
+    html_escape, ActResponse, DaemonError, DaemonSharedState, TabEvent, TabEventKind, TabManager,
+};
+use action_policy::{ActionOp, SafetyPolicy};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, Request, State,
+    },
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use backend_trait::TakeoverInputEvent;
+use futures_util::{SinkExt, StreamExt};
+use semantic_ir::{
+    wire::{encode_frame, WireError, WireMessage},
+    BatchSummary, LoadingMode, SemanticDiff,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::broadcast;
+
+static NEXT_WS_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+pub struct DaemonState {
+    pub tabs: Arc<Mutex<TabManager>>,
+    pub base_url: String,
+    pub events: broadcast::Sender<TabEvent>,
+    pub auth_token: Option<String>,
+    shared: DaemonSharedState,
+}
+
+impl DaemonState {
+    pub fn new(tabs: Arc<Mutex<TabManager>>, base_url: impl Into<String>) -> Self {
+        let (events, shared) = {
+            let mgr = lock_tabs(&tabs);
+            (mgr.event_sender(), mgr.shared_state())
+        };
+        Self {
+            tabs,
+            base_url: base_url.into(),
+            events,
+            auth_token: None,
+            shared,
+        }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self
+    }
+}
+
+/// Spawns a background tokio task that periodically auto-throttles idle unsubscribed tabs.
+pub fn spawn_idle_throttler(
+    tabs: Arc<Mutex<TabManager>>,
+    idle_threshold: Duration,
+    sweep_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let threshold_ms = idle_threshold.as_millis() as u64;
+    let interval_dur = sweep_interval.max(Duration::from_millis(10));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval_dur);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate t=0 tick.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let throttled = lock_tabs(&tabs).throttle_idle_tabs(threshold_ms, now);
+            if throttled > 0 {
+                tracing::debug!(throttled, "auto-throttled idle background tabs");
+            }
+        }
+    })
+}
+
+pub async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(listener, app).await
+}
+
+pub fn build_router(state: DaemonState) -> Router {
+    let public_routes = Router::new()
+        .route("/health", get(health))
+        .route("/takeover/{token}", get(render_takeover))
+        .route("/takeover/{token}/ws", get(takeover_ws_upgrade))
+        .route("/takeover/{token}/handback", post(handback_takeover));
+
+    let protected_routes = Router::new()
+        .route("/tabs", get(list_tabs).post(open_tab))
+        .route("/tabs/{id}", delete(close_tab))
+        .route("/tabs/{id}/hibernate", post(hibernate_tab))
+        .route("/tabs/{id}/snapshot", get(get_snapshot))
+        .route("/tabs/{id}/navigate", post(navigate_tab))
+        .route("/tabs/{id}/act", post(act_tab))
+        .route("/tabs/{id}/peek/{handle}", get(peek_tab))
+        .route("/tabs/{id}/loading_mode", post(set_loading_mode))
+        .route("/tabs/{id}/policy", post(configure_policy))
+        .route("/tabs/{id}/policy/approve", post(approve_policy))
+        .route("/tabs/{id}/takeover", post(start_takeover))
+        .route("/ws/{id}", get(ws_upgrade))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    public_routes.merge(protected_routes).with_state(state)
+}
+
+async fn require_bearer_auth(
+    State(state): State<DaemonState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(ref expected) = state.auth_token else {
+        return next.run(req).await;
+    };
+
+    let header_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_bearer_token);
+
+    let query_token = if header_token.is_none() && req.uri().path().starts_with("/ws/") {
+        req.uri().query().and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "token")
+                .map(|(_, v)| v.into_owned())
+        })
+    } else {
+        None
+    };
+
+    let provided = header_token.or(query_token.as_deref());
+    match provided {
+        Some(tok) if constant_time_eq(expected.as_bytes(), tok.as_bytes()) => next.run(req).await,
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({
+                "error": "unauthorized: valid bearer token required"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+fn extract_bearer_token(auth_header: &str) -> Option<&str> {
+    let (scheme, rest) = auth_header.trim().split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for (i, &x) in a.iter().enumerate() {
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as u64;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn lock_tabs(tabs: &Arc<Mutex<TabManager>>) -> std::sync::MutexGuard<'_, TabManager> {
+    tabs.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T, DaemonError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, DaemonError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| DaemonError::InvalidArgument(format!("worker task failed: {e}")))?
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    active_tabs: usize,
+    hibernated_tabs: usize,
+    max_tabs: usize,
+}
+
+async fn health(State(st): State<DaemonState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        active_tabs: st.shared.live_tabs.load(Ordering::SeqCst),
+        hibernated_tabs: st.shared.hibernated_tabs.load(Ordering::SeqCst),
+        max_tabs: st.shared.max_tabs,
+    })
+}
+
+async fn list_tabs(State(st): State<DaemonState>) -> impl IntoResponse {
+    let mgr = lock_tabs(&st.tabs);
+    Json(mgr.list_tabs())
+}
+
+#[derive(Deserialize)]
+struct OpenTabReq {
+    url: Option<String>,
+    html: Option<String>,
+    profile: Option<String>,
+    loading_mode: Option<LoadingMode>,
+    #[serde(default)]
+    alerts_subscribed: bool,
+}
+
+async fn open_tab(
+    State(st): State<DaemonState>,
+    Json(req): Json<OpenTabReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    let snap = run_blocking(move || {
+        TabManager::open_tab_concurrent(
+            &tabs,
+            req.url.as_deref(),
+            req.html.as_deref(),
+            req.profile.as_deref(),
+            req.loading_mode,
+            req.alerts_subscribed,
+        )
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(snap)))
+}
+
+async fn close_tab(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    run_blocking(move || TabManager::close_tab_concurrent(&tabs, &id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn hibernate_tab(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    let summary = run_blocking(move || TabManager::hibernate_tab_concurrent(&tabs, &id)).await?;
+    Ok(Json(summary))
+}
+
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    format: Option<String>,
+}
+
+async fn get_snapshot(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+    Query(q): Query<SnapshotQuery>,
+) -> Result<Response, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    if q.format.as_deref() == Some("binary") {
+        let bytes =
+            run_blocking(move || TabManager::snapshot_binary_concurrent(&tabs, &id)).await?;
+        return Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response());
+    }
+    if q.format.as_deref() == Some("text") {
+        let snap = run_blocking(move || TabManager::snapshot_concurrent(&tabs, &id)).await?;
+        return Ok((
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            snap.shorthand,
+        )
+            .into_response());
+    }
+    let snap = run_blocking(move || TabManager::snapshot_concurrent(&tabs, &id)).await?;
+    Ok(Json(snap).into_response())
+}
+
+#[derive(Deserialize)]
+struct NavigateReq {
+    url: String,
+}
+
+async fn navigate_tab(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(req): Json<NavigateReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    let snap =
+        run_blocking(move || TabManager::navigate_concurrent(&tabs, &id, &req.url, None)).await?;
+    Ok(Json(snap))
+}
+
+#[derive(Deserialize)]
+struct ActReq {
+    #[serde(default)]
+    batch: Vec<ActionOp>,
+    op: Option<ActionOp>,
+    approval_token: Option<String>,
+}
+
+async fn act_tab(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(req): Json<ActReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut ops = req.batch;
+    if let Some(single) = req.op {
+        ops.push(single);
+    }
+    let approval = req.approval_token;
+    let tabs = Arc::clone(&st.tabs);
+    let res = run_blocking(move || {
+        TabManager::act_concurrent(&tabs, &id, &ops, approval.as_deref(), None)
+    })
+    .await?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct PeekQuery {
+    max_dim: Option<u32>,
+}
+
+async fn peek_tab(
+    State(st): State<DaemonState>,
+    Path((id, handle)): Path<(String, u32)>,
+    Query(q): Query<PeekQuery>,
+) -> Result<Response, ApiError> {
+    let max_dim = q.max_dim.unwrap_or(192);
+    let tabs = Arc::clone(&st.tabs);
+    let peek =
+        run_blocking(move || TabManager::peek_concurrent(&tabs, &id, handle, max_dim)).await?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], peek.image_bytes).into_response())
+}
+
+#[derive(Deserialize)]
+struct LoadingModeReq {
+    host_or_url: String,
+    mode: LoadingMode,
+}
+
+async fn set_loading_mode(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(req): Json<LoadingModeReq>,
+) -> Result<StatusCode, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    run_blocking(move || {
+        TabManager::set_site_loading_mode_concurrent(&tabs, Some(&id), &req.host_or_url, req.mode)
+    })
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+async fn configure_policy(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(policy): Json<SafetyPolicy>,
+) -> Result<StatusCode, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    run_blocking(move || TabManager::configure_policy_concurrent(&tabs, &id, policy)).await?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct ApproveReq {
+    token: String,
+}
+
+async fn approve_policy(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    let approved =
+        run_blocking(move || TabManager::approve_policy_token_concurrent(&tabs, &id, &req.token))
+            .await?;
+    Ok(Json(serde_json::json!({ "approved": approved })))
+}
+
+async fn start_takeover(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let base_url = st.base_url.clone();
+    let tabs = Arc::clone(&st.tabs);
+    let tk =
+        run_blocking(move || TabManager::start_takeover_concurrent(&tabs, &id, &base_url)).await?;
+    Ok(Json(tk))
+}
+
+async fn render_takeover(
+    State(st): State<DaemonState>,
+    Path(token): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    let html =
+        run_blocking(move || TabManager::render_takeover_view_concurrent(&tabs, &token)).await?;
+    Ok(Html(html))
+}
+
+async fn handback_takeover(
+    State(st): State<DaemonState>,
+    Path(token): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    let tabs = Arc::clone(&st.tabs);
+    let tab_id =
+        run_blocking(move || TabManager::end_takeover_by_token_concurrent(&tabs, &token)).await?;
+    let safe_id = html_escape(&tab_id);
+    Ok(Html(format!(
+        "<!DOCTYPE html><html><body style='font-family:system-ui;padding:32px;'><h2>Handed back tab <code>{safe_id}</code> to agent</h2><p>Zero-paint lean mode restored. You may close this window.</p></body></html>"
+    )))
+}
+
+/// Interactive WebSocket endpoint at `/takeover/{token}/ws` streaming live CDP screencast frames
+/// and forwarding mouse/keyboard/wheel/navigation events into that single browser tab.
+async fn takeover_ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(st): State<DaemonState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let (tab_id, bridge) = st.shared.takeover_bridge_for_token(&token)?;
+    Ok(ws.on_upgrade(move |socket| handle_takeover_ws(socket, st, token, tab_id, bridge)))
+}
+
+async fn handle_takeover_ws(
+    socket: WebSocket,
+    state: DaemonState,
+    token: String,
+    tab_id: String,
+    bridge: Option<Arc<dyn backend_trait::TakeoverBridge>>,
+) {
+    let (mut sender, mut receiver) = socket.split();
+
+    let Some(bridge) = bridge else {
+        let _ = sender
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "error",
+                    "message": "active backend does not support interactive screencast streaming"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let (vw, vh) = bridge.viewport_size();
+    let tok_init = token.clone();
+    let tabs_init = Arc::clone(&state.tabs);
+    if let Ok(snap) = run_blocking(move || {
+        TabManager::snapshot_by_takeover_token_concurrent(&tabs_init, &tok_init)
+    })
+    .await
+    {
+        let _ = sender
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "init",
+                    "tab_id": tab_id,
+                    "url": snap.url,
+                    "version": snap.version,
+                    "width_px": vw,
+                    "height_px": vh,
+                    "shorthand": snap.shorthand,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+    }
+
+    if let Some(frame) = bridge.latest_frame() {
+        if sender
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "frame",
+                    "data_base64": frame.data_base64,
+                    "mime_type": frame.mime_type,
+                    "width_px": frame.width_px,
+                    "height_px": frame.height_px,
+                    "timestamp_ms": frame.timestamp_ms,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    let mut frame_rx = bridge.subscribe_frames();
+    let mut token_check = tokio::time::interval(Duration::from_millis(750));
+    token_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = token_check.tick() => {
+                if !state.shared.is_takeover_token_valid(&token) {
+                    let _ = sender.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+            frame_res = frame_rx.recv() => {
+                match frame_res {
+                    Ok(frame) => {
+                        if !state.shared.is_takeover_token_valid(&token) {
+                            let _ = sender.send(Message::Close(None)).await;
+                            break;
+                        }
+                        if sender
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "type": "frame",
+                                    "data_base64": frame.data_base64,
+                                    "mime_type": frame.mime_type,
+                                    "width_px": frame.width_px,
+                                    "height_px": frame.height_px,
+                                    "timestamp_ms": frame.timestamp_ms,
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            maybe_msg = receiver.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                match msg {
+                    Message::Close(_) => break,
+                    Message::Ping(p) => {
+                        if sender.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Text(text) => {
+                        if !state.shared.is_takeover_token_valid(&token) {
+                            let _ = sender.send(Message::Close(None)).await;
+                            break;
+                        }
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if val.get("type").and_then(|v| v.as_str()) == Some("refresh_semantic") {
+                            let tok_ref = token.clone();
+                            let tabs_ref = Arc::clone(&state.tabs);
+                            if let Ok(snap) = run_blocking(move || {
+                                TabManager::snapshot_by_takeover_token_concurrent(&tabs_ref, &tok_ref)
+                            })
+                            .await
+                            {
+                                let _ = sender
+                                    .send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "semantic",
+                                            "url": snap.url,
+                                            "version": snap.version,
+                                            "shorthand": snap.shorthand,
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                            continue;
+                        }
+                        if let Ok(input_ev) = serde_json::from_value::<TakeoverInputEvent>(val) {
+                            let send_res = if matches!(input_ev, TakeoverInputEvent::GoBack) {
+                                let b = Arc::clone(&bridge);
+                                tokio::task::spawn_blocking(move || b.send_input(input_ev))
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        Err(backend_trait::BackendError::Unavailable(e.to_string()))
+                                    })
+                            } else {
+                                bridge.send_input(input_ev)
+                            };
+                            if let Err(err) = send_res {
+                                let _ = sender
+                                    .send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "message": err.to_string()
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct WsQuery {
+    binary: Option<bool>,
+    subscribe: Option<bool>,
+    alerts: Option<bool>,
+}
+
+/// WebSocket stream supporting BOTH Layer 1 binary `SWE1` frames and Layer 2 compact text shorthand,
+/// plus live push fan-out for `diff` and `alert` events across concurrent HTTP/MCP/WS clients.
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+    Query(query): Query<WsQuery>,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, st, id, query))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMsg {
+    Snapshot {
+        #[serde(default)]
+        binary: bool,
+    },
+    Act {
+        batch: Vec<ActionOp>,
+        approval_token: Option<String>,
+        #[serde(default)]
+        binary: bool,
+    },
+    Navigate {
+        url: String,
+        #[serde(default)]
+        binary: bool,
+    },
+    Peek {
+        handle: u32,
+        max_dim: Option<u32>,
+    },
+    Subscribe {
+        #[serde(default = "default_true")]
+        enabled: bool,
+        #[serde(default)]
+        binary: Option<bool>,
+    },
+    Unsubscribe,
+}
+
+/// Encodes an `ActResponse` into a guaranteed valid `SWE1` binary frame so binary clients
+/// can never hang even when `act_res.diff` is `None`.
+pub(crate) fn encode_act_binary_response(act_res: &ActResponse) -> Result<Vec<u8>, WireError> {
+    if let Some(ref diff) = act_res.diff {
+        encode_frame(&WireMessage::Diff(diff.clone()))
+    } else if act_res.halt.is_some() || act_res.latest_frame.is_none() {
+        encode_frame(&WireMessage::Diff(SemanticDiff {
+            from_version: act_res.version,
+            to_version: act_res.version,
+            settled_ms: 0,
+            viewport: act_res
+                .latest_frame
+                .as_ref()
+                .map(|f| f.viewport)
+                .unwrap_or_default(),
+            batch: Some(BatchSummary {
+                completed: act_res.completed,
+                total: act_res.total,
+                halted_reason: act_res.halt.as_ref().map(|h| h.short_description()),
+            }),
+            ops: Vec::new(),
+            alerts: Vec::new(),
+            suppressed_noise_events: 0,
+        }))
+    } else {
+        encode_frame(&WireMessage::Snapshot(
+            act_res.latest_frame.clone().unwrap(),
+        ))
+    }
+}
+
+struct WsSubscriberGuard {
+    tabs: Arc<Mutex<TabManager>>,
+    tab_id: String,
+    active: bool,
+}
+
+impl WsSubscriberGuard {
+    fn from_registered(tabs: Arc<Mutex<TabManager>>, tab_id: String, active: bool) -> Self {
+        Self {
+            tabs,
+            tab_id,
+            active,
+        }
+    }
+
+    fn set_active(&mut self, next: bool) {
+        if self.active == next {
+            return;
+        }
+        let mut mgr = lock_tabs(&self.tabs);
+        if next {
+            mgr.register_ws_subscriber(&self.tab_id);
+        } else {
+            mgr.unregister_ws_subscriber(&self.tab_id);
+        }
+        self.active = next;
+    }
+}
+
+impl Drop for WsSubscriberGuard {
+    fn drop(&mut self) {
+        if self.active {
+            lock_tabs(&self.tabs).unregister_ws_subscriber(&self.tab_id);
+        }
+    }
+}
+
+async fn send_tab_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ev: &TabEvent,
+    stream_binary: bool,
+) -> bool {
+    let msg = match &ev.kind {
+        TabEventKind::Diff {
+            diff,
+            diff_shorthand,
+            completed,
+            total,
+            halt,
+            version,
+        } => {
+            if stream_binary {
+                match encode_frame(&WireMessage::Diff(diff.clone())) {
+                    Ok(bin) => Message::Binary(bin.into()),
+                    Err(e) => Message::Text(
+                        serde_json::json!({ "type": "error", "message": e.to_string() })
+                            .to_string()
+                            .into(),
+                    ),
+                }
+            } else {
+                Message::Text(
+                    serde_json::json!({
+                        "type": "diff",
+                        "tab_id": ev.tab_id,
+                        "completed": completed,
+                        "total": total,
+                        "halt": halt,
+                        "diff_shorthand": diff_shorthand,
+                        "version": version,
+                    })
+                    .to_string()
+                    .into(),
+                )
+            }
+        }
+        TabEventKind::Alert {
+            alert,
+            shorthand,
+            version,
+        } => {
+            if stream_binary {
+                match encode_frame(&WireMessage::Alert(alert.clone())) {
+                    Ok(bin) => Message::Binary(bin.into()),
+                    Err(e) => Message::Text(
+                        serde_json::json!({ "type": "error", "message": e.to_string() })
+                            .to_string()
+                            .into(),
+                    ),
+                }
+            } else {
+                Message::Text(
+                    serde_json::json!({
+                        "type": "alert",
+                        "tab_id": ev.tab_id,
+                        "version": version,
+                        "alert": alert,
+                        "shorthand": shorthand,
+                    })
+                    .to_string()
+                    .into(),
+                )
+            }
+        }
+    };
+    sender.send(msg).await.is_ok()
+}
+
+async fn handle_ws(socket: WebSocket, state: DaemonState, tab_id: String, query: WsQuery) {
+    let (mut sender, mut receiver) = socket.split();
+    let client_id = NEXT_WS_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut stream_binary = query.binary.unwrap_or(false);
+
+    // Atomically snapshot the tab, subscribe to the event broadcast channel, and register
+    // active WS subscriber status under THIS tab's per-tab lock on `spawn_blocking` so no
+    // pre-snapshot stale events race in AND sibling tabs / Tokio worker threads never block!
+    let initial = {
+        let tabs_init = Arc::clone(&state.tabs);
+        let tid = tab_id.clone();
+        let events_init = state.events.clone();
+        let sub_override = query.subscribe.or(query.alerts);
+        run_blocking(move || {
+            TabManager::ws_connect_snapshot_concurrent(&tabs_init, &tid, sub_override, &events_init)
+        })
+        .await
+    };
+
+    let (mut subscribed, mut event_rx, mut sub_guard) = match initial {
+        Ok((snap, subscribed_init, rx)) => {
+            let guard = WsSubscriberGuard::from_registered(
+                Arc::clone(&state.tabs),
+                tab_id.clone(),
+                subscribed_init,
+            );
+            let send_res =
+                if stream_binary {
+                    match encode_frame(&WireMessage::Snapshot(snap.frame)) {
+                        Ok(bin) => sender.send(Message::Binary(bin.into())).await,
+                        Err(err) => sender
+                            .send(Message::Text(
+                                serde_json::json!({ "type": "error", "message": err.to_string() })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await,
+                    }
+                } else {
+                    sender
+                        .send(Message::Text(
+                            serde_json::json!({
+                                "type": "snapshot",
+                                "tab_id": snap.tab_id,
+                                "version": snap.version,
+                                "shorthand": snap.shorthand,
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                };
+            if send_res.is_err() {
+                return;
+            }
+            (subscribed_init, rx, guard)
+        }
+        Err(err) => {
+            let _ = sender
+                .send(Message::Text(
+                    serde_json::json!({ "type": "error", "message": err.to_string() })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    loop {
+        tokio::select! {
+            maybe_msg = receiver.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                match msg {
+                    Message::Close(_) => break,
+                    Message::Ping(p) => {
+                        if sender.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Text(text) => {
+                        let parsed: Result<WsClientMsg, _> = serde_json::from_str(&text);
+                        let Ok(cmd) = parsed else {
+                            let _ = sender
+                                .send(Message::Text(
+                                    serde_json::json!({ "type": "error", "message": "invalid JSON command" })
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await;
+                            continue;
+                        };
+
+                        match cmd {
+                            WsClientMsg::Subscribe { enabled, binary } => {
+                                subscribed = enabled;
+                                if let Some(b) = binary {
+                                    stream_binary = b;
+                                }
+                                sub_guard.set_active(subscribed);
+                                let _ = sender
+                                    .send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "subscribed",
+                                            "tab_id": tab_id,
+                                            "enabled": subscribed,
+                                            "binary": stream_binary,
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                            WsClientMsg::Unsubscribe => {
+                                subscribed = false;
+                                sub_guard.set_active(false);
+                                let _ = sender
+                                    .send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "subscribed",
+                                            "tab_id": tab_id,
+                                            "enabled": false,
+                                            "binary": stream_binary,
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                            WsClientMsg::Snapshot { binary } => {
+                                let tabs_c = Arc::clone(&state.tabs);
+                                let tid = tab_id.clone();
+                                let res = run_blocking(move || {
+                                    if binary {
+                                        TabManager::snapshot_binary_concurrent(&tabs_c, &tid)
+                                            .map(|b| (Some(b), None))
+                                    } else {
+                                        TabManager::snapshot_concurrent(&tabs_c, &tid)
+                                            .map(|s| (None, Some(s)))
+                                    }
+                                })
+                                .await;
+                                match res {
+                                    Ok((Some(bin), _)) => {
+                                        let _ = sender.send(Message::Binary(bin.into())).await;
+                                    }
+                                    Ok((_, Some(snap))) => {
+                                        let _ = sender
+                                            .send(Message::Text(
+                                                serde_json::json!({
+                                                    "type": "snapshot",
+                                                    "tab_id": snap.tab_id,
+                                                    "version": snap.version,
+                                                    "shorthand": snap.shorthand,
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = sender
+                                            .send(Message::Text(
+                                                serde_json::json!({ "type": "error", "message": err.to_string() })
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            WsClientMsg::Navigate { url, binary } => {
+                                let tabs_c = Arc::clone(&state.tabs);
+                                let tid = tab_id.clone();
+                                let res = run_blocking(move || {
+                                    TabManager::navigate_concurrent(
+                                        &tabs_c,
+                                        &tid,
+                                        &url,
+                                        Some(client_id),
+                                    )
+                                })
+                                .await;
+                                match res {
+                                    Ok(snap) => {
+                                        if binary {
+                                            match encode_frame(&WireMessage::Snapshot(snap.frame)) {
+                                                Ok(bin) => {
+                                                    let _ = sender.send(Message::Binary(bin.into())).await;
+                                                }
+                                                Err(err) => {
+                                                    let _ = sender
+                                                        .send(Message::Text(
+                                                            serde_json::json!({ "type": "error", "message": err.to_string() })
+                                                                .to_string()
+                                                                .into(),
+                                                        ))
+                                                        .await;
+                                                }
+                                            }
+                                        } else {
+                                            let _ = sender
+                                                .send(Message::Text(
+                                                    serde_json::json!({
+                                                        "type": "snapshot",
+                                                        "tab_id": snap.tab_id,
+                                                        "version": snap.version,
+                                                        "shorthand": snap.shorthand,
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = sender
+                                            .send(Message::Text(
+                                                serde_json::json!({ "type": "error", "message": err.to_string() })
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
+                            WsClientMsg::Act {
+                                batch,
+                                approval_token,
+                                binary,
+                            } => {
+                                let tabs_c = Arc::clone(&state.tabs);
+                                let tid = tab_id.clone();
+                                let res = run_blocking(move || {
+                                    TabManager::act_concurrent(
+                                        &tabs_c,
+                                        &tid,
+                                        &batch,
+                                        approval_token.as_deref(),
+                                        Some(client_id),
+                                    )
+                                })
+                                .await;
+                                match res {
+                                    Ok(act_res) => {
+                                        if binary {
+                                            match encode_act_binary_response(&act_res) {
+                                                Ok(bin) => {
+                                                    let _ = sender.send(Message::Binary(bin.into())).await;
+                                                }
+                                                Err(err) => {
+                                                    let _ = sender
+                                                        .send(Message::Text(
+                                                            serde_json::json!({ "type": "error", "message": err.to_string() })
+                                                                .to_string()
+                                                                .into(),
+                                                        ))
+                                                        .await;
+                                                }
+                                            }
+                                        } else {
+                                            let _ = sender
+                                                .send(Message::Text(
+                                                    serde_json::json!({
+                                                        "type": "diff",
+                                                        "completed": act_res.completed,
+                                                        "total": act_res.total,
+                                                        "halt": act_res.halt,
+                                                        "diff_shorthand": act_res.diff_shorthand,
+                                                        "version": act_res.version,
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = sender
+                                            .send(Message::Text(
+                                                serde_json::json!({ "type": "error", "message": err.to_string() })
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
+                            WsClientMsg::Peek { handle, max_dim } => {
+                                let tabs_c = Arc::clone(&state.tabs);
+                                let tid = tab_id.clone();
+                                let dim = max_dim.unwrap_or(192);
+                                let res = run_blocking(move || {
+                                    TabManager::peek_concurrent(&tabs_c, &tid, handle, dim)
+                                })
+                                .await;
+                                match res {
+                                    Ok(peek) => match encode_frame(&WireMessage::Peek(peek)) {
+                                        Ok(bin) => {
+                                            let _ = sender.send(Message::Binary(bin.into())).await;
+                                        }
+                                        Err(err) => {
+                                            let _ = sender
+                                                .send(Message::Text(
+                                                    serde_json::json!({ "type": "error", "message": err.to_string() })
+                                                        .to_string()
+                                                        .into(),
+                                                ))
+                                                .await;
+                                        }
+                                    },
+                                    Err(err) => {
+                                        let _ = sender
+                                            .send(Message::Text(
+                                                serde_json::json!({ "type": "error", "message": err.to_string() })
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            recv_res = event_rx.recv() => {
+                match recv_res {
+                    Ok(ev) => {
+                        if !subscribed || ev.tab_id != tab_id || ev.source_client == Some(client_id) {
+                            continue;
+                        }
+                        if !send_tab_event(&mut sender, &ev, stream_binary).await {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        if subscribed {
+                            if stream_binary {
+                                // Emit an authoritative lossless SWE1 Snapshot resync frame so
+                                // lagged binary subscribers never remain silently out of sync.
+                                let resync = lock_tabs(&state.tabs).latest_live_frame(&tab_id);
+                                if let Some(frame) = resync {
+                                    if let Ok(bin) = encode_frame(&WireMessage::Snapshot(frame)) {
+                                        if sender.send(Message::Binary(bin.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if sender
+                                .send(Message::Text(
+                                    serde_json::json!({
+                                        "type": "warning",
+                                        "message": format!("dropped {skipped} lagged events; request snapshot to resync")
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Local Unix domain socket IPC server for ultra-low-latency binary (`SWE1`) & text streaming.
+pub async fn serve_unix_socket(
+    socket_path: &std::path::Path,
+    tabs: Arc<Mutex<TabManager>>,
+) -> std::io::Result<()> {
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let tabs_clone = Arc::clone(&tabs);
+        tokio::spawn(async move {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    let _ = writer.write_all(b"{\"error\":\"invalid json\"}\n").await;
+                    continue;
+                };
+                let cmd = v.get("cmd").and_then(|s| s.as_str()).unwrap_or("");
+                let binary = v.get("binary").and_then(|b| b.as_bool()).unwrap_or(false);
+                let tab_id = v.get("tab_id").and_then(|s| s.as_str()).unwrap_or("");
+
+                match cmd {
+                    "snapshot" => {
+                        let tabs_c = Arc::clone(&tabs_clone);
+                        let tid = tab_id.to_string();
+                        let res = run_blocking(move || {
+                            if binary {
+                                TabManager::snapshot_binary_concurrent(&tabs_c, &tid)
+                                    .map(|b| (Some(b), None))
+                            } else {
+                                TabManager::snapshot_concurrent(&tabs_c, &tid)
+                                    .map(|s| (None, Some(s)))
+                            }
+                        })
+                        .await;
+                        match res {
+                            Ok((Some(bin), _)) => {
+                                let _ = writer.write_all(&bin).await;
+                            }
+                            Ok((_, Some(snap))) => {
+                                let mut out = serde_json::to_string(&snap).unwrap_or_default();
+                                out.push('\n');
+                                let _ = writer.write_all(out.as_bytes()).await;
+                            }
+                            Err(e) => {
+                                let msg =
+                                    format!("{{\"error\":{}}}\n", serde_json::json!(e.to_string()));
+                                let _ = writer.write_all(msg.as_bytes()).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    "act" => {
+                        let ops: Result<Vec<ActionOp>, _> = v
+                            .get("batch")
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .unwrap_or_else(|| Ok(Vec::new()));
+                        let approval = v
+                            .get("approval_token")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string());
+                        match ops {
+                            Ok(batch_ops) => {
+                                let tabs_c = Arc::clone(&tabs_clone);
+                                let tid = tab_id.to_string();
+                                let res = run_blocking(move || {
+                                    TabManager::act_concurrent(
+                                        &tabs_c,
+                                        &tid,
+                                        &batch_ops,
+                                        approval.as_deref(),
+                                        None,
+                                    )
+                                })
+                                .await;
+                                match res {
+                                    Ok(act_res) if binary => {
+                                        match encode_act_binary_response(&act_res) {
+                                            Ok(bin) => {
+                                                let _ = writer.write_all(&bin).await;
+                                            }
+                                            Err(e) => {
+                                                let msg = format!(
+                                                    "{{\"error\":{}}}\n",
+                                                    serde_json::json!(e.to_string())
+                                                );
+                                                let _ = writer.write_all(msg.as_bytes()).await;
+                                            }
+                                        }
+                                    }
+                                    Ok(act_res) => {
+                                        let mut out =
+                                            serde_json::to_string(&act_res).unwrap_or_default();
+                                        out.push('\n');
+                                        let _ = writer.write_all(out.as_bytes()).await;
+                                    }
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "{{\"error\":{}}}\n",
+                                            serde_json::json!(e.to_string())
+                                        );
+                                        let _ = writer.write_all(msg.as_bytes()).await;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg =
+                                    format!("{{\"error\":{}}}\n", serde_json::json!(e.to_string()));
+                                let _ = writer.write_all(msg.as_bytes()).await;
+                            }
+                        }
+                    }
+                    "peek" => {
+                        let handle = v.get("handle").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                        let max_dim =
+                            v.get("max_dim").and_then(|n| n.as_u64()).unwrap_or(192) as u32;
+                        let tabs_c = Arc::clone(&tabs_clone);
+                        let tid = tab_id.to_string();
+                        let res = run_blocking(move || {
+                            TabManager::peek_concurrent(&tabs_c, &tid, handle, max_dim)
+                        })
+                        .await;
+                        match res {
+                            Ok(peek) => match encode_frame(&WireMessage::Peek(peek)) {
+                                Ok(bin) => {
+                                    let _ = writer.write_all(&bin).await;
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "{{\"error\":{}}}\n",
+                                        serde_json::json!(e.to_string())
+                                    );
+                                    let _ = writer.write_all(msg.as_bytes()).await;
+                                }
+                            },
+                            Err(e) => {
+                                let msg =
+                                    format!("{{\"error\":{}}}\n", serde_json::json!(e.to_string()));
+                                let _ = writer.write_all(msg.as_bytes()).await;
+                            }
+                        }
+                    }
+                    "hibernate" => {
+                        let tabs_c = Arc::clone(&tabs_clone);
+                        let tid = tab_id.to_string();
+                        let res = run_blocking(move || {
+                            TabManager::hibernate_tab_concurrent(&tabs_c, &tid)
+                        })
+                        .await;
+                        match res {
+                            Ok(summary) => {
+                                let mut out = serde_json::to_string(&summary).unwrap_or_default();
+                                out.push('\n');
+                                let _ = writer.write_all(out.as_bytes()).await;
+                            }
+                            Err(e) => {
+                                let msg =
+                                    format!("{{\"error\":{}}}\n", serde_json::json!(e.to_string()));
+                                let _ = writer.write_all(msg.as_bytes()).await;
+                            }
+                        }
+                    }
+                    "list_tabs" => {
+                        let list = lock_tabs(&tabs_clone).list_tabs();
+                        let mut out = serde_json::to_string(&list).unwrap_or_default();
+                        out.push('\n');
+                        let _ = writer.write_all(out.as_bytes()).await;
+                    }
+                    _ => {
+                        let _ = writer
+                            .write_all(b"{\"error\":\"unknown unix ipc cmd\"}\n")
+                            .await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+struct ApiError(DaemonError);
+
+impl From<DaemonError> for ApiError {
+    fn from(e: DaemonError) -> Self {
+        Self(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let code = match &self.0 {
+            DaemonError::TabNotFound(_) | DaemonError::HandleNotFound(_, _) => {
+                StatusCode::NOT_FOUND
+            }
+            DaemonError::TabLimitReached(_) => StatusCode::TOO_MANY_REQUESTS,
+            DaemonError::InvalidTakeoverToken(_)
+            | DaemonError::InvalidArgument(_)
+            | DaemonError::Profile(_) => StatusCode::BAD_REQUEST,
+            DaemonError::Backend(_) | DaemonError::Action(_) => StatusCode::BAD_REQUEST,
+        };
+        (
+            code,
+            Json(serde_json::json!({ "error": self.0.to_string() })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use action_policy::BatchHalt;
+    use semantic_ir::wire::decode_frame;
+    use semantic_ir::{HygieneReport, OffscreenSummary, SemanticFrame, ViewportMetrics};
+
+    #[test]
+    fn binary_act_response_always_emits_valid_swe1_frame_when_diff_is_none() {
+        let frame = SemanticFrame {
+            version: 3,
+            timestamp_ms: 1000,
+            url: "https://shop.example/cart".into(),
+            title: "Cart".into(),
+            origin: "https://shop.example".into(),
+            viewport: ViewportMetrics::default(),
+            loading_mode: LoadingMode::Lean,
+            nodes: vec![],
+            roots: vec![],
+            occluded_regions: vec![],
+            offscreen: OffscreenSummary::default(),
+            hygiene: HygieneReport::default(),
+        };
+
+        let with_frame = ActResponse {
+            tab_id: "t1".into(),
+            completed: 0,
+            total: 0,
+            halt: None,
+            diff: None,
+            diff_shorthand: String::new(),
+            snapshot_shorthand: "@page \"Cart\" https://shop.example/cart [v3]".into(),
+            version: 3,
+            latest_frame: Some(frame.clone()),
+        };
+        let bytes = encode_act_binary_response(&with_frame).unwrap();
+        let (msg, consumed) = decode_frame(&bytes).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(msg, WireMessage::Snapshot(frame));
+
+        let without_frame = ActResponse {
+            latest_frame: None,
+            ..with_frame.clone()
+        };
+        let bytes2 = encode_act_binary_response(&without_frame).unwrap();
+        let (msg2, consumed2) = decode_frame(&bytes2).unwrap();
+        assert_eq!(consumed2, bytes2.len());
+        assert!(matches!(msg2, WireMessage::Diff(d) if d.to_version == 3));
+
+        // When `diff` is None AND `halt` is Some, halt context MUST NOT be dropped into a Snapshot!
+        let halted_with_frame = ActResponse {
+            completed: 1,
+            total: 3,
+            halt: Some(BatchHalt::OccludedBy {
+                id: 9,
+                occluder: "dialog".into(),
+            }),
+            ..with_frame
+        };
+        let bytes3 = encode_act_binary_response(&halted_with_frame).unwrap();
+        let (msg3, consumed3) = decode_frame(&bytes3).unwrap();
+        assert_eq!(consumed3, bytes3.len());
+        match msg3 {
+            WireMessage::Diff(d) => {
+                let b = d.batch.expect("batch summary preserved");
+                assert_eq!(b.completed, 1);
+                assert_eq!(b.total, 3);
+                assert!(b
+                    .halted_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("#9 occluded by dialog"));
+            }
+            other => panic!("expected Diff preserving halt context, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bearer_token_parser_handles_unicode_and_case_insensitive_scheme() {
+        assert_eq!(
+            extract_bearer_token("Bearer secret-123"),
+            Some("secret-123")
+        );
+        assert_eq!(extract_bearer_token("bearer   my-tok "), Some("my-tok"));
+        assert_eq!(extract_bearer_token("Basic abc"), None);
+        assert_eq!(extract_bearer_token("Bearer   "), None);
+        assert_eq!(extract_bearer_token("ééééééé"), None);
+
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+        assert!(!constant_time_eq(b"secret", b"sec"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 5)));
+        let st_ws = DaemonState::new(Arc::clone(&tabs), "http://127.0.0.1:7331")
+            .with_auth_token(Some("   \n\t ".into()));
+        assert_eq!(st_ws.auth_token, None);
+        let st_trim = DaemonState::new(tabs, "http://127.0.0.1:7331")
+            .with_auth_token(Some("  tok-trimmed \n".into()));
+        assert_eq!(st_trim.auth_token.as_deref(), Some("tok-trimmed"));
+    }
+}

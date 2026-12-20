@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Acme Store — Checkout SPA</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
+    header { background: #0f172a; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; }
+    main { max-width: 760px; margin: 24px auto; background: #fff; padding: 24px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+    .field { margin-bottom: 14px; }
+    label { display: block; font-weight: 600; margin-bottom: 4px; }
+    input[type="text"], input[type="email"], select { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box; }
+    button.primary { background: #2563eb; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    .modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.65); z-index: 50; align-items: center; justify-content: center; }
+    .modal-backdrop.open { display: flex; }
+    .modal { background: #fff; padding: 24px; border-radius: 10px; width: 420px; }
+    .order-done { display: none; padding: 16px; background: #dcfce7; border: 1px solid #16a34a; border-radius: 8px; margin-top: 16px; }
+    .order-done.visible { display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Acme Store</strong>
+    <nav aria-label="Checkout Steps"><span>1. Cart</span> &rsaquo; <strong>2. Shipping</strong> &rsaquo; <span>3. Done</span></nav>
+  </header>
+  <main>
+    <h1>Checkout — Burr Grinder Pro ($89.00)</h1>
+    <form id="checkout-form" aria-label="Shipping Details">
+      <div class="field">
+        <label for="full-name">Full name</label>
+        <input id="full-name" type="text" placeholder="Jane Doe" />
+      </div>
+      <div class="field">
+        <label for="email">Email</label>
+        <input id="email" type="email" placeholder="jane@example.com" />
+      </div>
+      <div class="field">
+        <label for="shipping">Shipping</label>
+        <select id="shipping">
+          <option value="standard">Standard ($0)</option>
+          <option value="express">Express ($12)</option>
+          <option value="overnight">Overnight ($29)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label><input id="terms" type="checkbox" /> I agree to the return policy</label>
+      </div>
+      <button id="continue-btn" class="primary" type="button">Continue to Payment</button>
+    </form>
+    <div id="order-done" class="order-done" role="status">
+      Order confirmed: <strong id="order-code"></strong>
+    </div>
+  </main>
+
+  <div id="addr-modal" class="modal-backdrop">
+    <div role="dialog" aria-modal="true" aria-label="Verify Address" class="modal">
+      <h2>Verify Address</h2>
+      <p id="verify-summary">Please confirm your shipping selection.</p>
+      <button id="confirm-addr" class="primary" type="button">Confirm Address</button>
+    </div>
+  </div>
+
+  <script>
+    const modal = document.getElementById('addr-modal');
+    const summary = document.getElementById('verify-summary');
+    const done = document.getElementById('order-done');
+    const code = document.getElementById('order-code');
+
+    document.getElementById('continue-btn').addEventListener('click', () => {
+      const name = document.getElementById('full-name').value.trim();
+      const email = document.getElementById('email').value.trim();
+      const ship = document.getElementById('shipping').value;
+      const agreed = document.getElementById('terms').checked;
+      summary.textContent = `Ship to ${name} (${email}) via ${ship} | terms=${agreed}`;
+      modal.classList.add('open');
+    });
+
+    document.getElementById('confirm-addr').addEventListener('click', () => {
+      const name = document.getElementById('full-name').value.trim();
+      const ship = document.getElementById('shipping').value;
+      const agreed = document.getElementById('terms').checked;
+      modal.classList.remove('open');
+      code.textContent = `ORD-2026-${ship.toUpperCase()}-${agreed ? 'OK' : 'NO'}-${name.replace(/\s+/g, '_')}`;
+      done.classList.add('visible');
+    });
+  </script>
+</body>
+</html>

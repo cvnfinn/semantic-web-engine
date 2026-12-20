@@ -1,0 +1,2096 @@
+use crate::cdp::{CdpConnection, ChildTargetSession};
+use backend_trait::{
+    BackendError, ComputedStyleSummary, DisplayMode, InteractivitySignals, LeanNetworkStats,
+    RawLayoutBox, RawLayoutFrame, RawNodeKey, Visibility,
+};
+use semantic_ir::{LoadingMode, Rect, Rgba, ViewportMetrics};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+pub const COMPUTED_STYLE_PROPS: &[&str] = &[
+    "display",          // 0
+    "visibility",       // 1
+    "opacity",          // 2
+    "color",            // 3
+    "background-color", // 4
+    "font-size",        // 5
+    "z-index",          // 6
+    "overflow",         // 7
+    "overflow-x",       // 8
+    "overflow-y",       // 9
+    "position",         // 10
+    "cursor",           // 11
+    "pointer-events",   // 12
+];
+
+/// Metadata cached from the most recent snapshot so `input.rs` and `peek.rs` can target
+/// any `RawNodeKey` natively via CDP with zero JS injection.
+#[derive(Debug, Clone)]
+pub struct NodeTargetInfo {
+    pub backend_node_id: i64,
+    pub frame_id: String,
+    /// CDP flattened session owning `backend_node_id` (main tab session or attached OOPIF session).
+    pub session_id: String,
+    pub tag: String,
+    pub input_type: Option<String>,
+    pub rect_vp: Rect,
+    pub frame_offset_x: f32,
+    pub frame_offset_y: f32,
+    pub src: Option<String>,
+    pub checked: Option<bool>,
+    pub select_options: Vec<SelectOptionInfo>,
+    pub selected_option_index: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectOptionInfo {
+    pub text: String,
+    pub value: Option<String>,
+    pub selected: bool,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AxNodeInfo {
+    role: Option<String>,
+    name: Option<String>,
+    value: Option<String>,
+    focused: bool,
+    disabled: bool,
+    readonly: bool,
+    required: bool,
+    modal: bool,
+    expanded: Option<bool>,
+    checked: Option<bool>,
+    selected: bool,
+    ignored: bool,
+}
+
+pub struct SnapshotOutput {
+    pub frame: RawLayoutFrame,
+    pub targets: HashMap<RawNodeKey, NodeTargetInfo>,
+    pub actual_url: String,
+}
+
+struct CapturedSessionBundle {
+    session_id: String,
+    target_id: String,
+    target_url: String,
+    root_frame_id: String,
+    strings: Vec<String>,
+    documents: Vec<Value>,
+    ax_map: HashMap<i64, AxNodeInfo>,
+}
+
+fn capture_session_bundle(
+    cdp: &CdpConnection,
+    session_id: &str,
+    target_id: &str,
+    target_url: &str,
+    snap_timeout: Duration,
+) -> Result<CapturedSessionBundle, BackendError> {
+    let snap_val = cdp.send(
+        Some(session_id),
+        "DOMSnapshot.captureSnapshot",
+        json!({
+            "computedStyles": COMPUTED_STYLE_PROPS,
+            "includePaintOrder": true,
+            "includeDOMRects": true,
+            "includeBlendedBackgroundColors": true,
+            "includeTextColorOpacities": true
+        }),
+        snap_timeout,
+    )?;
+
+    let strings: Vec<String> = snap_val
+        .get("strings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|s| s.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let documents = snap_val
+        .get("documents")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| {
+            BackendError::Unavailable("DOMSnapshot.captureSnapshot returned no documents".into())
+        })?;
+
+    let mut ax_map: HashMap<i64, AxNodeInfo> = HashMap::new();
+    if let Ok(ax_val) = cdp.send(
+        Some(session_id),
+        "Accessibility.getFullAXTree",
+        json!({}),
+        Duration::from_secs(10),
+    ) {
+        ingest_ax_tree(&ax_val, &mut ax_map);
+    }
+    let mut seen_frame_ids: HashSet<String> = HashSet::new();
+    for (idx, doc) in documents.iter().enumerate() {
+        let fid = str_at(&strings, doc.get("frameId").and_then(|v| v.as_i64()));
+        if idx > 0 && !fid.is_empty() && seen_frame_ids.insert(fid.clone()) {
+            if let Ok(ax_val) = cdp.send(
+                Some(session_id),
+                "Accessibility.getFullAXTree",
+                json!({ "frameId": fid }),
+                Duration::from_secs(5),
+            ) {
+                ingest_ax_tree(&ax_val, &mut ax_map);
+            }
+        }
+    }
+
+    let root_frame_id = documents
+        .first()
+        .map(|d| str_at(&strings, d.get("frameId").and_then(|v| v.as_i64())))
+        .unwrap_or_default();
+
+    Ok(CapturedSessionBundle {
+        session_id: session_id.to_string(),
+        target_id: target_id.to_string(),
+        target_url: target_url.to_string(),
+        root_frame_id,
+        strings,
+        documents,
+        ax_map,
+    })
+}
+
+/// Captures a complete zero-JS layout + accessibility snapshot directly from Blink via:
+/// 1. `DOMSnapshot.captureSnapshot` (computed styles, paint orders, rects, blended backgrounds, live form values, Shadow DOM, nested & cross-origin iframes)
+/// 2. `Accessibility.getFullAXTree` (computed WAI-ARIA roles, focus/disabled/checked/expanded/modal states, accessible names)
+/// 3. Attached cross-site out-of-process iframe (OOPIF) CDP child sessions stitched at their host `<iframe>` bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_native_snapshot(
+    cdp: &CdpConnection,
+    session_id: &str,
+    child_sessions: &[ChildTargetSession],
+    viewport_w: f32,
+    viewport_h: f32,
+    loading_mode: LoadingMode,
+    network_stats: LeanNetworkStats,
+    deferred_image_urls: &HashSet<String>,
+    logical_url_override: Option<&str>,
+    last_mutation_ms: u64,
+) -> Result<SnapshotOutput, BackendError> {
+    let main_bundle = capture_session_bundle(cdp, session_id, "", "", Duration::from_secs(15))?;
+
+    if main_bundle.documents.is_empty() {
+        let url = logical_url_override.unwrap_or("about:blank").to_string();
+        return Ok(SnapshotOutput {
+            frame: RawLayoutFrame {
+                url: url.clone(),
+                title: String::new(),
+                origin: extract_origin(&url),
+                viewport: ViewportMetrics {
+                    width_px: viewport_w,
+                    height_px: viewport_h,
+                    scroll_x_px: 0.0,
+                    scroll_y_px: 0.0,
+                    doc_width_px: viewport_w,
+                    doc_height_px: viewport_h,
+                },
+                loading_mode,
+                boxes: Vec::new(),
+                network_stats,
+                pending_mutations: 0,
+                active_animations: 0,
+                last_mutation_ms,
+            },
+            targets: HashMap::new(),
+            actual_url: url,
+        });
+    }
+
+    // Capture any attached cross-site OOPIF child sessions (each runs in its own renderer target).
+    let mut oopifs: Vec<CapturedSessionBundle> = Vec::new();
+    for child in child_sessions {
+        if child.target_type != "iframe" {
+            continue;
+        }
+        if let Ok(bundle) = capture_session_bundle(
+            cdp,
+            &child.session_id,
+            &child.target_id,
+            &child.url,
+            Duration::from_secs(6),
+        ) {
+            if !bundle.documents.is_empty() {
+                oopifs.push(bundle);
+            }
+        }
+    }
+
+    let top_doc = &main_bundle.documents[0];
+    let raw_doc_url = str_at(
+        &main_bundle.strings,
+        top_doc.get("documentURL").and_then(|v| v.as_i64()),
+    );
+    let actual_url = if !raw_doc_url.is_empty() && raw_doc_url != "about:blank" {
+        raw_doc_url
+    } else if let Some(ov) = logical_url_override {
+        ov.to_string()
+    } else if !raw_doc_url.is_empty() {
+        raw_doc_url
+    } else {
+        "about:blank".to_string()
+    };
+    let title = str_at(
+        &main_bundle.strings,
+        top_doc.get("title").and_then(|v| v.as_i64()),
+    );
+    let top_origin = extract_origin(&actual_url);
+
+    let scroll_x = top_doc
+        .get("scrollOffsetX")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let scroll_y = top_doc
+        .get("scrollOffsetY")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let content_w = top_doc
+        .get("contentWidth")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(viewport_w as f64) as f32;
+    let content_h = top_doc
+        .get("contentHeight")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(viewport_h as f64) as f32;
+
+    let mut boxes: Vec<RawLayoutBox> = Vec::new();
+    let mut targets: HashMap<RawNodeKey, NodeTargetInfo> = HashMap::new();
+    let mut visited_oopifs: HashSet<usize> = HashSet::new();
+
+    let mut ctx = MergeCtx {
+        cdp,
+        top_origin: &top_origin,
+        deferred_image_urls,
+        oopifs: &oopifs,
+        visited_oopifs: &mut visited_oopifs,
+        boxes: &mut boxes,
+        targets: &mut targets,
+    };
+    let mut visited_docs: HashSet<usize> = HashSet::new();
+
+    emit_document(
+        &mut ctx,
+        &main_bundle,
+        &mut visited_docs,
+        0,
+        None,
+        0.0,
+        0.0,
+        None,
+        None,
+        0,
+        true,
+        &actual_url,
+    );
+
+    let frame = RawLayoutFrame {
+        url: actual_url.clone(),
+        title,
+        origin: top_origin,
+        viewport: ViewportMetrics {
+            width_px: viewport_w,
+            height_px: viewport_h,
+            scroll_x_px: scroll_x.max(0.0),
+            scroll_y_px: scroll_y.max(0.0),
+            doc_width_px: content_w.max(viewport_w),
+            doc_height_px: content_h.max(viewport_h),
+        },
+        loading_mode,
+        boxes,
+        network_stats,
+        pending_mutations: 0,
+        active_animations: 0,
+        last_mutation_ms,
+    };
+
+    Ok(SnapshotOutput {
+        frame,
+        targets,
+        actual_url,
+    })
+}
+
+struct MergeCtx<'a> {
+    cdp: &'a CdpConnection,
+    top_origin: &'a str,
+    deferred_image_urls: &'a HashSet<String>,
+    oopifs: &'a [CapturedSessionBundle],
+    visited_oopifs: &'a mut HashSet<usize>,
+    boxes: &'a mut Vec<RawLayoutBox>,
+    targets: &'a mut HashMap<RawNodeKey, NodeTargetInfo>,
+}
+
+struct LayoutNodeAggregate {
+    rect_doc: Rect,
+    styles_idx: Option<usize>,
+    paint_order: i64,
+    creates_stacking_context: bool,
+    blended_bg: Option<Rgba>,
+    text_opacity: Option<f32>,
+    scrollable_x: bool,
+    scrollable_y: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_document(
+    ctx: &mut MergeCtx<'_>,
+    bundle: &CapturedSessionBundle,
+    visited_docs: &mut HashSet<usize>,
+    doc_idx: usize,
+    parent_box_idx: Option<usize>,
+    frame_offset_x: f32,
+    frame_offset_y: f32,
+    frame_clip: Option<Rect>,
+    inherited_frame_origin: Option<String>,
+    base_stacking_order: u32,
+    is_top_doc: bool,
+    fallback_url: &str,
+) {
+    if doc_idx >= bundle.documents.len() || !visited_docs.insert(doc_idx) {
+        return;
+    }
+    let doc = &bundle.documents[doc_idx];
+    let doc_url_raw = str_at(
+        &bundle.strings,
+        doc.get("documentURL").and_then(|v| v.as_i64()),
+    );
+    let base_url_raw = str_at(&bundle.strings, doc.get("baseURL").and_then(|v| v.as_i64()));
+    let doc_url = if !doc_url_raw.is_empty() && doc_url_raw != "about:blank" {
+        doc_url_raw
+    } else if !base_url_raw.is_empty() && base_url_raw != "about:blank" {
+        base_url_raw
+    } else {
+        fallback_url.to_string()
+    };
+    let doc_origin = extract_origin(&doc_url);
+    let frame_id = str_at(&bundle.strings, doc.get("frameId").and_then(|v| v.as_i64()));
+    let frame_hash: u32 = if is_top_doc {
+        0
+    } else {
+        fnv1a_32(if !frame_id.is_empty() {
+            &frame_id
+        } else if !bundle.target_id.is_empty() {
+            &bundle.target_id
+        } else {
+            &doc_url
+        })
+    };
+
+    let current_frame_origin = if is_top_doc {
+        None
+    } else if !doc_origin.is_empty() && doc_origin != ctx.top_origin {
+        Some(doc_origin.clone())
+    } else {
+        inherited_frame_origin
+    };
+
+    let scroll_x = doc
+        .get("scrollOffsetX")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let scroll_y = doc
+        .get("scrollOffsetY")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+
+    let Some(nodes_obj) = doc.get("nodes") else {
+        return;
+    };
+    let Some(layout_obj) = doc.get("layout") else {
+        return;
+    };
+
+    let parent_indices = i64_array(nodes_obj.get("parentIndex"));
+    let node_types = i64_array(nodes_obj.get("nodeType"));
+    let node_names = i64_array(nodes_obj.get("nodeName"));
+    let node_values = i64_array(nodes_obj.get("nodeValue"));
+    let backend_node_ids = i64_array(nodes_obj.get("backendNodeId"));
+    let attributes = nodes_obj
+        .get("attributes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let n_nodes = node_types
+        .len()
+        .max(node_names.len())
+        .max(parent_indices.len());
+    if n_nodes == 0 {
+        return;
+    }
+
+    let text_values = parse_rare_string(nodes_obj.get("textValue"), &bundle.strings);
+    let input_values = parse_rare_string(nodes_obj.get("inputValue"), &bundle.strings);
+    let input_checked = parse_rare_bool(nodes_obj.get("inputChecked"));
+    let option_selected = parse_rare_bool(nodes_obj.get("optionSelected"));
+    let is_clickable = parse_rare_bool(nodes_obj.get("isClickable"));
+    let content_doc_indices = parse_rare_int(nodes_obj.get("contentDocumentIndex"));
+
+    // Build DOM children adjacency list.
+    let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut dom_roots: Vec<usize> = Vec::new();
+    for i in 0..n_nodes {
+        let p = parent_indices.get(i).copied().unwrap_or(-1);
+        if p >= 0 && (p as usize) < n_nodes && (p as usize) != i {
+            dom_children[p as usize].push(i);
+        } else {
+            dom_roots.push(i);
+        }
+    }
+
+    // Aggregate layout entries per DOM node index.
+    let layout_node_indices = i64_array(layout_obj.get("nodeIndex"));
+    let layout_bounds = layout_obj
+        .get("bounds")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let layout_styles = layout_obj
+        .get("styles")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let layout_paint_orders = i64_array(layout_obj.get("paintOrders"));
+    let layout_stacking = parse_rare_bool(layout_obj.get("stackingContexts"));
+    let layout_blended_bgs = i64_array(layout_obj.get("blendedBackgroundColors"));
+    let layout_text_opacities: Vec<f64> = layout_obj
+        .get("textColorOpacities")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(1.0)).collect())
+        .unwrap_or_default();
+    let layout_scroll_rects = layout_obj
+        .get("scrollRects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let layout_client_rects = layout_obj
+        .get("clientRects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut layout_map: HashMap<usize, LayoutNodeAggregate> = HashMap::new();
+    for (li, &ni_raw) in layout_node_indices.iter().enumerate() {
+        if ni_raw < 0 || (ni_raw as usize) >= n_nodes {
+            continue;
+        }
+        let ni = ni_raw as usize;
+        let rect = parse_rect_4(layout_bounds.get(li));
+        let paint_order = layout_paint_orders.get(li).copied().unwrap_or(-1);
+        let creates_sc = layout_stacking.contains(&li);
+        let blended_bg = layout_blended_bgs.get(li).and_then(|&si| {
+            let s = str_at(&bundle.strings, Some(si));
+            if s.is_empty() {
+                None
+            } else {
+                parse_css_color(&s)
+            }
+        });
+        let text_op = layout_text_opacities.get(li).map(|&v| v as f32);
+        let (scroll_x_ok, scroll_y_ok) = match (
+            layout_scroll_rects.get(li).map(|v| parse_rect_4(Some(v))),
+            layout_client_rects.get(li).map(|v| parse_rect_4(Some(v))),
+        ) {
+            (Some(sr), Some(cr)) => (
+                cr.w > 10.0 && sr.w > cr.w + 4.0,
+                cr.h > 10.0 && sr.h > cr.h + 4.0,
+            ),
+            _ => (false, false),
+        };
+
+        layout_map
+            .entry(ni)
+            .and_modify(|agg| {
+                agg.rect_doc = union_rect(agg.rect_doc, rect);
+                if paint_order > agg.paint_order {
+                    agg.paint_order = paint_order;
+                }
+                agg.creates_stacking_context |= creates_sc;
+                if agg.blended_bg.is_none() {
+                    agg.blended_bg = blended_bg;
+                }
+                agg.scrollable_x |= scroll_x_ok;
+                agg.scrollable_y |= scroll_y_ok;
+            })
+            .or_insert(LayoutNodeAggregate {
+                rect_doc: rect,
+                styles_idx: Some(li),
+                paint_order,
+                creates_stacking_context: creates_sc,
+                blended_bg,
+                text_opacity: text_op,
+                scrollable_x: scroll_x_ok,
+                scrollable_y: scroll_y_ok,
+            });
+    }
+
+    // Precompute which DOM subtrees have at least one laid-out descendant (so `display: contents`
+    // and ShadowRoot hosts remain traversable while truly `display: none` subtrees are detected).
+    let mut has_laid_out_desc = vec![false; n_nodes];
+    fn compute_laid_out(
+        u: usize,
+        children: &[Vec<usize>],
+        layout_map: &HashMap<usize, LayoutNodeAggregate>,
+        out: &mut [bool],
+    ) -> bool {
+        let mut any = layout_map.contains_key(&u);
+        for &c in &children[u] {
+            if compute_laid_out(c, children, layout_map, out) {
+                any = true;
+            }
+        }
+        out[u] = any;
+        any
+    }
+    for &r in &dom_roots {
+        compute_laid_out(r, &dom_children, &layout_map, &mut has_laid_out_desc);
+    }
+
+    // Helper: check if a DOM node has any non-empty `#text` descendants.
+    let mut has_text_desc = vec![false; n_nodes];
+    fn compute_has_text(
+        u: usize,
+        children: &[Vec<usize>],
+        node_types: &[i64],
+        node_values: &[i64],
+        strings: &[String],
+        out: &mut [bool],
+    ) -> bool {
+        let nt = node_types.get(u).copied().unwrap_or(0);
+        if nt == 3 {
+            let txt = str_at(strings, node_values.get(u).copied());
+            let ok = !txt.trim().is_empty();
+            out[u] = ok;
+            return ok;
+        }
+        let mut any = false;
+        for &c in &children[u] {
+            if compute_has_text(c, children, node_types, node_values, strings, out) {
+                any = true;
+            }
+        }
+        out[u] = any;
+        any
+    }
+    for &r in &dom_roots {
+        compute_has_text(
+            r,
+            &dom_children,
+            &node_types,
+            &node_values,
+            &bundle.strings,
+            &mut has_text_desc,
+        );
+    }
+
+    struct DocWalk<'a, 'b> {
+        ctx: &'a mut MergeCtx<'b>,
+        bundle: &'a CapturedSessionBundle,
+        visited_docs: &'a mut HashSet<usize>,
+        doc_url: &'a str,
+        frame_id: &'a str,
+        frame_hash: u32,
+        frame_offset_x: f32,
+        frame_offset_y: f32,
+        scroll_x: f32,
+        scroll_y: f32,
+        frame_clip: Option<Rect>,
+        frame_origin: &'a Option<String>,
+        base_stacking_order: u32,
+        is_top_doc: bool,
+        node_types: &'a [i64],
+        node_names: &'a [i64],
+        node_values: &'a [i64],
+        backend_node_ids: &'a [i64],
+        attributes: &'a [Value],
+        dom_children: &'a [Vec<usize>],
+        layout_map: &'a HashMap<usize, LayoutNodeAggregate>,
+        layout_styles: &'a [Value],
+        text_values: &'a HashMap<usize, String>,
+        input_values: &'a HashMap<usize, String>,
+        input_checked: &'a HashSet<usize>,
+        option_selected: &'a HashSet<usize>,
+        is_clickable: &'a HashSet<usize>,
+        content_doc_indices: &'a HashMap<usize, i64>,
+        has_laid_out_desc: &'a [bool],
+        has_text_desc: &'a [bool],
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dom(
+        u: usize,
+        parent_box: Option<usize>,
+        parent_style: &ComputedStyleSummary,
+        parent_paint_order: u32,
+        walk: &mut DocWalk<'_, '_>,
+    ) {
+        let node_type = walk.node_types.get(u).copied().unwrap_or(0);
+        let raw_name = str_at(&walk.bundle.strings, walk.node_names.get(u).copied());
+        let tag = raw_name.to_ascii_lowercase();
+
+        // Skip non-rendered document metadata/script/style/option/template elements.
+        if matches!(
+            tag.as_str(),
+            "head"
+                | "script"
+                | "style"
+                | "noscript"
+                | "meta"
+                | "link"
+                | "title"
+                | "template"
+                | "option"
+                | "optgroup"
+                | "datalist"
+                | "#comment"
+        ) {
+            return;
+        }
+
+        // Transparently descend through #document, #document-fragment (Shadow DOM!), and <html>.
+        if node_type == 9 || node_type == 11 || tag == "#document" || tag == "#document-fragment" {
+            for &c in &walk.dom_children[u] {
+                walk_dom(c, parent_box, parent_style, parent_paint_order, walk);
+            }
+            return;
+        }
+
+        let backend_id = walk.backend_node_ids.get(u).copied().unwrap_or(0);
+        let key = make_node_key(walk.frame_hash, backend_id, u);
+
+        // Text node (`#text`)
+        if node_type == 3 || tag == "#text" {
+            let txt = str_at(&walk.bundle.strings, walk.node_values.get(u).copied());
+            if txt.trim().is_empty() {
+                return;
+            }
+            let Some(agg) = walk.layout_map.get(&u) else {
+                // Text node without layout (inside display:none) -> ignore here; its element handles hidden counting.
+                return;
+            };
+            let rect_vp = doc_rect_to_vp(
+                agg.rect_doc,
+                walk.scroll_x,
+                walk.scroll_y,
+                walk.frame_offset_x,
+                walk.frame_offset_y,
+            );
+            let mut style = parent_style.clone();
+            if let Some(bg) = agg.blended_bg {
+                style.background_color = bg;
+            }
+            if let Some(top) = agg.text_opacity {
+                style.color.a = (style.color.a * top).clamp(0.0, 1.0);
+            }
+            style.is_opaque_backdrop = false;
+            style.overflow_hidden = false;
+            let paint = map_paint_order(
+                agg.paint_order,
+                parent_paint_order,
+                walk.base_stacking_order,
+                walk.is_top_doc,
+            );
+            style.stacking_order = paint;
+
+            walk.ctx.boxes.push(RawLayoutBox {
+                key,
+                parent: parent_box,
+                tag: "#text".to_string(),
+                text: txt,
+                rect: rect_vp,
+                clip_rect: walk.frame_clip,
+                style,
+                frame_origin: walk.frame_origin.clone(),
+                ..Default::default()
+            });
+            return;
+        }
+
+        // Only process Element nodes (nodeType == 1) beyond this point.
+        if node_type != 1 {
+            return;
+        }
+
+        let attrs = parse_attrs(walk.attributes.get(u), &walk.bundle.strings);
+
+        // Check if element has a Blink layout entry.
+        let agg_opt = walk.layout_map.get(&u);
+        if agg_opt.is_none() {
+            if walk.has_laid_out_desc[u] {
+                // E.g. `display: contents` or `<html>` wrapper with laid-out children -> pass through!
+                for &c in &walk.dom_children[u] {
+                    walk_dom(c, parent_box, parent_style, parent_paint_order, walk);
+                }
+            } else if walk.has_text_desc[u] {
+                // Truly `display: none` element containing hidden text (e.g. prompt injection trap).
+                // Emit a hidden box so `extractor` strips it and accurately reports `stripped_hidden`.
+                let mut hidden_style = parent_style.clone();
+                hidden_style.display = DisplayMode::None;
+                walk.ctx.boxes.push(RawLayoutBox {
+                    key,
+                    parent: parent_box,
+                    tag,
+                    text: collect_raw_dom_text(
+                        u,
+                        walk.dom_children,
+                        walk.node_types,
+                        walk.node_values,
+                        &walk.bundle.strings,
+                    ),
+                    style: hidden_style,
+                    frame_origin: walk.frame_origin.clone(),
+                    ..Default::default()
+                });
+            }
+            return;
+        }
+
+        let agg = agg_opt.unwrap();
+        let style_indices = agg
+            .styles_idx
+            .and_then(|si| walk.layout_styles.get(si))
+            .and_then(|v| v.as_array());
+
+        let (mut style, own_bg_alpha, overflow_scrollable) = parse_computed_style(
+            style_indices,
+            &walk.bundle.strings,
+            parent_style,
+            agg,
+            &tag,
+            walk.base_stacking_order,
+            walk.is_top_doc,
+            parent_paint_order,
+        );
+
+        let mut rect_vp = doc_rect_to_vp(
+            agg.rect_doc,
+            walk.scroll_x,
+            walk.scroll_y,
+            walk.frame_offset_x,
+            walk.frame_offset_y,
+        );
+        // Unresolved external/deferred SVG `<use>` elements report a `[0, 0, 0, 0]` box in Blink,
+        // which also gets clipped by `<svg>`'s UA default `overflow: hidden`. Inherit the enclosing
+        // `<svg>`'s rendered bounds so hygiene & visual-clue extraction reflect the visible icon.
+        if tag == "use" && rect_vp.is_degenerate() {
+            let mut cur = parent_box;
+            for _ in 0..8 {
+                let Some(pb) = cur else {
+                    break;
+                };
+                let ancestor = &walk.ctx.boxes[pb];
+                if !ancestor.rect.is_degenerate() {
+                    rect_vp = ancestor.rect;
+                    break;
+                }
+                if ancestor.tag == "svg" {
+                    break;
+                }
+                cur = ancestor.parent;
+            }
+        }
+
+        // Fetch AXTree info for this backendNodeId.
+        let ax = if backend_id > 0 {
+            walk.bundle.ax_map.get(&backend_id)
+        } else {
+            None
+        };
+
+        let id_attr = attrs.get("id").cloned();
+        let name_attr = attrs.get("name").cloned();
+        let for_attr = attrs.get("for").cloned();
+        let input_type = attrs.get("type").map(|s| s.to_ascii_lowercase());
+        let placeholder = attrs.get("placeholder").cloned();
+        let href = attrs
+            .get("href")
+            .or_else(|| attrs.get("xlink:href"))
+            .cloned();
+        let src = attrs.get("src").cloned();
+        let alt = attrs.get("alt").cloned();
+        let title_attr = attrs.get("title").cloned();
+        let classes: Vec<String> = attrs
+            .get("class")
+            .map(|c| c.split_whitespace().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+
+        let aria_hidden = attrs
+            .get("aria-hidden")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let mut aria_modal = attrs
+            .get("aria-modal")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let mut aria_expanded = parse_opt_bool(attrs.get("aria-expanded"));
+        let mut aria_checked = parse_opt_bool(attrs.get("aria-checked"));
+        let mut aria_disabled = attrs
+            .get("aria-disabled")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let aria_labelledby = attrs.get("aria-labelledby").cloned();
+        let mut role_attr = attrs.get("role").cloned();
+        let mut aria_label = attrs.get("aria-label").cloned();
+
+        let is_checkable =
+            tag == "input" && matches!(input_type.as_deref(), Some("checkbox") | Some("radio"));
+
+        // Live form control state from DOMSnapshot.
+        let mut value = walk
+            .input_values
+            .get(&u)
+            .or_else(|| walk.text_values.get(&u))
+            .cloned()
+            .or_else(|| {
+                if tag == "input" && !is_checkable {
+                    attrs.get("value").cloned()
+                } else {
+                    None
+                }
+            });
+
+        let mut select_options_info: Vec<SelectOptionInfo> = Vec::new();
+        let mut select_options: Vec<String> = Vec::new();
+        let mut selected_option_index: Option<usize> = None;
+        if tag == "select" {
+            collect_select_options(
+                u,
+                walk.dom_children,
+                walk.node_types,
+                walk.node_names,
+                walk.node_values,
+                walk.attributes,
+                walk.option_selected,
+                &walk.bundle.strings,
+                false,
+                &mut select_options_info,
+            );
+            for (idx, opt) in select_options_info.iter().enumerate() {
+                select_options.push(opt.text.clone());
+                if opt.selected {
+                    selected_option_index = Some(idx);
+                    value = Some(opt.text.clone());
+                }
+            }
+            if value.is_none() {
+                if let Some(first) = select_options_info.first() {
+                    selected_option_index = Some(0);
+                    value = Some(first.text.clone());
+                }
+            }
+        }
+
+        // Authoritative live checked state from Blink DOMSnapshot `inputChecked` (never OR with
+        // the static HTML `checked` attribute, which remains present after unchecking!).
+        let mut checked = if is_checkable {
+            Some(walk.input_checked.contains(&u))
+        } else {
+            None
+        };
+
+        let mut interactivity = InteractivitySignals {
+            is_focusable: attrs.contains_key("tabindex")
+                || matches!(
+                    tag.as_str(),
+                    "a" | "button" | "input" | "select" | "textarea"
+                ),
+            is_focused: false,
+            has_click_listener: walk.is_clickable.contains(&u)
+                || attrs.contains_key("onclick")
+                || style.cursor_pointer,
+            has_input_listener: matches!(tag.as_str(), "input" | "textarea" | "select")
+                || attrs.contains_key("oninput")
+                || attrs.contains_key("onchange"),
+            disabled: attrs.contains_key("disabled"),
+            readonly: attrs.contains_key("readonly"),
+            required: attrs.contains_key("required"),
+            checked,
+            selected: false,
+            scrollable_x: overflow_scrollable.0 && agg.scrollable_x,
+            scrollable_y: overflow_scrollable.1 && agg.scrollable_y,
+        };
+
+        // Merge native Blink Accessibility tree signals (roles, live focus/disabled/checked/modal,
+        // and accessible names for inputs/landmarks/icon-buttons/Shadow DOM without leaking
+        // camouflaged child text!).
+        if let Some(ax_info) = ax {
+            interactivity.is_focused |= ax_info.focused;
+            interactivity.disabled |= ax_info.disabled;
+            interactivity.readonly |= ax_info.readonly;
+            interactivity.required |= ax_info.required;
+            interactivity.selected |= ax_info.selected;
+            aria_modal |= ax_info.modal;
+            aria_disabled |= ax_info.disabled;
+            if aria_expanded.is_none() {
+                aria_expanded = ax_info.expanded;
+            }
+            if aria_checked.is_none() {
+                aria_checked = ax_info.checked;
+            }
+            if checked.is_none() && ax_info.checked.is_some() {
+                checked = ax_info.checked;
+                interactivity.checked = checked;
+            }
+            if value.is_none()
+                && matches!(tag.as_str(), "input" | "textarea" | "select")
+                && ax_info.value.is_some()
+            {
+                value = ax_info.value.clone();
+            }
+            if role_attr.is_none() && !ax_info.ignored {
+                if let Some(ref ax_role) = ax_info.role {
+                    if let Some(mapped) = map_ax_role_to_aria(ax_role, &tag) {
+                        role_attr = Some(mapped.to_string());
+                    }
+                }
+            }
+            if aria_label.is_none() && !ax_info.ignored {
+                if let Some(ref ax_name) = ax_info.name {
+                    let trimmed = ax_name.trim();
+                    let safe_for_ax_name = matches!(
+                        tag.as_str(),
+                        "input"
+                            | "select"
+                            | "textarea"
+                            | "img"
+                            | "canvas"
+                            | "dialog"
+                            | "nav"
+                            | "form"
+                            | "aside"
+                            | "section"
+                            | "main"
+                            | "header"
+                            | "footer"
+                            | "svg"
+                    ) || walk.dom_children[u].is_empty()
+                        || aria_labelledby.is_some();
+                    if !trimmed.is_empty() && safe_for_ax_name {
+                        aria_label = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        // Dialog / modal opaque backdrop signal.
+        if aria_modal || (tag == "dialog" && style.display != DisplayMode::None) || tag == "body" {
+            style.is_opaque_backdrop = true;
+        } else {
+            style.is_opaque_backdrop = own_bg_alpha >= 0.35 && style.opacity >= 0.35;
+        }
+
+        // Check if this <img> was deferred by our Lean Fetch interceptor.
+        let resolved_src = src.as_deref().map(|s| resolve_url(walk.doc_url, s));
+        let is_skipped_asset = tag == "img"
+            && resolved_src
+                .as_deref()
+                .is_some_and(|u_abs| walk.ctx.deferred_image_urls.contains(u_abs));
+
+        // Do not emit `<html>` itself as a box (it has root size and can confuse parent checks);
+        // pass through its style to `<body>`.
+        if tag == "html" {
+            for &c in &walk.dom_children[u] {
+                walk_dom(c, parent_box, &style, style.stacking_order, walk);
+            }
+            return;
+        }
+
+        let box_idx = walk.ctx.boxes.len();
+        let target_info = NodeTargetInfo {
+            backend_node_id: backend_id,
+            frame_id: walk.frame_id.to_string(),
+            session_id: walk.bundle.session_id.clone(),
+            tag: tag.clone(),
+            input_type: input_type.clone(),
+            rect_vp,
+            frame_offset_x: walk.frame_offset_x,
+            frame_offset_y: walk.frame_offset_y,
+            src: resolved_src.or_else(|| src.clone()),
+            checked,
+            select_options: select_options_info,
+            selected_option_index,
+        };
+        walk.ctx.targets.insert(key, target_info);
+
+        let child_style_snapshot = style.clone();
+        let my_paint_order = style.stacking_order;
+
+        walk.ctx.boxes.push(RawLayoutBox {
+            key,
+            parent: parent_box,
+            tag: tag.clone(),
+            role_attr,
+            aria_label,
+            aria_labelledby,
+            aria_hidden,
+            aria_modal,
+            aria_expanded,
+            aria_checked,
+            aria_disabled,
+            input_type,
+            id_attr,
+            name_attr,
+            for_attr,
+            classes,
+            text: String::new(),
+            value,
+            placeholder,
+            href,
+            src: src.clone(),
+            alt,
+            title_attr,
+            select_options,
+            rect: rect_vp,
+            clip_rect: walk.frame_clip,
+            style,
+            interactivity,
+            frame_origin: walk.frame_origin.clone(),
+            is_skipped_asset,
+        });
+
+        // Stitch nested in-process OR out-of-process (OOPIF) iframe documents underneath this `<iframe>` box!
+        let mut stitched_iframe = false;
+        if let Some(&child_doc_raw) = walk.content_doc_indices.get(&u) {
+            if child_doc_raw >= 0 {
+                let child_clip = match walk.frame_clip {
+                    Some(prev) => prev.intersect(&rect_vp).or(Some(Rect::default())),
+                    None => Some(rect_vp),
+                };
+                let iframe_fallback_url = src
+                    .as_deref()
+                    .map(|s| resolve_url(walk.doc_url, s))
+                    .unwrap_or_else(|| walk.doc_url.to_string());
+                emit_document(
+                    walk.ctx,
+                    walk.bundle,
+                    walk.visited_docs,
+                    child_doc_raw as usize,
+                    Some(box_idx),
+                    rect_vp.x,
+                    rect_vp.y,
+                    child_clip,
+                    walk.frame_origin.clone(),
+                    my_paint_order,
+                    false,
+                    &iframe_fallback_url,
+                );
+                stitched_iframe = true;
+            }
+        }
+        if !stitched_iframe && tag == "iframe" && !walk.ctx.oopifs.is_empty() {
+            let iframe_resolved_src = src
+                .as_deref()
+                .map(|s| resolve_url(walk.doc_url, s))
+                .unwrap_or_default();
+            let described_frame_id = if backend_id > 0 {
+                walk.ctx
+                    .cdp
+                    .send(
+                        Some(&walk.bundle.session_id),
+                        "DOM.describeNode",
+                        json!({ "backendNodeId": backend_id, "depth": 0 }),
+                        Duration::from_secs(3),
+                    )
+                    .ok()
+                    .and_then(|v| {
+                        v.get("node")
+                            .and_then(|n| n.get("frameId"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string())
+                    })
+            } else {
+                None
+            };
+
+            let matched_idx = described_frame_id
+                .as_deref()
+                .and_then(|fid| {
+                    walk.ctx.oopifs.iter().enumerate().position(|(idx, o)| {
+                        !walk.ctx.visited_oopifs.contains(&idx)
+                            && (!o.target_id.is_empty() && o.target_id == fid
+                                || !o.root_frame_id.is_empty() && o.root_frame_id == fid)
+                    })
+                })
+                .or_else(|| {
+                    if iframe_resolved_src.is_empty() {
+                        None
+                    } else {
+                        walk.ctx.oopifs.iter().enumerate().position(|(idx, o)| {
+                            !walk.ctx.visited_oopifs.contains(&idx)
+                                && !o.target_url.is_empty()
+                                && o.target_url == iframe_resolved_src
+                        })
+                    }
+                });
+
+            if let Some(oidx) = matched_idx {
+                if walk.ctx.visited_oopifs.insert(oidx) {
+                    let oopif_bundle = &walk.ctx.oopifs[oidx];
+                    let child_clip = match walk.frame_clip {
+                        Some(prev) => prev.intersect(&rect_vp).or(Some(Rect::default())),
+                        None => Some(rect_vp),
+                    };
+                    let fallback = if !oopif_bundle.target_url.is_empty() {
+                        oopif_bundle.target_url.clone()
+                    } else if !iframe_resolved_src.is_empty() {
+                        iframe_resolved_src
+                    } else {
+                        walk.doc_url.to_string()
+                    };
+                    let mut oopif_visited_docs = HashSet::new();
+                    emit_document(
+                        walk.ctx,
+                        oopif_bundle,
+                        &mut oopif_visited_docs,
+                        0,
+                        Some(box_idx),
+                        rect_vp.x,
+                        rect_vp.y,
+                        child_clip,
+                        walk.frame_origin.clone(),
+                        my_paint_order,
+                        false,
+                        &fallback,
+                    );
+                }
+            }
+        }
+
+        // Descend into normal DOM + Shadow DOM children (skip `<textarea>` text child since
+        // its live value is already in `value`).
+        if tag != "textarea" && tag != "select" {
+            for &c in &walk.dom_children[u] {
+                walk_dom(
+                    c,
+                    Some(box_idx),
+                    &child_style_snapshot,
+                    my_paint_order,
+                    walk,
+                );
+            }
+        }
+
+        // Blink omits layout boxes for external/deferred `<svg><use href|xlink:href="#...">`
+        // sprite references. When `<svg>` itself IS laid out and no `<use>` box was emitted,
+        // synthesize a lightweight `<use>` child inheriting `<svg>`'s rect & style so `extractor`
+        // can surface `#icon-...` sprite fragment clues while respecting `<svg>` hygiene.
+        if tag == "svg" && !walk.ctx.boxes[box_idx + 1..].iter().any(|b| b.tag == "use") {
+            if let Some((use_dom_idx, use_href, use_aria_hidden)) = find_svg_use_href(
+                u,
+                walk.dom_children,
+                walk.node_types,
+                walk.node_names,
+                walk.attributes,
+                &walk.bundle.strings,
+            ) {
+                let use_bid = walk.backend_node_ids.get(use_dom_idx).copied().unwrap_or(0);
+                let use_key = make_node_key(walk.frame_hash, use_bid, use_dom_idx);
+                walk.ctx.boxes.push(RawLayoutBox {
+                    key: use_key,
+                    parent: Some(box_idx),
+                    tag: "use".to_string(),
+                    aria_hidden: use_aria_hidden,
+                    href: Some(use_href),
+                    rect: rect_vp,
+                    clip_rect: walk.frame_clip,
+                    style: child_style_snapshot,
+                    frame_origin: walk.frame_origin.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Inline interactive wrappers with `font-size: 0` or block children (`<a><img ...></a>`)
+        // can report a 0-height rect in Blink even when their visible child is non-degenerate.
+        // Expand degenerate non-clipped interactive controls to the union of visually opaque children.
+        let is_interactive_wrapper = matches!(tag.as_str(), "a" | "button")
+            || matches!(
+                walk.ctx.boxes[box_idx].role_attr.as_deref(),
+                Some("link" | "button" | "tab" | "menuitem" | "switch")
+            );
+        if is_interactive_wrapper
+            && walk.ctx.boxes[box_idx].rect.is_degenerate()
+            && !walk.ctx.boxes[box_idx].style.overflow_hidden
+        {
+            let mut expanded = Rect::default();
+            for i in (box_idx + 1)..walk.ctx.boxes.len() {
+                let desc = &walk.ctx.boxes[i];
+                if desc.rect.is_degenerate()
+                    || desc.rect.right() <= -20.0
+                    || desc.rect.bottom() <= -100.0
+                    || (desc.style.overflow_hidden && (desc.rect.w <= 1.5 || desc.rect.h <= 1.5))
+                {
+                    continue;
+                }
+                // Verify effective opacity & visibility along ancestor chain back to `box_idx`.
+                let mut eff_op = 1.0f32;
+                let mut vis_ok = true;
+                let mut cur = Some(i);
+                while let Some(ci) = cur {
+                    let cb = &walk.ctx.boxes[ci];
+                    if cb.style.display == DisplayMode::None
+                        || cb.style.visibility != Visibility::Visible
+                    {
+                        vis_ok = false;
+                        break;
+                    }
+                    eff_op *= cb.style.opacity;
+                    if ci == box_idx {
+                        break;
+                    }
+                    cur = cb.parent;
+                }
+                if vis_ok && eff_op >= 0.05 {
+                    expanded = union_rect(expanded, desc.rect);
+                }
+            }
+            if !expanded.is_degenerate() {
+                walk.ctx.boxes[box_idx].rect = expanded;
+                if let Some(target) = walk.ctx.targets.get_mut(&key) {
+                    target.rect_vp = expanded;
+                }
+            }
+        }
+    }
+
+    let mut walk = DocWalk {
+        ctx,
+        bundle,
+        visited_docs,
+        doc_url: &doc_url,
+        frame_id: &frame_id,
+        frame_hash,
+        frame_offset_x,
+        frame_offset_y,
+        scroll_x,
+        scroll_y,
+        frame_clip,
+        frame_origin: &current_frame_origin,
+        base_stacking_order,
+        is_top_doc,
+        node_types: &node_types,
+        node_names: &node_names,
+        node_values: &node_values,
+        backend_node_ids: &backend_node_ids,
+        attributes: &attributes,
+        dom_children: &dom_children,
+        layout_map: &layout_map,
+        layout_styles: &layout_styles,
+        text_values: &text_values,
+        input_values: &input_values,
+        input_checked: &input_checked,
+        option_selected: &option_selected,
+        is_clickable: &is_clickable,
+        content_doc_indices: &content_doc_indices,
+        has_laid_out_desc: &has_laid_out_desc,
+        has_text_desc: &has_text_desc,
+    };
+
+    let root_style = ComputedStyleSummary::default();
+    for &r in &dom_roots {
+        walk_dom(
+            r,
+            parent_box_idx,
+            &root_style,
+            base_stacking_order,
+            &mut walk,
+        );
+    }
+}
+
+fn ingest_ax_tree(ax_val: &Value, out: &mut HashMap<i64, AxNodeInfo>) {
+    let Some(nodes) = ax_val.get("nodes").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for node in nodes {
+        let Some(bid) = node.get("backendDOMNodeId").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        if bid <= 0 {
+            continue;
+        }
+        let ignored = node
+            .get("ignored")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let role = node
+            .get("role")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let name = node
+            .get("name")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let value = node
+            .get("value")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let mut info = AxNodeInfo {
+            role,
+            name,
+            value,
+            ignored,
+            ..Default::default()
+        };
+
+        if let Some(props) = node.get("properties").and_then(|v| v.as_array()) {
+            for prop in props {
+                let pname = prop.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let pval = prop.get("value").and_then(|v| v.get("value"));
+                match pname {
+                    "focused" => info.focused = pval.and_then(|v| v.as_bool()).unwrap_or(false),
+                    "disabled" => info.disabled = pval.and_then(|v| v.as_bool()).unwrap_or(false),
+                    "readonly" => info.readonly = pval.and_then(|v| v.as_bool()).unwrap_or(false),
+                    "required" => info.required = pval.and_then(|v| v.as_bool()).unwrap_or(false),
+                    "modal" => info.modal = pval.and_then(|v| v.as_bool()).unwrap_or(false),
+                    "expanded" => info.expanded = pval.and_then(|v| v.as_bool()),
+                    "selected" => info.selected = pval.and_then(|v| v.as_bool()).unwrap_or(false),
+                    "checked" => {
+                        info.checked = match pval {
+                            Some(Value::Bool(b)) => Some(*b),
+                            Some(Value::String(s)) => match s.as_str() {
+                                "true" => Some(true),
+                                "false" => Some(false),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Prefer non-ignored AX entries if Chrome emits multiple entries for the same backendDOMNodeId.
+        match out.get(&bid) {
+            Some(existing) if !existing.ignored && info.ignored => {}
+            _ => {
+                out.insert(bid, info);
+            }
+        }
+    }
+}
+
+fn map_ax_role_to_aria(ax_role: &str, tag: &str) -> Option<&'static str> {
+    // Let native HTML element semantics handle standard tags cleanly.
+    if matches!(
+        tag,
+        "a" | "button"
+            | "input"
+            | "select"
+            | "textarea"
+            | "img"
+            | "svg"
+            | "canvas"
+            | "video"
+            | "iframe"
+            | "nav"
+            | "main"
+            | "header"
+            | "footer"
+            | "aside"
+            | "form"
+            | "dialog"
+            | "table"
+            | "tr"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+    ) {
+        return None;
+    }
+    match ax_role {
+        "button" => Some("button"),
+        "link" => Some("link"),
+        "textbox" => Some("textbox"),
+        "searchbox" => Some("searchbox"),
+        "checkbox" => Some("checkbox"),
+        "radio" => Some("radio"),
+        "combobox" => Some("combobox"),
+        "listbox" => Some("listbox"),
+        "tab" => Some("tab"),
+        "tablist" => Some("tablist"),
+        "menuitem" | "menuitemcheckbox" | "menuitemradio" => Some("menuitem"),
+        "menu" | "menubar" => Some("menu"),
+        "switch" => Some("switch"),
+        "dialog" => Some("dialog"),
+        "alertdialog" => Some("alertdialog"),
+        "alert" => Some("alert"),
+        "status" => Some("status"),
+        "navigation" => Some("navigation"),
+        "main" => Some("main"),
+        "banner" => Some("banner"),
+        "contentinfo" => Some("contentinfo"),
+        "complementary" => Some("complementary"),
+        "form" => Some("form"),
+        "search" => Some("search"),
+        "toolbar" => Some("toolbar"),
+        "heading" => Some("heading"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_computed_style(
+    style_indices: Option<&Vec<Value>>,
+    strings: &[String],
+    parent: &ComputedStyleSummary,
+    agg: &LayoutNodeAggregate,
+    tag: &str,
+    base_stacking_order: u32,
+    is_top_doc: bool,
+    parent_paint_order: u32,
+) -> (ComputedStyleSummary, f32, (bool, bool)) {
+    let get = |idx: usize| -> &str {
+        let Some(arr) = style_indices else {
+            return "";
+        };
+        let Some(si) = arr.get(idx).and_then(|v| v.as_i64()) else {
+            return "";
+        };
+        if si < 0 || (si as usize) >= strings.len() {
+            ""
+        } else {
+            strings[si as usize].as_str()
+        }
+    };
+
+    let display = match get(0) {
+        "none" => DisplayMode::None,
+        "block" => DisplayMode::Block,
+        "inline" => DisplayMode::Inline,
+        "inline-block" => DisplayMode::InlineBlock,
+        "flex" | "inline-flex" => DisplayMode::Flex,
+        "grid" | "inline-grid" => DisplayMode::Grid,
+        "table" | "inline-table" => DisplayMode::Table,
+        "table-row" => DisplayMode::TableRow,
+        "table-cell" => DisplayMode::TableCell,
+        "list-item" => DisplayMode::ListItem,
+        "contents" => DisplayMode::Contents,
+        "" => DisplayMode::Block,
+        _ => DisplayMode::Other,
+    };
+
+    let visibility = match get(1) {
+        "hidden" => Visibility::Hidden,
+        "collapse" => Visibility::Collapse,
+        _ => Visibility::Visible,
+    };
+
+    let opacity = get(2)
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+
+    let color = parse_css_color(get(3)).unwrap_or(parent.color);
+    let own_bg = parse_css_color(get(4)).unwrap_or(Rgba::TRANSPARENT);
+    let effective_bg = agg.blended_bg.unwrap_or_else(|| {
+        if own_bg.a > 0.01 {
+            own_bg.composite_over(parent.background_color)
+        } else {
+            parent.background_color
+        }
+    });
+
+    let font_size_px = parse_px(get(5)).unwrap_or(parent.font_size_px);
+    let z_index = get(6).parse::<i32>().unwrap_or(0);
+
+    let ov = get(7);
+    let ov_x = get(8);
+    let ov_y = get(9);
+    let is_clip_val = |s: &str| matches!(s, "hidden" | "clip" | "scroll" | "auto");
+    let is_scroll_val = |s: &str| matches!(s, "scroll" | "auto");
+    // Only apply `overflow_hidden` clipping on containers (not `body`/`html`, where viewport clips).
+    let overflow_hidden = tag != "body"
+        && tag != "html"
+        && (is_clip_val(ov) || is_clip_val(ov_x) || is_clip_val(ov_y));
+    let scrollable_x = tag != "body" && tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_x));
+    let scrollable_y = tag != "body" && tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_y));
+
+    let pos = get(10);
+    let position_fixed_or_sticky = matches!(pos, "fixed" | "sticky");
+    let cursor_pointer = get(11) == "pointer";
+    let pointer_events_none = get(12) == "none";
+
+    let stacking_order = map_paint_order(
+        agg.paint_order,
+        parent_paint_order,
+        base_stacking_order,
+        is_top_doc,
+    );
+
+    let summary = ComputedStyleSummary {
+        display,
+        visibility,
+        opacity,
+        font_size_px,
+        color,
+        background_color: effective_bg,
+        z_index,
+        creates_stacking_context: agg.creates_stacking_context
+            || z_index != 0
+            || position_fixed_or_sticky,
+        stacking_order,
+        is_opaque_backdrop: false, // set by caller with modal/body logic
+        overflow_hidden,
+        pointer_events_none,
+        cursor_pointer,
+        position_fixed_or_sticky,
+    };
+
+    (summary, own_bg.a, (scrollable_x, scrollable_y))
+}
+
+fn map_paint_order(
+    raw_paint_order: i64,
+    parent_paint_order: u32,
+    base_stacking_order: u32,
+    is_top_doc: bool,
+) -> u32 {
+    if raw_paint_order < 0 {
+        return parent_paint_order;
+    }
+    let po = raw_paint_order as u32;
+    if is_top_doc {
+        po.saturating_add(1).saturating_mul(10_000)
+    } else {
+        base_stacking_order.saturating_add(po.saturating_add(1).min(9_999))
+    }
+}
+
+fn doc_rect_to_vp(
+    r: Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    frame_offset_x: f32,
+    frame_offset_y: f32,
+) -> Rect {
+    Rect::new(
+        r.x - scroll_x + frame_offset_x,
+        r.y - scroll_y + frame_offset_y,
+        r.w,
+        r.h,
+    )
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    if a.area() <= 0.0 {
+        return b;
+    }
+    if b.area() <= 0.0 {
+        return a;
+    }
+    let x1 = a.x.min(b.x);
+    let y1 = a.y.min(b.y);
+    let x2 = a.right().max(b.right());
+    let y2 = a.bottom().max(b.bottom());
+    Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
+}
+
+fn parse_rect_4(val: Option<&Value>) -> Rect {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Rect::default();
+    };
+    if arr.len() < 4 {
+        return Rect::default();
+    }
+    let x = arr[0].as_f64().unwrap_or(0.0) as f32;
+    let y = arr[1].as_f64().unwrap_or(0.0) as f32;
+    let w = arr[2].as_f64().unwrap_or(0.0) as f32;
+    let h = arr[3].as_f64().unwrap_or(0.0) as f32;
+    Rect::new(x, y, w.max(0.0), h.max(0.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_select_options(
+    u: usize,
+    dom_children: &[Vec<usize>],
+    node_types: &[i64],
+    node_names: &[i64],
+    node_values: &[i64],
+    attributes: &[Value],
+    option_selected: &HashSet<usize>,
+    strings: &[String],
+    parent_disabled: bool,
+    out: &mut Vec<SelectOptionInfo>,
+) {
+    let mut raw_attr_selected: Vec<bool> = Vec::new();
+    let start_len = out.len();
+
+    #[allow(clippy::too_many_arguments)]
+    fn rec(
+        u: usize,
+        dom_children: &[Vec<usize>],
+        node_types: &[i64],
+        node_names: &[i64],
+        node_values: &[i64],
+        attributes: &[Value],
+        option_selected: &HashSet<usize>,
+        strings: &[String],
+        parent_disabled: bool,
+        out: &mut Vec<SelectOptionInfo>,
+        raw_attr_selected: &mut Vec<bool>,
+    ) {
+        for &c in &dom_children[u] {
+            let cname = str_at(strings, node_names.get(c).copied()).to_ascii_lowercase();
+            if cname == "option" {
+                let attrs = parse_attrs(attributes.get(c), strings);
+                let txt = collect_raw_dom_text(c, dom_children, node_types, node_values, strings);
+                let val = attrs.get("value").cloned();
+                let live_selected = option_selected.contains(&c);
+                let disabled = parent_disabled || attrs.contains_key("disabled");
+                let display = if !txt.is_empty() {
+                    txt
+                } else {
+                    val.clone().unwrap_or_default()
+                };
+                raw_attr_selected.push(attrs.contains_key("selected"));
+                out.push(SelectOptionInfo {
+                    text: display,
+                    value: val,
+                    selected: live_selected,
+                    disabled,
+                });
+            } else if cname == "optgroup" {
+                let attrs = parse_attrs(attributes.get(c), strings);
+                let grp_disabled = parent_disabled || attrs.contains_key("disabled");
+                rec(
+                    c,
+                    dom_children,
+                    node_types,
+                    node_names,
+                    node_values,
+                    attributes,
+                    option_selected,
+                    strings,
+                    grp_disabled,
+                    out,
+                    raw_attr_selected,
+                );
+            }
+        }
+    }
+
+    rec(
+        u,
+        dom_children,
+        node_types,
+        node_names,
+        node_values,
+        attributes,
+        option_selected,
+        strings,
+        parent_disabled,
+        out,
+        &mut raw_attr_selected,
+    );
+
+    // Fallback to static HTML `selected` attribute ONLY if Blink's authoritative `optionSelected`
+    // set contained no entry for this `<select>`.
+    if !out[start_len..].iter().any(|o| o.selected) {
+        for (opt, attr_sel) in out[start_len..].iter_mut().zip(raw_attr_selected) {
+            opt.selected = attr_sel;
+        }
+    }
+}
+
+fn find_svg_use_href(
+    svg_u: usize,
+    dom_children: &[Vec<usize>],
+    node_types: &[i64],
+    node_names: &[i64],
+    attributes: &[Value],
+    strings: &[String],
+) -> Option<(usize, String, bool)> {
+    fn inline_style_hides(style: &str) -> bool {
+        style.split(';').any(|decl| {
+            let Some((k, v)) = decl.split_once(':') else {
+                return false;
+            };
+            let prop = k.trim();
+            let val = v.split_whitespace().next().unwrap_or("");
+            (prop.eq_ignore_ascii_case("display") && val.eq_ignore_ascii_case("none"))
+                || (prop.eq_ignore_ascii_case("visibility")
+                    && (val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("collapse")))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rec(
+        u: usize,
+        depth: usize,
+        inherited_aria_hidden: bool,
+        dom_children: &[Vec<usize>],
+        node_types: &[i64],
+        node_names: &[i64],
+        attributes: &[Value],
+        strings: &[String],
+    ) -> Option<(usize, String, bool)> {
+        if depth > 16 {
+            return None;
+        }
+        for &c in &dom_children[u] {
+            if node_types.get(c).copied() != Some(1) {
+                continue;
+            }
+            let cname = str_at(strings, node_names.get(c).copied()).to_ascii_lowercase();
+            if cname == "defs" || cname == "symbol" {
+                continue;
+            }
+            let attrs = parse_attrs(attributes.get(c), strings);
+            if attrs.contains_key("hidden")
+                || attrs.get("style").is_some_and(|s| inline_style_hides(s))
+            {
+                continue;
+            }
+            let aria_hidden = inherited_aria_hidden
+                || attrs
+                    .get("aria-hidden")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if cname == "use" {
+                if let Some(href) = attrs.get("href").or_else(|| attrs.get("xlink:href")) {
+                    if !href.trim().is_empty() {
+                        return Some((c, href.clone(), aria_hidden));
+                    }
+                }
+            }
+            if let Some(found) = rec(
+                c,
+                depth + 1,
+                aria_hidden,
+                dom_children,
+                node_types,
+                node_names,
+                attributes,
+                strings,
+            ) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    rec(
+        svg_u,
+        0,
+        false,
+        dom_children,
+        node_types,
+        node_names,
+        attributes,
+        strings,
+    )
+}
+
+fn collect_raw_dom_text(
+    u: usize,
+    dom_children: &[Vec<usize>],
+    node_types: &[i64],
+    node_values: &[i64],
+    strings: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    fn rec(
+        u: usize,
+        ch: &[Vec<usize>],
+        nts: &[i64],
+        nvs: &[i64],
+        strings: &[String],
+        parts: &mut Vec<String>,
+    ) {
+        if nts.get(u).copied() == Some(3) {
+            let s = str_at(strings, nvs.get(u).copied());
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            return;
+        }
+        for &c in &ch[u] {
+            rec(c, ch, nts, nvs, strings, parts);
+        }
+    }
+    rec(
+        u,
+        dom_children,
+        node_types,
+        node_values,
+        strings,
+        &mut parts,
+    );
+    parts.join(" ")
+}
+
+fn parse_attrs(val: Option<&Value>, strings: &[String]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return out;
+    };
+    let mut i = 0;
+    while i + 1 < arr.len() {
+        let k = str_at(strings, arr[i].as_i64()).to_ascii_lowercase();
+        let v = str_at(strings, arr[i + 1].as_i64());
+        if !k.is_empty() {
+            out.insert(k, v);
+        }
+        i += 2;
+    }
+    out
+}
+
+fn str_at(strings: &[String], idx: Option<i64>) -> String {
+    match idx {
+        Some(i) if i >= 0 && (i as usize) < strings.len() => strings[i as usize].clone(),
+        _ => String::new(),
+    }
+}
+
+fn i64_array(val: Option<&Value>) -> Vec<i64> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(|x| x.as_i64().unwrap_or(-1)).collect())
+        .unwrap_or_default()
+}
+
+fn parse_rare_bool(val: Option<&Value>) -> HashSet<usize> {
+    let mut set = HashSet::new();
+    if let Some(arr) = val.and_then(|v| v.get("index")).and_then(|v| v.as_array()) {
+        for x in arr {
+            if let Some(i) = x.as_u64() {
+                set.insert(i as usize);
+            }
+        }
+    }
+    set
+}
+
+fn parse_rare_string(val: Option<&Value>, strings: &[String]) -> HashMap<usize, String> {
+    let mut map = HashMap::new();
+    let Some(obj) = val else {
+        return map;
+    };
+    let indices = i64_array(obj.get("index"));
+    let values = i64_array(obj.get("value"));
+    for (&i, &si) in indices.iter().zip(values.iter()) {
+        if i >= 0 {
+            map.insert(i as usize, str_at(strings, Some(si)));
+        }
+    }
+    map
+}
+
+fn parse_rare_int(val: Option<&Value>) -> HashMap<usize, i64> {
+    let mut map = HashMap::new();
+    let Some(obj) = val else {
+        return map;
+    };
+    let indices = i64_array(obj.get("index"));
+    let values = i64_array(obj.get("value"));
+    for (&i, &v) in indices.iter().zip(values.iter()) {
+        if i >= 0 {
+            map.insert(i as usize, v);
+        }
+    }
+    map
+}
+
+fn parse_opt_bool(v: Option<&String>) -> Option<bool> {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_px(s: &str) -> Option<f32> {
+    let t = s.trim();
+    if let Some(num) = t.strip_suffix("px") {
+        num.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    } else {
+        t.parse::<f32>().ok().filter(|v| v.is_finite())
+    }
+}
+
+/// Parses Blink computed CSS colors (`rgb(...)`, `rgba(...)`, `rgb(r g b / a)`,
+/// `color(srgb r g b / a)`, `#rrggbb`, `transparent`).
+pub fn parse_css_color(input: &str) -> Option<Rgba> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("transparent") {
+        return Some(Rgba::TRANSPARENT);
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        return match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some(Rgba::new(r, g, b, 1.0))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Rgba::new(r, g, b, 1.0))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()? as f32 / 255.0;
+                Some(Rgba::new(r, g, b, a))
+            }
+            _ => None,
+        };
+    }
+
+    if let Some(inner) = s
+        .strip_prefix("rgba(")
+        .or_else(|| s.strip_prefix("rgb("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 3 {
+            let r = parse_color_channel(parts[0])?;
+            let g = parse_color_channel(parts[1])?;
+            let b = parse_color_channel(parts[2])?;
+            let a = if parts.len() >= 4 {
+                parse_alpha(parts[3]).unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            return Some(Rgba::new(r, g, b, a));
+        }
+    }
+
+    if let Some(inner) = s.strip_prefix("color(").and_then(|r| r.strip_suffix(')')) {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == '/' || c.is_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("srgb") {
+            let r = (parts[1].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (parts[2].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (parts[3].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let a = if parts.len() >= 5 {
+                parse_alpha(parts[4]).unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            return Some(Rgba::new(r, g, b, a));
+        }
+    }
+
+    None
+}
+
+fn parse_color_channel(s: &str) -> Option<u8> {
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = pct.parse::<f32>().ok()?.clamp(0.0, 100.0);
+        Some(((p / 100.0) * 255.0).round() as u8)
+    } else {
+        Some(s.parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8)
+    }
+}
+
+fn parse_alpha(s: &str) -> Option<f32> {
+    if let Some(pct) = s.strip_suffix('%') {
+        Some((pct.parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
+    } else {
+        Some(s.parse::<f32>().ok()?.clamp(0.0, 1.0))
+    }
+}
+
+fn make_node_key(frame_hash: u32, backend_node_id: i64, fallback_idx: usize) -> RawNodeKey {
+    let low = if backend_node_id > 0 {
+        backend_node_id as u32
+    } else {
+        0x8000_0000u32 | (fallback_idx as u32)
+    };
+    RawNodeKey(((frame_hash as u64) << 32) | (low as u64))
+}
+
+fn fnv1a_32(s: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+pub fn extract_origin(raw_url: &str) -> String {
+    if let Ok(u) = url::Url::parse(raw_url) {
+        let origin = u.origin().ascii_serialization();
+        if origin != "null" {
+            return origin;
+        }
+    }
+    raw_url.to_string()
+}
+
+pub fn resolve_url(base_url: &str, relative_or_abs: &str) -> String {
+    if let Ok(base) = url::Url::parse(base_url) {
+        if let Ok(joined) = base.join(relative_or_abs) {
+            return joined.to_string();
+        }
+    }
+    relative_or_abs.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_modern_and_classic_blink_css_colors() {
+        assert_eq!(
+            parse_css_color("rgb(255, 128, 0)"),
+            Some(Rgba::new(255, 128, 0, 1.0))
+        );
+        assert_eq!(
+            parse_css_color("rgba(0, 0, 0, 0)"),
+            Some(Rgba::new(0, 0, 0, 0.0))
+        );
+        assert_eq!(
+            parse_css_color("rgba(15, 23, 42, 0.5)"),
+            Some(Rgba::new(15, 23, 42, 0.5))
+        );
+        assert_eq!(
+            parse_css_color("rgb(255 255 255 / 50%)"),
+            Some(Rgba::new(255, 255, 255, 0.5))
+        );
+        assert_eq!(
+            parse_css_color("color(srgb 1 0 0.5 / 0.8)"),
+            Some(Rgba::new(255, 0, 128, 0.8))
+        );
+        assert_eq!(parse_css_color("transparent"), Some(Rgba::TRANSPARENT));
+        assert_eq!(
+            parse_css_color("#f4f4f4"),
+            Some(Rgba::new(244, 244, 244, 1.0))
+        );
+    }
+}

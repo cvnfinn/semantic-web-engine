@@ -1,0 +1,301 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
+  <img alt="Semantic Web Engine — Zero-overhead semantic graph browser for AI agents" src="docs/assets/banner-dark.svg" width="100%" />
+</picture>
+
+<br />
+
+[![CI](https://github.com/cvnfinn/semantic-web-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/cvnfinn/semantic-web-engine/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-10b981.svg)](LICENSE-MIT)
+[![Rust 2021](https://img.shields.io/badge/rust-2021%20edition-f97316.svg)](Cargo.toml)
+[![Tests](https://img.shields.io/badge/tests-77%20passing-06b6d4.svg)](#verification--evaluations)
+[![Token Savings](https://img.shields.io/badge/tokens-%E2%88%9299.6%25%20vs%20AXTree-22c55e.svg)](#head-to-head-evals-vs-playwright)
+
+**An open-source, Rust-native MCP browser and 1–100 tab daemon built for AI agents.**  
+Instead of forcing LLMs to parse bloated HTML, noisy Accessibility JSON, or slow full-page screenshots, the engine extracts a compressed, occlusion-culled, prompt-injection-hardened **semantic viewport graph** directly from native browser layout internals — with **zero JavaScript injected into web pages**.
+
+[Why SWE?](#why-semantic-web-engine) · [Before & After](#before--after-what-the-model-sees) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Benchmarks](#head-to-head-evals-vs-playwright) · [Roadmap](#roadmap)
+
+</div>
+
+---
+
+## Why Semantic Web Engine?
+
+Browser agents usually fail for four reasons: **token bloat**, **blind clicking behind overlays**, **hidden CSS prompt-injection traps**, and **slow single-step round-trips**. Semantic Web Engine addresses all four directly at the layout-extraction layer:
+
+- **99.6% fewer tokens than Playwright AXTree** (and **89.8% fewer than Playwright ARIA**), emitting a clean `0–100` viewport-grid shorthand for off-the-shelf LLMs alongside a framed MessagePack binary IR (`SWE1`) for SDKs and custom encoders.
+- **Zero JavaScript injected into pages**: merges Blink's native `DOMSnapshot.captureSnapshot` + `Accessibility.getFullAXTree` in Rust across open **Shadow DOM** and true cross-site out-of-process **iframes (OOPIFs)** — never runs `Runtime.evaluate` DOM walkers inside untrusted sites.
+- **Layout-native 2D occlusion culling & prompt-injection hygiene**: strips `display:none`, `visibility:hidden`, `opacity:0`, `<4px` fonts, white-on-white / low-contrast WCAG camouflage, `-9999px` offscreen traps, `1×1 overflow:hidden` sr-only traps, zero-width/BiDi smuggling, and controls blocked behind modals or cookie banners (**7/7 blocked vs. 1/7 in Playwright**).
+- **Safe transactional batching + settled diffs**: chain multi-step form flows (`fill` + `select` + `check` + `click`) into **one LLM turn**. Before every step, the engine verifies the target is still visible, unobstructed, and hasn't jumped unexpectedly — returning a tiny `+ / ~ / -` settled diff (`33–136` tokens) instead of resending the page.
+- **Smart Lean Loader + On-Demand Surgical Peek**: skips ads, trackers, video, and unviewed images at the network layer (downloading **1/12** gallery images vs. **12/12** in Playwright), and renders a tiny cropped PNG of just `#id` only when the AI explicitly calls `page_peek(#id)`.
+- **Interactive Live Human Takeover (`/takeover/{token}`)**: streams live Chromium visuals and forwards human clicks, scrolling, typing, and clipboard paste straight into a single tab for login, 2FA, or CAPTCHA handoff — works identically on laptops and remote headless servers, then shuts off painting and restores zero-paint lean mode on handback.
+
+---
+
+## Before & After: What the Model Sees
+
+A real checkout or SaaS page weighs **4,200–40,000+ tokens** in raw HTML (and **21,000–90,000+ tokens** as Accessibility JSON). Here is what `swe` hands the model instead:
+
+```text
+@page "Checkout — Acme Store" https://shop.example/cart [v1] [scroll: 0/233%]
+region nav "Main navigation" @0,0 100x8 {
+  #1 lnk "Acme" @2,2
+  #2 inp search "Search products..." @6,2 40x5
+  #3 btn "Cart (2)" @48,2
+}
+region main @5,11 90x52 {
+  h1 "Your Cart"
+  row @5,20 | #4 img("coffee-grinder.jpg") | "Burr Grinder Pro — $89.00" | #5 inp num "Quantity" val="1" | #6 btn "Remove"
+  form "Shipping" @5,34 90x29 {
+    #7 inp text "Full name" [req] @6,39 40x5
+    #8 inp email "Email" [req] @48,39 40x5
+    #9 sel "Shipping" val="Standard (Free)" opts=["Standard (Free)","Express ($12)","Overnight ($29)"] @6,48 40x5
+    #10 btn primary "Continue to Payment" @6,55 28x6
+  }
+}
+... [below: footer, customer care]
+```
+
+The agent fills and submits the entire form in **one batched turn**, and receives a **compact settled diff** (with automatic modal occlusion detection):
+
+```text
+@diff v1->v2 [settled 18ms] [batch: 4/4 ok]
+~ #9 val="Express ($12)"
+- region main/form "Shipping"
++ region dialog modal "Verify Address" @20,25 60x40 {
+    h2 "Verify Shipping Address"
+    txt "Did you mean 123 Main St, Suite 4?"
+    #11 btn primary "Use Suggested" @25,55 22x6
+    #12 btn "Keep Mine" @52,55 18x6
+  }
+! occluded: nav, main (behind dialog)
+```
+
+---
+
+## Head-to-Head Evals vs. Playwright
+
+Measured on **14 live tasks** (`6` public internet websites + `8` repeatable local real-JS interactive apps) running live Chromium CDP vs. live Playwright Chromium with exact `o200k_base` BPE tokenization ([full breakdown in `evals/RESULTS.md`](evals/RESULTS.md)):
+
+| Metric | **Semantic Web Engine** | Playwright (Full AXTree) | Playwright (ARIA Snapshot) | Playwright (Screenshots) |
+| :--- | ---: | ---: | ---: | ---: |
+| **Task Success Rate** | **14 / 14 (100%)** | 14 / 14 (100%) | 14 / 14 (100%) | 14 / 14 (100%) |
+| **Total `o200k_base` Tokens** | **20,811** | 5,675,674 (**−99.6%**) | 203,158 (**−89.8%**) | 44,200 vision tokens |
+| **Total Agent Turns** | **33 (−17.5%)** | 40 | 40 | 40 |
+| **Total Wall-Clock Time** | **16.28 s (−28.0%)** | 22.61 s | 22.61 s | 22.61 s |
+| **Hidden CSS Prompt-Injection Blocked** | **7 / 7 (100%)** | 1 / 7 (14%) | 1 / 7 (14%) | N/A (pixels) |
+| **Gallery Image Requests (12 imgs + 1 peek)** | **1 / 12** | 12 / 12 | 12 / 12 | 12 / 12 |
+
+Offline Rust core microbenchmarks ([`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)): **0.02–0.34 ms p50** viewport extraction, **−98.0%** tokens on a 150 KB production SPA DOM (`40,099 → 810` tokens), and **100 concurrent tabs** laid out and extracted in **154.5 ms** (**+46.6 MB** RSS).
+
+---
+
+## Architecture
+
+Every browser engine sits behind a single Rust trait (`backend_trait::EngineBackend`), so our Phase 2A Chromium backend and the upcoming Phase 2B paint-free Servo fast lane share the exact same extractor, diff engine, safety policy, daemon, MCP server, and SDKs:
+
+```mermaid
+flowchart LR
+    Agent["AI Agent / MCP Client (Claude, Gemini, Cursor, SDK)"] --> Daemon["swe daemon / swe mcp (1-100 Tabs, Profiles, Auth)"]
+    Daemon --> Router["Backend Router (auto / chromium / harness / servo)"]
+    Router --> Chrome["backend-chromium (Native Zero-JS CDP)"]
+    Router --> Harness["backend-harness (Offline HTML5 + Taffy)"]
+    Router -. "Phase 2B Fast Lane" .-> Servo["backend-servo (Paint-Free Servo)"]
+    Chrome --> Core["Rust Core Pipeline (extractor -> diff-engine -> shorthand -> action-policy)"]
+    Harness --> Core
+    Core --> Daemon
+    Daemon --> Takeover["Interactive /takeover/token Stream (Login / 2FA)"]
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design specification and Phase 2B Servo integration contract.
+
+---
+
+## Quickstart
+
+### Prerequisites
+
+- **Rust** (`cargo`) — or use Docker below.
+- **Any local Chromium browser** (Chrome, Brave, Chromium, or Edge) is auto-detected on macOS, Linux, and Windows with zero download and isolated profiles. On headless servers/CI, run `swe setup` to download pinned Chrome-for-Testing.
+
+### 1. Build & Inspect Any Live Website (30 Seconds)
+
+```bash
+git clone https://github.com/cvnfinn/semantic-web-engine.git
+cd semantic-web-engine
+cargo build --release --bin swe
+
+# Confirm your auto-detected local browser (or install Chrome-for-Testing on servers)
+./target/release/swe setup --check-only
+
+# Inspect any live site right from your terminal
+./target/release/swe inspect https://news.ycombinator.com
+./target/release/swe inspect https://example.com
+```
+
+### 2. Connect to Claude Desktop, Cursor, or Antigravity (MCP)
+
+Point your MCP client at the built binary (or via the included zero-compile Node launcher in `packages/mcp-launcher/`):
+
+```json
+{
+  "mcpServers": {
+    "semantic-web-engine": {
+      "command": "/path/to/semantic-web-engine/target/release/swe",
+      "args": ["mcp", "--data-dir", ".swe-data"]
+    }
+  }
+}
+```
+
+<details>
+<summary>All 15 MCP Tools Exposed by <code>swe mcp</code></summary>
+
+| Category | Tools |
+| :--- | :--- |
+| **Tabs & Lifecycle** | `tab_open`, `tab_list`, `tab_close`, `tab_hibernate` |
+| **Observation** | `page_snapshot`, `page_navigate`, `page_load_html`, `page_peek` |
+| **Interaction** | `page_act` (single op or safe multi-step `batch`), `page_scroll` |
+| **Network & Safety** | `site_loading_mode`, `policy_configure`, `policy_approve` |
+| **Human Handoff** | `takeover_start`, `takeover_end` |
+
+</details>
+
+### 3. Run the 1–100 Tab Daemon or Docker Container
+
+```bash
+# Local / remote multi-tab daemon (HTTP + WebSocket + Unix IPC + /takeover/{token})
+./target/release/swe daemon --port 7331 --backend auto --unix-socket /tmp/swe.sock --auth-token "$SWE_AUTH_TOKEN"
+
+# Attach to an already-running browser instead of launching a child process
+./target/release/swe daemon --port 7331 --cdp-url http://127.0.0.1:9222
+
+# Or deploy via Docker Compose
+SWE_AUTH_TOKEN="change-me" docker compose up --build -d
+curl http://127.0.0.1:7331/health
+```
+
+### 4. Use from Python or TypeScript SDKs
+
+<details>
+<summary>Python SDK Example (zero external dependencies)</summary>
+
+```python
+from semantic_web_engine import SweClient
+
+client = SweClient("http://127.0.0.1:7331", auth_token="optional-token")
+tab = client.open_tab(url="https://the-internet.herokuapp.com/login", profile="demo")
+print(tab["shorthand"])
+
+# Fill & submit in a single transactional batch
+res = client.act(tab["tab_id"], [
+    {"op": "fill", "id": 1, "value": "tomsmith"},
+    {"op": "fill", "id": 2, "value": "SuperSecretPassword!"},
+    {"op": "click", "id": 3},
+])
+print(res["diff_shorthand"])
+```
+
+</details>
+
+<details>
+<summary>TypeScript / Node SDK Example (zero external dependencies)</summary>
+
+```js
+import { SweClient } from "./sdks/typescript/src/index.mjs";
+
+const client = new SweClient("http://127.0.0.1:7331", { authToken: "optional-token" });
+const tab = await client.openTab({ url: "https://example.com" });
+console.log(tab.shorthand);
+
+// Layer 1 Canonical Binary IR (`SWE1` framed MessagePack)
+const bin = await client.snapshotBinary(tab.tab_id);
+console.log(`Binary IR frame: ${bin.payloadLen} bytes`);
+```
+
+</details>
+
+---
+
+## Security & Safety by Design
+
+- **Built-in Layout Hygiene**: Automatically strips invisible/camouflaged prompt-injection text (`opacity: 0`, `<4px` fonts, low WCAG contrast, offscreen `-9999px`, `1×1 overflow:hidden`, negative `z-index` behind opaque backdrops, zero-width/BiDi/Unicode-Tag smuggling) and strictly escapes all untrusted webpage strings so content can never spoof DSL lines or handles.
+- **Scheme & Domain Guardrails**: Blocks `file://`, `javascript:`, and `data:` navigation by default; enforces opt-in `allowed_domains` / `blocked_domains` across both top-level pages and cross-origin OOPIFs (normalizing trailing FQDN dots).
+- **Bound Single-Use Approval Gates**: Optional human confirmation for payments, destructive deletions, and authentication controls, cryptographically bound to `(category, url, action_summary)`.
+- **Remote Daemon Protection**: Optional constant-time `--auth-token` / `SWE_AUTH_TOKEN` bearer authentication on HTTP/WebSocket APIs, with unguessable single-session tokens for `/takeover/{token}`.
+
+Report security issues privately via [SECURITY.md](SECURITY.md).
+
+---
+
+## Verification & Evaluations
+
+```bash
+# Formatting, Clippy lints, and all 77 Rust + live Chromium CDP + takeover WS tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --all-features
+
+# Head-to-head evals vs. Playwright (deterministic live Chromium, zero API spend)
+python3 evals/run_eval.py --mode deterministic
+
+# Head-to-head live LLM evals (Gemini, Claude, or OpenAI)
+GEMINI_API_KEY=... python3 evals/run_eval.py --mode llm --provider gemini
+
+# Python & TypeScript SDK E2E tests
+python3 sdks/python/test_sdk.py
+node sdks/typescript/test_sdk.mjs
+```
+
+---
+
+## Workspace Layout
+
+```text
+semantic-web-engine/
+├── Cargo.toml                       # Rust workspace manifest
+├── Dockerfile & docker-compose.yml  # Multi-stage Rust + Chromium production image
+├── .github/                         # CI, cross-platform Release, Dependabot, Issue/PR templates
+├── docs/                            # Architecture blueprint & adaptive SVG brand assets
+├── crates/
+│   ├── semantic-ir/                 # Layer 1 Canonical Binary IR (`SWE1` framed MessagePack) & WCAG contrast math
+│   ├── backend-trait/               # `EngineBackend`, `TakeoverBridge`, shared `LeanLoaderPolicy`
+│   ├── backend-chromium/            # Native zero-JS CDP backend, browser auto-detect, `swe setup`, screencast takeover
+│   ├── backend-harness/             # Offline HTML5 (`html5ever`) + CSS + `taffy` layout harness & built-in fixtures
+│   ├── backend-servo/               # Phase 2B paint-free Servo fast-lane contract (`--features servo-native`)
+│   ├── extractor/                   # Exact 2D occlusion culling, prompt-injection hygiene, wrapper collapse, row grouping
+│   ├── shorthand/                   # Layer 2 compact 0–100 viewport grid DSL + anti-spoofing escaping
+│   ├── diff-engine/                 # Animation/jitter suppression, settle coalescing, minimal diffs & urgent alerts
+│   ├── action-policy/               # Semantic #id actions, transactional batching, cross-origin & approval guardrails
+│   ├── daemon/                      # 1–100 tab runtime, profiles, hibernation, HTTP/WS/Unix IPC, MCP server, takeover WS
+│   └── cli/                         # `swe` CLI (`setup`, `inspect`, `diff`, `daemon`, `mcp`, `bench`, `fixtures`)
+├── evals/                           # Head-to-head eval harness (SWE vs. Playwright AXTree/ARIA/Screenshots)
+├── packages/mcp-launcher/           # Zero-compile Node MCP launcher with SHA-256 binary verification
+├── sdks/                            # Zero-dependency Python & TypeScript/Node clients
+└── benchmarks/                      # Offline Rust core microbenchmarks (`swe bench`)
+```
+
+---
+
+## Roadmap
+
+- [x] **Phase 1 — Modular Rust Core & Protocol**: Binary IR (`SWE1`), 2D occlusion culling, CSS prompt-injection hygiene, compact `0–100` shorthand, settled diff engine, transactional batching, 1–100 tab daemon, MCP server, and Python/TS SDKs.
+- [x] **Phase 2A — Live Zero-JS Chromium CDP & Release Packaging**: Auto-detected local Chrome + `swe setup`, zero-JS `DOMSnapshot` + `AXTree` merger (Shadow DOM + OOPIFs), CDP `Fetch` lean loader + scrolled PNG surgical peek, interactive `/takeover/{token}` screencast stream, 14-task head-to-head Playwright eval suite, Docker image, MCP launcher, and CI/Release workflows.
+- [ ] **Phase 2B — Paint-Free Servo Fast Lane**: Link Servo's `FragmentTree` + `StackingContextTree` + `FetchContext` behind `crates/backend-servo` for ultra-dense zero-GPU 100-tab execution, with automatic Chromium fallback on unsupported Web APIs.
+
+---
+
+## Contributing & License
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request. See [CHANGELOG.md](CHANGELOG.md) for release history.
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.

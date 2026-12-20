@@ -1,0 +1,45 @@
+name: Bug report
+description: Report a layout, CDP, occlusion, daemon, MCP, or SDK bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thanks for reporting a bug! For security vulnerabilities (such as prompt-injection hygiene bypasses
+        or policy escapes), please use our private Security Advisory link instead of a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected to see.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps or minimal HTML / URL
+      description: Share the `swe` command, MCP call, or minimal HTML snippet that reproduces the issue.
+      placeholder: |
+        ./target/release/swe inspect https://example.com
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - auto (Chromium CDP for http/s, Harness for fixture://)
+        - chromium (native CDP)
+        - harness (offline html5ever + taffy)
+        - servo
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Rust version, and Chromium/Chrome version (`swe setup --check-only`).
+      placeholder: "macOS 15 arm64, rustc 1.100.0, Chrome 159"
+    validations:
+      required: false

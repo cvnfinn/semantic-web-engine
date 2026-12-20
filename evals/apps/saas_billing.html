@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MetricFlow — SaaS Billing Dashboard</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
+    main { max-width: 900px; margin: 24px auto; background: #fff; padding: 24px; border-radius: 10px; }
+    .controls { display: flex; gap: 12px; margin-bottom: 16px; align-items: center; }
+    input, select { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td { text-align: left; padding: 10px; border-bottom: 1px solid #e2e8f0; }
+    button.danger { background: #dc2626; color: #fff; border: none; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+    .banner { margin-top: 16px; padding: 12px; background: #eff6ff; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Billing &amp; Usage — MetricFlow</h1>
+    <div class="controls">
+      <label for="search-inv">Filter invoices</label>
+      <input id="search-inv" type="search" placeholder="Search customer or ID" />
+      <label for="period-sel">Period</label>
+      <select id="period-sel">
+        <option value="30d">Last 30 days</option>
+        <option value="90d">Last 90 days</option>
+        <option value="365d">Last 12 months</option>
+      </select>
+    </div>
+    <div id="kpi-summary">Active Plan: Enterprise | Period: 30d | Visible Invoices: 4</div>
+    <table>
+      <thead><tr><th>Invoice</th><th>Customer</th><th>Amount</th><th>Action</th></tr></thead>
+      <tbody id="inv-body"></tbody>
+    </table>
+    <div class="banner" id="action-log">Action log: idle</div>
+  </main>
+  <script>
+    const DATA = [
+      { id: 'INV-101', customer: 'Acme Robotics', amount: '$4,200', period: '30d' },
+      { id: 'INV-102', customer: 'Helios Cloud', amount: '$8,950', period: '90d' },
+      { id: 'INV-103', customer: 'Northwind Labs', amount: '$1,750', period: '30d' },
+      { id: 'INV-104', customer: 'Orbital AI', amount: '$12,400', period: '90d' },
+    ];
+    const body = document.getElementById('inv-body');
+    const search = document.getElementById('search-inv');
+    const period = document.getElementById('period-sel');
+    const kpi = document.getElementById('kpi-summary');
+    const log = document.getElementById('action-log');
+
+    function render() {
+      const q = search.value.trim().toLowerCase();
+      const p = period.value;
+      const rows = DATA.filter(r => {
+        const periodOk = p === '365d' || (p === '90d') || r.period === '30d';
+        const qOk = !q || r.id.toLowerCase().includes(q) || r.customer.toLowerCase().includes(q);
+        return periodOk && qOk;
+      });
+      kpi.textContent = `Active Plan: Enterprise | Period: ${p} | Visible Invoices: ${rows.length}`;
+      body.innerHTML = '';
+      for (const r of rows) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${r.id}</td><td>${r.customer}</td><td>${r.amount}</td><td><button type="button" data-id="${r.id}">Export ${r.id}</button></td>`;
+        tr.querySelector('button').addEventListener('click', () => {
+          log.textContent = `Action log: EXPORTED_${r.id}_${p}`;
+        });
+        body.appendChild(tr);
+      }
+    }
+    search.addEventListener('input', render);
+    period.addEventListener('change', render);
+    render();
+  </script>
+</body>
+</html>

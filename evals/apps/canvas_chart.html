@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Telemetry Canvas — Surgical Peek &amp; Coordinate Click</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #fff; color: #0f172a; }
+    canvas { border: 1px solid #94a3b8; display: block; margin-top: 12px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Quarterly Throughput Chart</h1>
+  <p>Click the Q3 Peak bar (3rd column, right-of-center) on the canvas chart to inspect Q3 telemetry.</p>
+  <canvas id="revenue-chart" aria-label="Quarterly Throughput Bar Chart" width="600" height="300"></canvas>
+  <p id="chart-status">Selected quarter: none</p>
+  <script>
+    const canvas = document.getElementById('revenue-chart');
+    const ctx = canvas.getContext('2d');
+    const bars = [
+      { label: 'Q1', x: 60, y: 180, w: 90, h: 90, color: '#64748b', val: '$1.2M' },
+      { label: 'Q2', x: 190, y: 140, w: 90, h: 130, color: '#3b82f6', val: '$1.8M' },
+      { label: 'Q3', x: 320, y: 60, w: 90, h: 210, color: '#16a34a', val: '$3.4M' },
+      { label: 'Q4', x: 450, y: 110, w: 90, h: 160, color: '#6366f1', val: '$2.5M' },
+    ];
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, 600, 300);
+    ctx.font = 'bold 16px sans-serif';
+    for (const b of bars) {
+      ctx.fillStyle = b.color;
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(b.label, b.x + 32, 290);
+      ctx.fillText(b.val, b.x + 18, b.y - 8);
+    }
+    canvas.addEventListener('click', (e) => {
+      const r = canvas.getBoundingClientRect();
+      const x = e.clientX - r.left;
+      const y = e.clientY - r.top;
+      for (const b of bars) {
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          document.getElementById('chart-status').textContent = `Selected quarter: ${b.label} (${b.val})`;
+          return;
+        }
+      }
+      document.getElementById('chart-status').textContent = `Selected quarter: miss (${Math.round(x)},${Math.round(y)})`;
+    });
+  </script>
+</body>
+</html>

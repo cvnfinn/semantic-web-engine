@@ -1,0 +1,15 @@
+{
+  "name": "@swe/client",
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cvnfinn/semantic-web-engine.git",
+    "directory": "sdks/typescript"
+  },
+  "homepage": "https://github.com/cvnfinn/semantic-web-engine#readme",
+  "type": "module",
+  "description": "Zero-dependency TypeScript/JavaScript client for the Semantic Web Engine daemon (shorthand + SWE1 binary IR)",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts"
+}
