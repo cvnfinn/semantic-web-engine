@@ -1332,9 +1332,22 @@ async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcast
         "lagged binary WS subscriber must receive a lossless Snapshot resync frame"
     );
 
-    // Drain any remaining queued burst alerts briefly before testing hibernated navigation broadcast.
-    while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(40), ws_bin.next()).await
-    {
+    // Drain remaining buffered burst alerts cleanly until the final `burst-279` sentinel arrives
+    // (avoids timing races on slower CI runners where TCP flushing pauses >40ms).
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < drain_deadline {
+        let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(150), ws_bin.next()).await
+        else {
+            break;
+        };
+        if let Message::Binary(bytes) = msg {
+            if let Ok((WireMessage::Alert(a), _)) = decode_frame(&bytes) {
+                if a.message == "burst-279" {
+                    break;
+                }
+            }
+        }
     }
 
     // Hibernate `t1`, then navigate `t1` via HTTP -> subscribed WS MUST STILL receive Diff + UnexpectedNavigation Alert!
@@ -1352,7 +1365,8 @@ async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcast
 
     let mut saw_nav_diff = false;
     let mut saw_nav_alert = false;
-    for _ in 0..2 {
+    let nav_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_nav_diff && saw_nav_alert) && tokio::time::Instant::now() < nav_deadline {
         let msg = tokio::time::timeout(Duration::from_secs(2), ws_bin.next())
             .await
             .expect("timed out waiting for hibernated-tab navigation broadcast")
@@ -1367,6 +1381,7 @@ async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcast
             WireMessage::Alert(a) if a.kind == AlertKind::UnexpectedNavigation => {
                 saw_nav_alert = true;
             }
+            WireMessage::Alert(a) if a.message.starts_with("burst-") => continue,
             other => panic!("unexpected binary frame: {other:?}"),
         }
     }
