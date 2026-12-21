@@ -285,6 +285,7 @@ semantic-web-engine/
 
 - [x] **Phase 1 — Modular Rust Core & Protocol**: Binary IR (`SWE1`), 2D occlusion culling, CSS prompt-injection hygiene, compact `0–100` shorthand, settled diff engine, transactional batching, 1–100 tab daemon, MCP server, and Python/TS SDKs.
 - [x] **Phase 2A — Live Zero-JS Chromium CDP & Release Packaging**: Auto-detected local Chrome + `swe setup`, zero-JS `DOMSnapshot` + `AXTree` merger (Shadow DOM + OOPIFs), CDP `Fetch` lean loader + scrolled PNG surgical peek, interactive `/takeover/{token}` screencast stream, 14-task head-to-head Playwright eval suite, Docker image, MCP launcher, and CI/Release workflows.
+- [ ] **v0.2 — Composable Zero-LLM Agent Primitives** ([Blueprint](docs/V02_BLUEPRINT.md)): Desired-state conditional form reconciliation (`converge`), zero-config `swe.lock.json` skill compilation with paused-tab caller-delegated `yield`/`resume` (`detour` vs. `harden`), pure-Rust `.sweatlas` lateral teleporting (`warp`), and opaque RAM handle transfer with echo redaction.
 - [ ] **Phase 2B — Paint-Free Servo Fast Lane**: Link Servo's `FragmentTree` + `StackingContextTree` + `FetchContext` behind `crates/backend-servo` for ultra-dense zero-GPU 100-tab execution, with automatic Chromium fallback on unsupported Web APIs.
 
 ---
