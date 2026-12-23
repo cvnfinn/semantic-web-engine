@@ -994,13 +994,27 @@ fn form_steps(
             .filter(|_| matches == 1)
             .map(|(r, f)| (*r, f.matches[0]))
         else {
+            let mut candidates = Vec::new();
+            for (_, f) in found {
+                if matches > 1 && f.matches.is_empty() {
+                    continue;
+                }
+                for c in f.candidates {
+                    if !candidates.contains(&c) {
+                        candidates.push(c);
+                        if candidates.len() >= MAX_CANDIDATES {
+                            break;
+                        }
+                    }
+                }
+                if candidates.len() >= MAX_CANDIDATES {
+                    break;
+                }
+            }
             return Err(BatchHalt::TargetNotUnique {
                 target: Box::new(target(TargetRole::Input)),
                 matches: matches as u32,
-                candidates: {
-                    let all = found.into_iter().flat_map(|(_, f)| f.candidates);
-                    all.take(MAX_CANDIDATES).collect()
-                },
+                candidates,
             });
         };
         let node = page.nodes.iter().find(|n| n.stable_key == key.0);
@@ -1038,8 +1052,17 @@ fn form_steps(
             (_, SemanticRole::Select) if options.is_empty() => {
                 "it is a list of the page's own, open it and click the option".into()
             }
-            // shortcut: an option goes by its text here, add its `value` once the layout has it
-            (Some(v), SemanticRole::Select) if !options.iter().any(|o| same(o, v)) => {
+            (Some(v), SemanticRole::Select)
+                if !options.iter().any(|o| same(o, v))
+                    && !boxed.select_option_values.iter().any(|o| same(o, v))
+                    && !v
+                        .trim()
+                        .strip_suffix('…')
+                        .filter(|s| s.chars().count() > 38)
+                        .is_some_and(|prefix| {
+                            options.iter().any(|o| o.trim().starts_with(prefix))
+                        }) =>
+            {
                 format!("it has no option {v:?}")
             }
             _ => String::new(),

@@ -283,6 +283,16 @@ fn launch_managed_chrome(
         (p, Some(tmp))
     };
 
+    #[cfg(unix)]
+    let mut cmd = {
+        // Chrome quits when the pipe on its fd 3 closes. Our end is `child.stdin`, which the OS
+        // closes however this process dies, so Chrome cannot outlive a killed daemon.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", r#"exec "$0" "$@" 3<&0 4>/dev/null </dev/null"#]);
+        c.arg(&detected.path);
+        c
+    };
+    #[cfg(not(unix))]
     let mut cmd = Command::new(&detected.path);
     let is_headless_shell = detected
         .path
@@ -300,6 +310,8 @@ fn launch_managed_chrome(
 
     cmd.args([
         "--remote-debugging-port=0",
+        #[cfg(unix)]
+        "--remote-debugging-pipe",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
@@ -345,9 +357,11 @@ fn launch_managed_chrome(
     }
     cmd.arg("about:blank");
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.stdin(Stdio::piped());
+    #[cfg(not(unix))]
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| {
         BackendError::Unavailable(format!(
