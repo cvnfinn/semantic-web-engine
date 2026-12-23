@@ -1802,7 +1802,8 @@ async fn keys_go_to_the_field_that_is_named() {
     let fill = |at: &str| format!(r#"{{"op":"fill","value":"2026-12-31",{at}}}"#);
     let mut cases = Vec::new();
     cases.extend(both("text", text, press("1"), due, "key=1"));
-    cases.extend(both("function key", text, press("F5"), due, "key=F5"));
+    // Chrome on Linux reloads the page on F5.
+    cases.extend(both("function key", text, press("F2"), due, "key=F2"));
     // 46 is the number of Delete, and of the point as a character.
     let point = "<input aria-label=Due onkeydown=\"if(event.keyCode==46){value='';event.preventDefault()}\" oninput=say(value)>";
     cases.extend(both("point", point, keys("1.5"), due, "1.5"));
