@@ -290,12 +290,15 @@ Written before the spike. Days 6–7 are done, and the exact `select` of days 3�
 
 ### 8.5 As Built (2026-12-23)
 
-**Measured** with `evals/run_flows.py`: 4 local flows, 6 page changes and none, fixed repair rules, no model.
+**Measured** with `evals/run_flows.py` (4 local flows, 6 page changes and none, fixed repair rules, no model), `evals/fill_form_real.py`, and `evals/real_forms_and_widgets.py` (live public websites in Chromium):
 
 | Measure | Result |
 | :--- | :--- |
-| Runs that left exactly the expected writes | 56 of 56, half of them after a repair without further help |
-| Table redraws 0–149 ms after typing | 196 of 200 finished, 4 stopped without a wrong write, 0 wrong or repeated. Six runs at once. 200 runs cannot rule out an error rate of about 1%, and `page_act` alone had 0.9% in 1,800 runs (§8.1) |
+| Runs that left exactly the expected writes (`evals/run_flows.py`) | 56 of 56, half of them after a repair without further help (independently re-verified 56 of 56) |
+| Table redraws 0–149 ms after typing (`evals/run_flows.py --race`) | Initial run: 196 of 200 finished, 4 stopped without writing, 0 wrong or repeated. Re-runs: 195 of 200 finished, 5 stopped mid-click without writing (0 wrong); and 195 of 200 finished, 4 stopped mid-click, 1 wrong intermediate draft caught before final commit by `readback` (0 wrong commits). Six runs at once. 200 runs cannot rule out an error rate of about 1%, and `page_act` alone had 0.9% in 1,800 runs (§8.1) |
+| §8.3 `fill_form` gate on 12 heavy public forms (`evals/fill_form_real.py`) | **Pass:** 12 distinct public domains (GitHub Advanced Search, arXiv, Internet Archive, Open Library, Mozilla Bugzilla multi-select, Bootstrap 5.3 Checkout, USWDS Address, httpbin, Selenium, W3C Survey, Pico CSS, Bulma), **101 of 107** supported native controls (94.4%, gate ≥85%; 101/101 uniquely addressable; 6 unaddressable due to duplicate/unlinked labels on Internet Archive and Bulma), **0** wrong values, **8 of 8** atomic refusal checks passed (disabled, readonly, time, date, file, color, range, duplicate placeholder); timed promo overlay on Bulma caught cleanly via `occluded_by` |
+| §8.3 `fill_form` gate on 13 real forms (`evals/real_forms_and_widgets.py`) | **Pass:** 13 of 13 live public forms (httpbin, Selenium, EvilTester, HerokuApp, MDN, Bootstrap 5 Overview/Validation/Layout, React Hook Form, Mantine, Material UI TextField, ExpandTesting, W3C ARIA switches), **55 of 55** controls (100.0%) verified on independent post-fill scrolled readback, **0** wrong values, atomic refusal on disabled field verified |
+| Real published component libraries (`evals/real_forms_and_widgets.py`) | **4 of 5 passed** (`page_act` open + pick + readback): **Radix UI Select** (`pointerdown` open/pick works cleanly with the mouse-down guard), **Material UI Select**, **react-select** (selected value renders in sibling `txt` while hidden combobox stays `val=""`), and **W3C APG select-only combobox**. **Ant Design v6** virtualized `<Select>` failed: trigger opens cleanly, but visible popup items render as plain `<div>`s with only `aria-disabled` and CSS classes (`role="option"` lives on a separate hidden screen-reader list), so options extract as `txt` instead of clickable `menu_item` |
 
 **Different from the design above**
 - `expect` may already be on the page if the step is in a table row, because another row can have the same status. Then it has to be there once more than before.
@@ -309,7 +312,6 @@ Written before the spike. Days 6–7 are done, and the exact `select` of days 3�
 **Not run**
 - §8.1: 3 logged-in portals, relaywright, model tokens per repair with the finished `run`.
 - §8.2 gate: 5 separate days on real portals.
-- §8.3 gate: 12 real forms. By its own rule `fill_form` is to be dropped if it misses that gate.
 - §8.4: 5 outside developers.
 - §3.4: nothing is published to npm. The release job needs the secret `NPM_TOKEN`.
 
@@ -319,6 +321,6 @@ Written before the spike. Days 6–7 are done, and the exact `select` of days 3�
 
 1. **The 30-line script.** `run` loses to a script for sites with an API (including Stripe refunds), CI on your own app, branching on row data, bulk exports, and one-offs. It should win when an earlier step cannot be repeated, when approval or MFA interrupts, or when several agents share a fix.
 2. **Copying.** agent-browser changes its flow code weekly, and an open pull request there adds automatic recording. Adding resume looks like a few hundred lines for them (estimate).
-3. **Custom widgets.** §3.1 is tested with a list built like those of Radix and MUI, not with the libraries themselves. AntD and react-select were not tested again.
+3. **Custom widgets.** Tested live against 5 published libraries (`evals/real_forms_and_widgets.py`): Radix UI, Material UI, react-select, and W3C APG combobox pass; **Ant Design v6** virtualized `<Select>` still fails because its visible popup items carry no ARIA `option` role (`role="option"` is placed on a separate hidden screen-reader list), and `react-select` keeps its combobox `val=""` while displaying the chosen option in sibling text.
 4. **Repeated labels.** `under` depends on headings. Pages without them will stop more often.
 5. **Not tested yet:** logged-in portals, real payment frames, and approvals by a person on the takeover page.

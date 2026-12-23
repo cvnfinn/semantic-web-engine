@@ -29,6 +29,7 @@ pub struct DomNode {
     /// Marked true when `LeanLoaderPolicy` deferred fetching this image/media.
     pub is_skipped_asset: bool,
     pub select_options: Vec<String>,
+    pub select_option_values: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +110,7 @@ impl DomDocument {
                     scroll_y: 0.0,
                     is_skipped_asset: false,
                     select_options: Vec::new(),
+                    select_option_values: Vec::new(),
                 });
             }
             NodeData::Text { contents } => {
@@ -129,6 +131,7 @@ impl DomDocument {
                     scroll_y: 0.0,
                     is_skipped_asset: false,
                     select_options: Vec::new(),
+                    select_option_values: Vec::new(),
                 });
                 return idx;
             }
@@ -228,6 +231,7 @@ impl DomDocument {
                     scroll_y: 0.0,
                     is_skipped_asset,
                     select_options: Vec::new(),
+                    select_option_values: Vec::new(),
                 });
 
                 // Collect <title> and <style> inner text directly.
@@ -259,6 +263,7 @@ impl DomDocument {
                     scroll_y: 0.0,
                     is_skipped_asset: false,
                     select_options: Vec::new(),
+                    select_option_values: Vec::new(),
                 });
                 return idx;
             }
@@ -287,22 +292,25 @@ impl DomDocument {
         for i in 0..self.nodes.len() {
             if self.nodes[i].tag == "select" {
                 let mut opts = Vec::new();
+                let mut opt_values = Vec::new();
                 let mut selected_val = None;
                 let kids = self.nodes[i].children.clone();
                 for &c in &kids {
                     if self.nodes[c].tag == "option" {
                         let txt = self.collect_subtree_text(c);
+                        let attr_val = self.nodes[c].attrs.get("value").cloned();
                         let label = if txt.is_empty() {
-                            self.nodes[c]
-                                .attrs
-                                .get("value")
-                                .cloned()
-                                .unwrap_or_default()
+                            attr_val.clone().unwrap_or_default()
                         } else {
                             txt
                         };
                         if self.nodes[c].attrs.contains_key("selected") {
                             selected_val = Some(label.clone());
+                        }
+                        if let Some(v) = attr_val.filter(|v| !v.is_empty()) {
+                            opt_values.push(v);
+                        } else {
+                            opt_values.push(label.clone());
                         }
                         opts.push(label);
                     }
@@ -311,6 +319,7 @@ impl DomDocument {
                     selected_val = opts.first().cloned();
                 }
                 self.nodes[i].select_options = opts;
+                self.nodes[i].select_option_values = opt_values;
                 if self.nodes[i].runtime_value.is_none() {
                     self.nodes[i].runtime_value = selected_val;
                 }
@@ -386,6 +395,7 @@ impl DomDocument {
             scroll_y: 0.0,
             is_skipped_asset: false,
             select_options: Vec::new(),
+            select_option_values: Vec::new(),
         });
         self.nodes[idx].children = vec![text_idx];
     }

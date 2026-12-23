@@ -503,12 +503,24 @@ fn twins(args: &Args) -> Option<(&String, &String)> {
 /// Writes the file in one go, so that a crash leaves the old one.
 fn write_whole(path: &Path, text: &str) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(failed)?;
-    let new = path.with_extension("new");
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let new = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut file = std::fs::File::create(&new).map_err(failed)?;
-    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(failed)?;
-    file.sync_all().map_err(failed)?;
-    std::fs::rename(&new, path).map_err(failed)
+    if let Err(e) =
+        std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&new);
+        return Err(failed(e));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&new, path) {
+        let _ = std::fs::remove_file(&new);
+        return Err(failed(e));
+    }
+    Ok(())
 }
 
 /// Turns what was done in a tab into a flow, and gives the number of the action that each step was.

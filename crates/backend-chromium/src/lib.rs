@@ -83,7 +83,8 @@ impl ChromiumBackend {
                 .send(
                     None,
                     "Target.createBrowserContext",
-                    json!({ "disposeOnDetach": true }),
+                    // On a Chrome we launched, disposing on detach races with its exit and can cancel it.
+                    json!({ "disposeOnDetach": browser.attached_external }),
                     Duration::from_secs(5),
                 )
                 .ok()

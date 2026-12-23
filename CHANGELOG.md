@@ -57,6 +57,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - F1 to F12 and Insert had the key codes of letters, and `.` that of Delete.
 - Icon buttons with text only for screen readers had no name.
 - On macOS, every browser start left a copy of Chrome's app in the temp folder, and starting several at once failed now and then.
+- Headless Chrome no longer keeps running after `swe daemon` or `swe mcp` is stopped by a signal, killed, or crashes.
+- `run` atomic file writes now use a unique temp filename in the target directory instead of a shared `.new` sibling, preventing concurrent-save races.
+- `fill_form` now accepts `<select>` options by `<option value="...">` (as well as visible text and `…`-truncated labels), matching `select`.
+- `fill_form` `target_not_unique` candidate lists are now deduplicated and omit unrelated 0-match role fallbacks when multiple controls match.
+- Chromium AX roles `ListBoxOption` / `option` and DOM `aria-selected` are now preserved during snapshot extraction.
 
 ## [0.1.0] - 2026-12-20
 

@@ -903,6 +903,7 @@ fn emit_document(
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let mut aria_expanded = parse_opt_bool(attrs.get("aria-expanded"));
         let mut aria_checked = parse_opt_bool(attrs.get("aria-checked"));
+        let aria_selected = parse_opt_bool(attrs.get("aria-selected"));
         let mut aria_disabled = attrs
             .get("aria-disabled")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -929,6 +930,7 @@ fn emit_document(
 
         let mut select_options_info: Vec<SelectOptionInfo> = Vec::new();
         let mut select_options: Vec<String> = Vec::new();
+        let mut select_option_values: Vec<String> = Vec::new();
         if tag == "select" {
             collect_select_options(
                 u,
@@ -945,6 +947,11 @@ fn emit_document(
             );
             for opt in &select_options_info {
                 select_options.push(opt.text.clone());
+                if !opt.disabled {
+                    if let Some(val) = opt.value.as_deref().filter(|v| !v.is_empty()) {
+                        select_option_values.push(val.to_string());
+                    }
+                }
                 if opt.selected {
                     value = Some(opt.text.clone());
                 }
@@ -976,7 +983,7 @@ fn emit_document(
             readonly: attrs.contains_key("readonly"),
             required: attrs.contains_key("required"),
             checked,
-            selected: false,
+            selected: aria_selected == Some(true),
             scrollable_x: overflow_scrollable.0 && agg.scrollable_x,
             scrollable_y: overflow_scrollable.1 && agg.scrollable_y,
         };
@@ -1112,6 +1119,7 @@ fn emit_document(
             alt,
             title_attr,
             select_options,
+            select_option_values,
             rect: rect_vp,
             // What Chrome has not laid out can be hidden for good, so only the search of the whole
             // page may see it.
@@ -1498,6 +1506,7 @@ fn map_ax_role_to_aria(ax_role: &str, tag: &str) -> Option<&'static str> {
         "radio" => Some("radio"),
         "combobox" => Some("combobox"),
         "listbox" => Some("listbox"),
+        "listboxoption" | "option" => Some("option"),
         "tab" => Some("tab"),
         "tablist" => Some("tablist"),
         "menuitem" | "menuitemcheckbox" | "menuitemradio" => Some("menuitem"),
@@ -2218,5 +2227,13 @@ mod tests {
             parse_css_color("#f4f4f4"),
             Some(Rgba::new(244, 244, 244, 1.0))
         );
+    }
+
+    #[test]
+    fn maps_ax_listbox_option_role() {
+        assert_eq!(map_ax_role_to_aria("listboxoption", "div"), Some("option"));
+        assert_eq!(map_ax_role_to_aria("option", "li"), Some("option"));
+        // Native HTML elements keep their own semantics rather than overriding with AX roles.
+        assert_eq!(map_ax_role_to_aria("listboxoption", "button"), None);
     }
 }

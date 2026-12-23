@@ -30,9 +30,9 @@ Browser agents usually fail for four reasons: **token bloat**, **blind clicking 
 - **99.6% fewer tokens than Playwright AXTree** (and **89.8% fewer than Playwright ARIA**), emitting a clean `0–100` viewport-grid shorthand for off-the-shelf LLMs alongside a framed MessagePack binary IR (`SWE1`) for SDKs and custom encoders.
 - **Zero JavaScript injected into pages**: merges Blink's native `DOMSnapshot.captureSnapshot` + `Accessibility.getFullAXTree` in Rust across open **Shadow DOM** and true cross-site out-of-process **iframes (OOPIFs)** — never runs `Runtime.evaluate` DOM walkers inside untrusted sites.
 - **Layout-native 2D occlusion culling & prompt-injection hygiene**: strips `display:none`, `visibility:hidden`, `opacity:0`, `<4px` fonts, white-on-white / low-contrast WCAG camouflage, `-9999px` offscreen traps, `1×1 overflow:hidden` sr-only traps, zero-width/BiDi smuggling, and controls blocked behind modals or cookie banners (**7/7 blocked vs. 1/7 in Playwright**).
-- **Safe transactional batching + settled diffs**: chain multi-step form flows (`fill` + `select` + `check` + `click`) into **one LLM turn**. Before every step, the engine verifies the target is still visible, unobstructed, and hasn't jumped unexpectedly — returning a tiny `+ / ~ / -` settled diff (`33–136` tokens) instead of resending the page.
+- **Safe transactional batching + label-addressed `page_act` + mouse-down race abort**: target controls by `#id` or by semantic `{role, label, row, under}` (no CSS/XPath selectors), chain multi-step actions or fill entire native forms atomically with `fill_form`, and get compact settled diffs (`33–136` tokens). Right before clicking and again while the mouse is held down, the engine re-verifies the target and aborts by releasing outside the page if the DOM shifts — preventing wrong-record commits under live table redraws (**0 / 900** single-tab and **0 / 200** wrong commits across 6 concurrent tabs vs. **54 / 200** wrong-record writes in Playwright and **31 / 200** in `agent-browser`).
+- **Crash-safe saved tasks (`run`) & out-of-band human approvals (`/takeover/{token}`)**: save any completed browser flow to `.swe/flows/*.json` and replay it deterministically without an LLM, with at-most-once commit tracking on disk, origin-bound `SWE_SECRET_<SITE>_<NAME>` environment secrets, and interactive `/takeover/{token}` visual streaming + approve/deny buttons for payments, deletions, logins, 2FA, or CAPTCHA handoff.
 - **Smart Lean Loader + On-Demand Surgical Peek**: skips ads, trackers, video, and unviewed images at the network layer (downloading **1/12** gallery images vs. **12/12** in Playwright), and renders a tiny cropped PNG of just `#id` only when the AI explicitly calls `page_peek(#id)`.
-- **Interactive Live Human Takeover (`/takeover/{token}`)**: streams live Chromium visuals and forwards human clicks, scrolling, typing, and clipboard paste straight into a single tab for login, 2FA, or CAPTCHA handoff — works identically on laptops and remote headless servers, then shuts off painting and restores zero-paint lean mode on handback.
 
 ---
 
@@ -91,6 +91,18 @@ Measured on **14 live tasks** (`6` public internet websites + `8` repeatable loc
 | **Gallery Image Requests (12 imgs + 1 peek)** | **1 / 12** | 12 / 12 | 12 / 12 | 12 / 12 |
 
 Offline Rust core microbenchmarks ([`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)): **0.02–0.34 ms p50** viewport extraction, **−98.0%** tokens on a 150 KB production SPA DOM (`40,099 → 810` tokens), and **100 concurrent tabs** laid out and extracted in **154.5 ms** (**+46.6 MB** RSS).
+
+### v0.2 Reliability & Live Real-Site Verification
+
+Measured against live Chromium ([full status & open gates in `docs/V02_BLUEPRINT.md` §8.5](docs/V02_BLUEPRINT.md#85-as-built-2026-12-23)):
+
+| Benchmark / Suite | Result | Details |
+| :--- | :--- | :--- |
+| **Table redraw race (`evals/run_flows.py --race`)** | **0 / 200 wrong commits** (~0.5–0.9% 6-tab draft race) | 6 concurrent tabs, table redraws 0–149 ms after typing: **195–196 / 200** finished right, **4–5 / 200** cleanly stopped mid-click without writing, **0 / 200** wrong final commits (`1 / 200` wrong intermediate draft on re-run caught before commit by `readback`; vs. **54 / 200** wrong-record writes in Playwright and **31 / 200** in `agent-browser`) |
+| **Saved tasks on changed pages (`evals/run_flows.py`)** | **56 / 56 right** | 4 multi-step flows across 6 page mutations + baseline; 0 wrong or repeated writes, 0 false `done` claims |
+| **Atomic `fill_form` on 12 heavy public forms (`evals/fill_form_real.py`)** | **101 / 107 native controls (94.4%), 0 wrong** | 12 distinct public domains (GitHub, arXiv, Internet Archive, Open Library, Bugzilla multi-select, Bootstrap 5.3 Checkout, USWDS, httpbin, Selenium, W3C, Pico CSS, Bulma); **101 / 101** addressable controls set, **8 / 8** atomic refusals passed, live Bulma promo overlay caught via `occluded_by` |
+| **Atomic `fill_form` on 13 real forms (`evals/real_forms_and_widgets.py`)** | **13 / 13 forms, 55 / 55 controls (100%)** | Live public forms across raw HTML, Bootstrap 5, React Hook Form, Mantine, MUI, W3C ARIA switches, Selenium, MDN, EvilTester, HerokuApp, ExpandTesting; **0 wrong values** on independent scrolled readback + atomic disabled-field refusal verified |
+| **Real component libraries (`evals/real_forms_and_widgets.py`)** | **4 / 5 passing** | `page_act` open + select + readback passed on **Radix UI**, **Material UI**, **react-select**, and **W3C APG combobox**. **Ant Design v6** virtualized `<Select>` fails because visible popup items render as plain `<div>`s without ARIA `option` roles |
 
 ---
 
@@ -273,8 +285,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --all-features
 
-# Saved tasks on pages that have changed since
+# Saved tasks on pages that have changed since (+ 200-run concurrent table redraw race)
 python3 evals/run_flows.py
+python3 evals/run_flows.py --race
+
+# Live real published component libraries (Radix, MUI, react-select, W3C APG, AntD) & 13 real public forms
+python3 evals/real_forms_and_widgets.py
 
 # Head-to-head evals vs. Playwright (deterministic live Chromium, zero API spend)
 python3 evals/run_eval.py --mode deterministic
@@ -321,7 +337,7 @@ semantic-web-engine/
 
 - [x] **Phase 1 — Modular Rust Core & Protocol**: Binary IR (`SWE1`), 2D occlusion culling, CSS prompt-injection hygiene, compact `0–100` shorthand, settled diff engine, transactional batching, 1–100 tab daemon, MCP server, and Python/TS SDKs.
 - [x] **Phase 2A — Live Zero-JS Chromium CDP & Release Packaging**: Auto-detected local Chrome + `swe setup`, zero-JS `DOMSnapshot` + `AXTree` merger (Shadow DOM + OOPIFs), CDP `Fetch` lean loader + scrolled PNG surgical peek, interactive `/takeover/{token}` screencast stream, 14-task head-to-head Playwright eval suite, Docker image, MCP launcher, and CI/Release workflows.
-- [ ] **v0.2 — Controls addressed by name** ([Blueprint](docs/V02_BLUEPRINT.md)): `page_act` takes `{"role": "button", "label": "Credit", "row": {"Invoice": "INV-10"}}` instead of a `#id`, stops unless exactly one control fits, and checks the match again right before the click. Built, not released.
+- [ ] **v0.2 — Label-addressed `page_act`, saved tasks (`run`), `fill_form`, and takeover approvals** ([Blueprint](docs/V02_BLUEPRINT.md)): `page_act` targets controls by role/label/row/heading with mouse-down pre-click verification, `run` saves and resumes repeatable flows with crash-safe at-most-once commits and origin-bound secrets, `fill_form` fills native forms atomically by label without submitting (passing §8.3 across **101/107 (94.4%)** controls on 12 production forms + **55/55** across 13 framework forms, **0** wrong values; **4/5** real component libraries passing), and risky actions require human approval on `/takeover/{token}`. Built; logged-in portal gate and npm publish remaining.
 - [ ] **Phase 2B — Paint-Free Servo Fast Lane**: Link Servo's `FragmentTree` + `StackingContextTree` + `FetchContext` behind `crates/backend-servo` for ultra-dense zero-GPU 100-tab execution, with automatic Chromium fallback on unsupported Web APIs.
 
 ---

@@ -337,12 +337,20 @@ impl EngineBackend for HarnessBackend {
                         reason: format!("cannot select on <{}>", self.doc.nodes[idx].tag),
                     });
                 }
-                // Match exact option or case-insensitive prefix
+                // Match exact option text, option value, or case-insensitive substring
                 let matched = self.doc.nodes[idx]
                     .select_options
                     .iter()
                     .find(|o| o.eq_ignore_ascii_case(&value))
                     .cloned()
+                    .or_else(|| {
+                        self.doc.nodes[idx]
+                            .select_option_values
+                            .iter()
+                            .enumerate()
+                            .find(|(_, v)| v.eq_ignore_ascii_case(&value))
+                            .and_then(|(i, _)| self.doc.nodes[idx].select_options.get(i).cloned())
+                    })
                     .or_else(|| {
                         let lv = value.to_ascii_lowercase();
                         self.doc.nodes[idx]

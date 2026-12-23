@@ -939,6 +939,48 @@ fn a_form_is_filled_in_one_step_and_not_sent() {
 }
 
 #[test]
+fn fill_form_accepts_select_option_value_attribute() {
+    let html = r#"
+        <label for="c">Country</label>
+        <select id="c">
+            <option value="NO">Oslo</option>
+            <option value="IT">Rome</option>
+        </select>
+    "#;
+    let mut page = Page::new(html);
+    let res = page.act(json!([{
+        "op": "fill_form",
+        "fields": [{"label": "Country", "value": "IT"}]
+    }]));
+    assert_eq!((res.completed, res.total, &res.halt), (1, 1, &None));
+    let raw = page.backend.layout_frame().unwrap();
+    let val = raw
+        .boxes
+        .iter()
+        .find(|b| b.id_attr.as_deref() == Some("c"))
+        .and_then(|b| b.value.as_deref());
+    assert_eq!(val, Some("Rome"));
+}
+
+#[test]
+fn fill_form_ambiguous_candidates_are_deduplicated_and_omit_unrelated_roles() {
+    let mut page = Page::new(FORM);
+    let res = page.act(json!([{
+        "op": "fill_form",
+        "fields": [{"label": "Name", "value": "Ana"}]
+    }]));
+    let said = halt(&res);
+    let cands = said["candidates"].as_array().unwrap();
+    assert_eq!(said["matches"], json!(2));
+    assert_eq!(
+        cands.len(),
+        2,
+        "unexpected duplicate/unrelated candidates: {cands:?}"
+    );
+    assert!(cands.iter().all(|c| c["label"] == "Name"));
+}
+
+#[test]
 fn a_form_stays_empty_unless_every_field_fits_exactly_one_control() {
     let company = json!({"label": "Company", "checked": true});
     for (field, why) in [
