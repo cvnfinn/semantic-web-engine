@@ -1,6 +1,6 @@
 use daemon::{
-    build_router, serve_unix_socket, spawn_idle_throttler, DaemonState, McpServer, TabLifecycle,
-    TabManager,
+    build_router, serve_http, serve_unix_socket, spawn_idle_throttler, DaemonState, McpServer,
+    TabLifecycle, TabManager,
 };
 use futures_util::{SinkExt, StreamExt};
 use semantic_ir::{
@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 100)));
-    let mcp = McpServer::new(tabs, "http://127.0.0.1:7331");
+    let mcp = McpServer::new(tabs, "http://127.0.0.1:7331").with_all_tools(true);
 
     // 1. Initialize handshake
     let init_reply = mcp
@@ -40,7 +40,7 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
         .handle_line(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string())
         .unwrap();
     let tools_v: Value = serde_json::from_str(&tools_reply).unwrap();
-    assert!(tools_v["result"]["tools"].as_array().unwrap().len() >= 12);
+    assert_eq!(tools_v["result"]["tools"].as_array().unwrap().len(), 14);
 
     // 3. Open checkout tab
     let open_reply = mcp
@@ -302,7 +302,7 @@ async fn unix_socket_ipc_streams_binary_swe1_frames() {
 fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 20)));
-    let mcp = McpServer::new(tabs, "http://127.0.0.1:7331");
+    let mcp = McpServer::new(Arc::clone(&tabs), "http://127.0.0.1:7331").with_all_tools(true);
 
     // 1. file:// local file read MUST be rejected!
     let file_reply: Value = serde_json::from_str(
@@ -342,27 +342,13 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
             .to_string(),
         )
         .unwrap();
-    let _pol = mcp
-        .handle_line(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "policy_configure",
-                    "arguments": {
-                        "tab_id": "t1",
-                        "policy": {
-                            "blocked_domains": ["evil.example"],
-                            "require_approval_for_logins": true,
-                            "require_approval_for_deletions": true
-                        }
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
+    let policy = json!({
+        "blocked_domains": ["evil.example"],
+        "require_approval_for_logins": true,
+        "require_approval_for_deletions": true
+    });
+    let policy = serde_json::from_value(policy).unwrap();
+    tabs.lock().unwrap().configure_policy("t1", policy).unwrap();
 
     // 3. FQDN trailing-dot bypass MUST be blocked by safety policy!
     let fqdn_reply: Value = serde_json::from_str(
@@ -405,28 +391,11 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
     )
     .unwrap();
     let txt = req_login["result"]["content"][0]["text"].as_str().unwrap();
-    let tok = txt
-        .split("token=")
-        .nth(1)
-        .unwrap()
-        .split(')')
-        .next()
-        .unwrap();
+    let tok = txt.split("approval_token ").nth(1).unwrap();
+    let tok = tok.split('.').next().unwrap();
 
-    let _approve = mcp
-        .handle_line(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {
-                    "name": "policy_approve",
-                    "arguments": { "tab_id": "t1", "token": tok }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
+    let approved = tabs.lock().unwrap().approve_policy_token("t1", tok);
+    assert!(approved.unwrap());
 
     let hijack_reply: Value = serde_json::from_str(
         &mcp.handle_line(
@@ -719,7 +688,7 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
 
     // Trigger navigation from an MCP server client sharing the same TabManager ->
     // subscribed WS clients MUST receive `UnexpectedNavigation` alert!
-    let mcp = McpServer::new(Arc::clone(&tabs), format!("http://{addr}"));
+    let mcp = McpServer::new(Arc::clone(&tabs), format!("http://{addr}")).with_all_tools(true);
     let _nav_reply = mcp
         .handle_line(
             &json!({
@@ -1092,7 +1061,7 @@ async fn background_idle_throttler_task_throttles_unsubscribed_tabs_only() {
 fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 10)));
-    let mcp = McpServer::new(tabs, "http://127.0.0.1:7331");
+    let mcp = McpServer::new(tabs, "http://127.0.0.1:7331").with_all_tools(true);
 
     // 1. Invalid loading_mode MUST return an explicit MCP error (never silently ignored).
     let bad_mode: Value = serde_json::from_str(
@@ -1802,7 +1771,7 @@ async fn concurrent_multi_tab_slow_navigation_never_stalls_health_sibling_tab_or
 fn mcp_page_act_takes_controls_by_name_and_lists_candidates_when_unsure() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 10)));
-    let mcp = McpServer::new(Arc::clone(&tabs), "http://127.0.0.1:7331");
+    let mcp = McpServer::new(Arc::clone(&tabs), "http://127.0.0.1:7331").with_all_tools(true);
     let request = |method: &str, params: Value| -> Value {
         let line = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let reply = mcp.handle_line(&line.to_string()).unwrap();
@@ -1823,15 +1792,19 @@ fn mcp_page_act_takes_controls_by_name_and_lists_candidates_when_unsure() {
         &op_schema["properties"]
     );
     let every_field = json!({"id": 1, "value": "v", "checked": true, "key": "Tab", "url": "u",
-        "x_pct": 1, "y_pct": 1, "dx_px": 1, "dy_px": 1});
+        "x_pct": 1, "y_pct": 1, "dx_px": 1, "dy_px": 1, "dialog": "Sure?",
+        "fields": [{"label": "a", "value": "b"}, {"label": "c", "checked": true}]});
     for field in every_field.as_object().unwrap().keys() {
         assert!(op_schema["properties"][field].is_object(), "{field}");
     }
     let ops = op_schema["properties"]["op"]["enum"].as_array().unwrap();
-    assert_eq!(ops.len(), 8);
+    assert_eq!(ops.len(), 9);
     for op in ops {
         let mut fields = every_field.clone();
         fields["op"] = op.clone();
+        if op == "fill_form" {
+            fields.as_object_mut().unwrap().remove("id");
+        }
         serde_json::from_value::<action_policy::ActionOp>(fields).unwrap();
     }
     let target = &op_schema["properties"]["target"];
@@ -1955,7 +1928,7 @@ async fn a_page_loaded_again_takes_no_approval_or_id_from_before() {
         BackendMode::Auto,
         Config::default(),
     )));
-    let mcp = McpServer::new(Arc::clone(&tabs), "http://127.0.0.1:7331");
+    let mcp = McpServer::new(Arc::clone(&tabs), "http://127.0.0.1:7331").with_all_tools(true);
     let call = |name: &str, arguments: Value| -> String {
         let params = json!({"name": name, "arguments": arguments});
         let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
@@ -1990,4 +1963,143 @@ async fn a_page_loaded_again_takes_no_approval_or_id_from_before() {
         assert!(reply.contains("#1 not found"), "{again}: {reply}");
     }
     site.abort();
+}
+
+/// Sends one HTTP request over a fresh connection and returns the whole reply.
+async fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let kind = if body.starts_with('{') {
+        "application/json"
+    } else {
+        "application/x-www-form-urlencoded"
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {kind}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_person_on_the_takeover_page_can_approve_what_the_policy_file_gates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = r#"{"require_approval_for_payments": true}"#;
+    let mut mgr = TabManager::new(tmp.path(), 10);
+    mgr.set_policy(serde_json::from_str(policy).unwrap());
+    // A misspelt gate would never close.
+    let typo = r#"{"require_approval_for_payment": true}"#;
+    assert!(serde_json::from_str::<action_policy::SafetyPolicy>(typo).is_err());
+
+    let tabs = Arc::new(Mutex::new(mgr));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = build_router(DaemonState::new(Arc::clone(&tabs), &base));
+    let server = tokio::spawn(serve_http(listener, app));
+    let mcp = McpServer::new(tabs, &base);
+    let request = |method: &str, params: Value| -> Value {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        serde_json::from_str::<Value>(&mcp.handle_line(&line.to_string()).unwrap()).unwrap()
+            ["result"]
+            .clone()
+    };
+    let call = |name: &str, arguments: Value| -> String {
+        let res = request("tools/call", json!({"name": name, "arguments": arguments}));
+        res["content"][0]["text"].as_str().unwrap().to_string()
+    };
+
+    let tools = request("tools/list", json!({}))["tools"].clone();
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "tab_open",
+            "tab_close",
+            "page_snapshot",
+            "page_act",
+            "run",
+            "takeover_start"
+        ]
+    );
+    assert!(call("tab_list", json!({})).contains("--tools all"));
+    for gone in ["policy_approve", "policy_configure"] {
+        assert!(call(gone, json!({"tab_id": "t1"})).contains("unknown tool"));
+    }
+
+    // Also with a profile, whose own policy has no gates.
+    call(
+        "tab_open",
+        json!({"profile": "work", "html": "<p id=\"out\">open</p>\
+            <button data-action=\"set-text:out:paid\">Pay $9 &lt;b&gt;</button>"}),
+    );
+    let pay = |token: &str| {
+        let target = json!({"role": "button", "label": "Pay $9 <b>"});
+        let act = json!({"tab_id": "t1", "action": {"op": "click", "target": target}, "approval_token": token});
+        call("page_act", act)
+    };
+    let ask = || {
+        let asked = pay("none");
+        let at = asked.find("approval_token apr_").expect(&asked) + "approval_token ".len();
+        asked[at..].split('.').next().unwrap().to_string()
+    };
+    let token = ask();
+    assert!(!pay(&token).contains("paid"), "nobody approved it");
+
+    let page = call("takeover_start", json!({"tab_id": "t1"}));
+    let takeover = page.split("Token: ").nth(1).unwrap().trim().to_string();
+    let view = http(addr, "GET", &format!("/takeover/{takeover}"), "").await;
+    assert!(
+        view.contains("Pay $9 &lt;b&gt;") && !view.contains("Pay $9 <b>"),
+        "{view}"
+    );
+    let answer = format!("/takeover/{takeover}/approvals/{token}");
+    assert!(view.contains(&answer));
+
+    assert!(http(
+        addr,
+        "POST",
+        &format!("/takeover/wrong/approvals/{token}"),
+        "key=x&answer=approve"
+    )
+    .await
+    .contains(" 400 "));
+    // The agent knows the address and the token, but not what is hidden in the page.
+    let open = call(
+        "tab_open",
+        json!({"url": format!("http://{addr}/%74akeover/{takeover}")}),
+    );
+    assert!(open.contains("for a person"), "{open}");
+    assert!(view.to_lowercase().contains("x-frame-options: deny"));
+    let forged = http(addr, "POST", &answer, "answer=approve").await;
+    assert!(!forged.contains(" 303 "), "{forged}");
+    let key = view.split("name=\"key\" value=\"").nth(1).unwrap();
+    let key = key.split('"').next().unwrap();
+    assert!(
+        http(addr, "POST", &answer, &format!("key={key}&answer=deny"))
+            .await
+            .contains(" 303 ")
+    );
+    assert!(!pay(&token).contains("paid"));
+
+    let token = ask();
+    let answer = format!("/takeover/{takeover}/approvals/{token}");
+    assert!(
+        http(addr, "POST", &answer, &format!("key={key}&answer=approve"))
+            .await
+            .contains(" 303 ")
+    );
+    assert!(pay(&token).contains("paid"));
+    assert!(!http(addr, "GET", &format!("/takeover/{takeover}"), "")
+        .await
+        .contains("/approvals/"));
+    server.abort();
 }

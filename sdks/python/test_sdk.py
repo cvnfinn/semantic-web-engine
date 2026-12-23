@@ -111,6 +111,13 @@ def main() -> None:
             handback_html = unauth_client.handback_takeover(tk["token"])
             assert "Zero-paint lean mode restored" in handback_html
 
+            # A request that `run` refuses says why.
+            try:
+                client.run(name="missing", args={})
+                raise AssertionError("expected a missing flow to be refused")
+            except urllib.error.HTTPError as e:
+                assert e.code == 409 and "missing.json" in str(e), e
+
             # Security: file:// local file read MUST be rejected with HTTP 400!
             try:
                 client.open_tab(url="file:///etc/hosts")

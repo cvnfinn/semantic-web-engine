@@ -1,5 +1,6 @@
 use crate::tab_manager::{
-    html_escape, ActResponse, DaemonError, DaemonSharedState, TabEvent, TabEventKind, TabManager,
+    html_escape, ActResponse, DaemonError, DaemonSharedState, RunRequest, TabEvent, TabEventKind,
+    TabManager,
 };
 use action_policy::{ActionOp, SafetyPolicy};
 use axum::{
@@ -9,9 +10,9 @@ use axum::{
     },
     http::{header, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
-    Json, Router,
+    Form, Json, Router,
 };
 use backend_trait::TakeoverInputEvent;
 use futures_util::{SinkExt, StreamExt};
@@ -90,6 +91,20 @@ pub fn spawn_idle_throttler(
     })
 }
 
+/// Closes the tabs of runs that nobody continues.
+pub fn spawn_run_sweeper(tabs: Arc<Mutex<TabManager>>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            lock_tabs(&tabs).close_idle_runs(now);
+        }
+    })
+}
+
 pub async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
     axum::serve(listener, app).await
 }
@@ -99,10 +114,16 @@ pub fn build_router(state: DaemonState) -> Router {
         .route("/health", get(health))
         .route("/takeover/{token}", get(render_takeover))
         .route("/takeover/{token}/ws", get(takeover_ws_upgrade))
+        .route(
+            "/takeover/{token}/approvals/{approval}",
+            post(answer_approval),
+        )
+        .route("/takeover/{token}/run", post(answer_run))
         .route("/takeover/{token}/handback", post(handback_takeover));
 
     let protected_routes = Router::new()
         .route("/tabs", get(list_tabs).post(open_tab))
+        .route("/run", post(run))
         .route("/tabs/{id}", delete(close_tab))
         .route("/tabs/{id}/hibernate", post(hibernate_tab))
         .route("/tabs/{id}/snapshot", get(get_snapshot))
@@ -332,6 +353,14 @@ async fn act_tab(
     Ok(Json(res))
 }
 
+async fn run(
+    State(st): State<DaemonState>,
+    Json(req): Json<RunRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let reply = run_blocking(move || TabManager::run_concurrent(&st.tabs, req)).await?;
+    Ok(Json(reply))
+}
+
 #[derive(Deserialize)]
 struct PeekQuery {
     max_dim: Option<u32>,
@@ -409,11 +438,54 @@ async fn start_takeover(
 async fn render_takeover(
     State(st): State<DaemonState>,
     Path(token): Path<String>,
-) -> Result<Html<String>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let tabs = Arc::clone(&st.tabs);
     let html =
         run_blocking(move || TabManager::render_takeover_view_concurrent(&tabs, &token)).await?;
-    Ok(Html(html))
+    // Otherwise another page could show it and have its buttons clicked.
+    Ok(([("X-Frame-Options", "DENY")], Html(html)))
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    #[serde(default)]
+    key: String,
+    answer: String,
+}
+
+async fn answer_approval(
+    State(st): State<DaemonState>,
+    Path((token, approval)): Path<(String, String)>,
+    Form(form): Form<Answer>,
+) -> Result<Redirect, ApiError> {
+    let page = format!("/takeover/{token}");
+    let approve = form.answer == "approve";
+    st.shared
+        .check_form_key(&token, &form.key)
+        .map_err(ApiError)?;
+    run_blocking(move || {
+        TabManager::answer_approval_concurrent(&st.tabs, &token, &approval, approve)
+    })
+    .await?;
+    Ok(Redirect::to(&page))
+}
+
+/// The answer of a person to whether a step of a run has happened.
+async fn answer_run(
+    State(st): State<DaemonState>,
+    Path(token): Path<String>,
+    Form(form): Form<Answer>,
+) -> Result<Redirect, ApiError> {
+    let page = format!("/takeover/{token}");
+    let happened = form.answer == "happened";
+    if !happened && form.answer != "again" {
+        return Err(ApiError(DaemonError::InvalidArgument("bad answer".into())));
+    }
+    st.shared
+        .check_form_key(&token, &form.key)
+        .map_err(ApiError)?;
+    run_blocking(move || TabManager::answer_run_concurrent(&st.tabs, &token, happened)).await?;
+    Ok(Redirect::to(&page))
 }
 
 async fn handback_takeover(
@@ -1397,6 +1469,7 @@ impl IntoResponse for ApiError {
             DaemonError::InvalidTakeoverToken(_)
             | DaemonError::InvalidArgument(_)
             | DaemonError::Profile(_) => StatusCode::BAD_REQUEST,
+            DaemonError::Refused(_) => StatusCode::CONFLICT,
             DaemonError::Backend(_) | DaemonError::Action(_) => StatusCode::BAD_REQUEST,
         };
         (
@@ -1440,6 +1513,7 @@ mod tests {
             diff_shorthand: String::new(),
             snapshot_shorthand: "@page \"Cart\" https://shop.example/cart [v3]".into(),
             version: 3,
+            sent: false,
             latest_frame: Some(frame.clone()),
         };
         let bytes = encode_act_binary_response(&with_frame).unwrap();

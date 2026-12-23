@@ -1003,7 +1003,8 @@ fn emit_document(
                 interactivity.checked = checked;
             }
             if value.is_none()
-                && matches!(tag.as_str(), "input" | "textarea" | "select")
+                && (matches!(tag.as_str(), "input" | "textarea" | "select")
+                    || role_attr.as_deref() == Some("combobox"))
                 && ax_info.value.is_some()
             {
                 value = ax_info.value.clone();
@@ -1576,8 +1577,9 @@ fn parse_computed_style(
     let color = parse_css_color(get(3)).unwrap_or(parent.color);
     let own_bg = parse_css_color(get(4)).unwrap_or(Rgba::TRANSPARENT);
     let effective_bg = agg.blended_bg.unwrap_or_else(|| {
-        // The colour of a gradient or picture is not known.
-        if !matches!(get(14), "" | "none") {
+        // The colour of a gradient or picture is not known, and neither is one that cannot be read.
+        let is_unread = !get(4).is_empty() && parse_css_color(get(4)).is_none();
+        if !matches!(get(14), "" | "none") || is_unread {
             Rgba::TRANSPARENT
         } else if own_bg.a > 0.01 {
             own_bg.composite_over(parent.background_color)
@@ -2036,7 +2038,79 @@ pub fn parse_css_color(input: &str) -> Option<Rgba> {
         }
     }
 
-    None
+    parse_lab_color(s)
+}
+
+/// `oklab()`, `oklch()`, `lab()` and `lch()`, which Chrome does not turn into `rgb()`.
+fn parse_lab_color(s: &str) -> Option<Rgba> {
+    let (name, rest) = s.split_once('(')?;
+    let parts: Vec<&str> = rest
+        .strip_suffix(')')?
+        .split(|c: char| c == '/' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let number = |i: usize| match *parts.get(i)? {
+        "none" => Some(0.0),
+        part => part.parse::<f32>().ok(),
+    };
+    let (l, mut a, mut b) = (number(0)?, number(1)?, number(2)?);
+    if name.ends_with("lch") {
+        let (sin, cos) = b.to_radians().sin_cos();
+        (a, b) = (a * cos, a * sin);
+    }
+    let times = |m: [[f32; 3]; 3], v: [f32; 3]| m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
+    let linear = match name {
+        "oklab" | "oklch" => times(
+            [
+                [4.076_741_7, -3.307_711_6, 0.230_969_94],
+                [-1.268_438, 2.609_757_4, -0.341_319_4],
+                [-0.004_196_086_3, -0.703_418_6, 1.707_614_7],
+            ],
+            times(
+                [
+                    [1.0, 0.396_337_78, 0.215_803_76],
+                    [1.0, -0.105_561_346, -0.063_854_17],
+                    [1.0, -0.089_484_18, -1.291_485_5],
+                ],
+                [l, a, b],
+            )
+            .map(|v| v.powi(3)),
+        ),
+        "lab" | "lch" => {
+            let y = (l + 16.0) / 116.0;
+            let part = |f: f32| {
+                if f > 6.0 / 29.0 {
+                    f.powi(3)
+                } else {
+                    (f - 4.0 / 29.0) * 108.0 / 841.0
+                }
+            };
+            // White is D50 in `lab()`.
+            let (x, z) = (
+                part(y + a / 500.0) * 0.964_295_7,
+                part(y - b / 200.0) * 0.825_104_6,
+            );
+            times(
+                [
+                    [3.134_136, -1.617_386, -0.490_662_2],
+                    [-0.978_795_5, 1.916_254_4, 0.033_442_87],
+                    [0.071_955_39, -0.228_976_76, 1.405_386],
+                ],
+                [x, part(y), z],
+            )
+        }
+        _ => return None,
+    };
+    let [r, g, b] = linear.map(|v| {
+        let v = if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    });
+    let alpha = parts.get(3).and_then(|p| parse_alpha(p)).unwrap_or(1.0);
+    Some(Rgba::new(r, g, b, alpha))
 }
 
 fn parse_color_channel(s: &str) -> Option<u8> {
@@ -2123,6 +2197,22 @@ mod tests {
             parse_css_color("color(srgb 1 0 0.5 / 0.8)"),
             Some(Rgba::new(255, 0, 128, 0.8))
         );
+        // As Chrome paints them.
+        for (css, r, g, b) in [
+            ("oklch(0.628 0.2577 29.23)", 255, 0, 0),
+            ("oklab(1 0 0)", 255, 255, 255),
+            ("oklch(0.21 0.034 264.665)", 16, 24, 40),
+            ("lab(54.29 80.8 69.89)", 255, 0, 0),
+            ("lch(0 none none)", 0, 0, 0),
+        ] {
+            let got = parse_css_color(css).unwrap();
+            let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
+            assert!(
+                near(got.r, r) && near(got.g, g) && near(got.b, b),
+                "{css}: {got:?}"
+            );
+        }
+        assert_eq!(parse_css_color("color(display-p3 1 0 0)"), None);
         assert_eq!(parse_css_color("transparent"), Some(Rgba::TRANSPARENT));
         assert_eq!(
             parse_css_color("#f4f4f4"),

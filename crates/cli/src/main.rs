@@ -8,8 +8,8 @@ use backend_harness::{fixtures, HarnessBackend};
 use backend_trait::{EngineBackend, LeanLoaderPolicy};
 use clap::{Parser, Subcommand, ValueEnum};
 use daemon::{
-    build_router, run_mcp_stdio, serve_http, serve_unix_socket, spawn_idle_throttler, DaemonState,
-    McpServer, TabManager,
+    build_router, run_mcp_stdio, serve_http, serve_unix_socket, spawn_idle_throttler,
+    spawn_run_sweeper, DaemonState, McpServer, TabManager,
 };
 use diff_engine::{compute_semantic_diff, DiffConfig};
 use extractor::SemanticExtractor;
@@ -32,6 +32,13 @@ use tiktoken_rs::o200k_base;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ToolChoice {
+    /// tab_open, page_snapshot, page_act, run, takeover_start and tab_close
+    Default,
+    All,
 }
 
 #[derive(Clone, Copy, ValueEnum, Debug)]
@@ -126,6 +133,13 @@ enum Commands {
         /// Auto-throttle unsubscribed idle background tabs after this many seconds (0 disables).
         #[arg(long, default_value_t = 30)]
         idle_throttle_secs: u64,
+        /// JSON file with the safety policy of every tab (domains, approval gates).
+        #[arg(long)]
+        policy: Option<PathBuf>,
+
+        /// Where `run` keeps saved tasks.
+        #[arg(long, default_value = ".swe/flows")]
+        flows_dir: PathBuf,
     },
     /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
     Mcp {
@@ -148,6 +162,16 @@ enum Commands {
         /// External takeover server base URL (if omitted, starts a local loopback takeover HTTP/WS server automatically).
         #[arg(long)]
         takeover_base_url: Option<String>,
+        /// Which tools to offer.
+        #[arg(long, value_enum, default_value_t = ToolChoice::Default)]
+        tools: ToolChoice,
+        /// JSON file with the safety policy of every tab (domains, approval gates).
+        #[arg(long)]
+        policy: Option<PathBuf>,
+
+        /// Where `run` keeps saved tasks.
+        #[arg(long, default_value = ".swe/flows")]
+        flows_dir: PathBuf,
     },
     /// Run the full BPE token, wire-byte, extraction latency, and 100-tab benchmark suite.
     Bench {
@@ -160,6 +184,19 @@ enum Commands {
     },
     /// Count exact o200k_base BPE tokens from stdin (utility for eval & benchmark scripts).
     CountTokens,
+}
+
+/// Exits if the file cannot be read, so that no tab opens without the gates it asks for.
+fn load_policy(tabs: &Mutex<TabManager>, file: Option<PathBuf>) {
+    let Some(file) = file else { return };
+    let read = std::fs::read_to_string(&file).map_err(|e| e.to_string());
+    match read.and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string())) {
+        Ok(policy) => tabs.lock().unwrap().set_policy(policy),
+        Err(e) => {
+            eprintln!("cannot use policy file {}: {e}", file.display());
+            std::process::exit(2);
+        }
+    }
 }
 
 fn build_chromium_config(
@@ -453,6 +490,8 @@ async fn main() {
             headed,
             auth_token,
             idle_throttle_secs,
+            policy,
+            flows_dir,
         } => {
             let resolved_token = auth_token
                 .or_else(|| std::env::var("SWE_AUTH_TOKEN").ok())
@@ -471,6 +510,9 @@ async fn main() {
                 backend.into(),
                 chromium_cfg,
             )));
+            load_policy(&tabs, policy);
+            tabs.lock().unwrap().set_flows_dir(flows_dir);
+            spawn_run_sweeper(Arc::clone(&tabs));
             let base_url = if host.contains(':') && !host.starts_with('[') {
                 format!("http://[{host}]:{port}")
             } else {
@@ -517,6 +559,9 @@ async fn main() {
             chrome_path,
             headed,
             takeover_base_url,
+            tools,
+            policy,
+            flows_dir,
         } => {
             let chromium_cfg =
                 build_chromium_config(cdp_url, chrome_path, data_dir.clone(), headed, 1280, 800);
@@ -526,6 +571,9 @@ async fn main() {
                 backend.into(),
                 chromium_cfg,
             )));
+            load_policy(&tabs, policy);
+            tabs.lock().unwrap().set_flows_dir(flows_dir);
+            spawn_run_sweeper(Arc::clone(&tabs));
 
             // If no external takeover server URL was supplied, bind a local loopback HTTP/WS
             // server automatically so `takeover_start` returns a live interactive browser URL!
@@ -550,7 +598,8 @@ async fn main() {
                 },
             };
 
-            let mcp = McpServer::new(tabs, effective_takeover_url);
+            let mcp = McpServer::new(tabs, effective_takeover_url)
+                .with_all_tools(tools == ToolChoice::All);
             if let Err(e) = run_mcp_stdio(mcp).await {
                 eprintln!("mcp stdio error: {e}");
                 std::process::exit(1);

@@ -11,8 +11,8 @@ pub mod takeover;
 use backend_harness::HarnessBackend;
 use backend_servo::{ServoBackend, ServoBackendConfig};
 use backend_trait::{
-    BackendError, EngineBackend, EngineCommand, LeanLoaderPolicy, PeekResult, RawLayoutFrame,
-    RawNodeKey, TakeoverBridge,
+    BackendError, EngineBackend, EngineCommand, LeanLoaderPolicy, PageDialog, PeekResult,
+    RawLayoutFrame, RawNodeKey, TakeoverBridge,
 };
 use cdp::{now_ms, SessionEventState};
 use launcher::{BrowserHandle, ChromiumPool};
@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use takeover::ChromiumTakeoverBridge;
 
 pub use discovery::{discover_browser, BrowserSource, DetectedBrowser};
+pub use input::is_same;
 pub use launcher::{ChromiumConfig as Config, ChromiumPool as Pool};
 pub use setup::{install_chrome_for_testing, SetupResult, SetupVariant};
 
@@ -732,6 +733,26 @@ impl EngineBackend for ChromiumBackend {
         Ok(())
     }
 
+    fn expect_dialog(&mut self, text: Option<&str>) {
+        let state = &self.event_state;
+        *state.last_dialog.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut expected = state
+            .expected_dialog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *expected = text.map(str::to_string);
+    }
+
+    fn document_id(&self) -> Option<String> {
+        let document = &self.event_state.document;
+        document.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn take_dialog(&mut self) -> Option<PageDialog> {
+        let last = &self.event_state.last_dialog;
+        last.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     fn layout_frame(&mut self) -> Result<RawLayoutFrame, BackendError> {
         let (loading_mode, network_stats, deferred_urls) = {
             let f = self
@@ -1066,6 +1087,18 @@ impl EngineBackend for RouterBackend {
 
     fn load_html(&mut self, url: &str, html: &str) -> Result<(), BackendError> {
         self.active.load_html(url, html)
+    }
+
+    fn expect_dialog(&mut self, text: Option<&str>) {
+        self.active.expect_dialog(text);
+    }
+
+    fn document_id(&self) -> Option<String> {
+        self.active.document_id()
+    }
+
+    fn take_dialog(&mut self) -> Option<PageDialog> {
+        self.active.take_dialog()
     }
 
     fn layout_frame(&mut self) -> Result<RawLayoutFrame, BackendError> {

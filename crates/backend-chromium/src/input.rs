@@ -463,7 +463,7 @@ pub fn dispatch_fill_target(
 
 /// Whether a field that shows `text` holds `value`. A field can add signs, zeros and a unit, but
 /// `12.50` is not `1250`.
-fn is_same(text: &str, value: &str) -> bool {
+pub fn is_same(text: &str, value: &str) -> bool {
     let letters = |s: &str| {
         let s = s.chars().filter(|c| c.is_alphabetic());
         s.flat_map(char::to_lowercase).collect::<String>()

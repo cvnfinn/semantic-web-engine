@@ -4,13 +4,13 @@ use crate::{
     classify_role, normalize_ws, sanitize_invisible_unicode, ExtractorConfig, SemanticExtractor,
 };
 use backend_trait::{DisplayMode, RawLayoutBox, RawLayoutFrame, RawNodeKey, Visibility};
-use semantic_ir::{InputKind, Rect, RegionKind, SemanticRole};
+use semantic_ir::{InputKind, Rect, RegionKind, SemanticFrame, SemanticRole};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 
 /// Most controls listed when a target does not match exactly one.
-const MAX_CANDIDATES: usize = 8;
+pub const MAX_CANDIDATES: usize = 8;
 
 /// Longest cell text used to describe a row.
 const MAX_CELL_CHARS: usize = 80;
@@ -28,7 +28,7 @@ pub enum TargetRole {
 }
 
 impl TargetRole {
-    fn of(role: SemanticRole) -> Option<Self> {
+    pub fn of(role: SemanticRole) -> Option<Self> {
         Some(match role {
             SemanticRole::Button => Self::Button,
             SemanticRole::Link => Self::Link,
@@ -65,8 +65,23 @@ pub struct TargetSearch {
     pub matches: Vec<RawNodeKey>,
     /// When one control matches: that control, then every box whose text it was matched by.
     pub matched_by: Vec<RawNodeKey>,
-    /// The control that matches, described in full, or else the ones the caller may have meant.
+    /// The controls that match, described in full and in the order of `matches`, or else some that
+    /// the caller may have meant.
     pub candidates: Vec<Target>,
+    /// What the page says, see `page_texts`.
+    pub texts: Vec<String>,
+}
+
+/// Each text of a `whole_page`: headings, then other texts, then what controls are called.
+pub fn page_texts(page: &SemanticFrame) -> Vec<String> {
+    let rank = |role| match role {
+        SemanticRole::Heading(_) => 0,
+        role if TargetRole::of(role).is_some() => 2,
+        _ => 1,
+    };
+    let mut nodes: Vec<_> = page.nodes.iter().filter(|n| !n.label.is_empty()).collect();
+    nodes.sort_by_key(|n| rank(n.role));
+    nodes.iter().map(|n| n.label.clone()).collect()
 }
 
 /// All the text of the table row that a control is in. Empty if it is in none.
@@ -85,7 +100,8 @@ fn squash(s: &str) -> String {
     sanitize_invisible_unicode(s).0.split_whitespace().collect()
 }
 
-fn same(a: &str, b: &str) -> bool {
+/// Whether two texts are the same apart from case and spaces.
+pub fn same(a: &str, b: &str) -> bool {
     squash(a).to_lowercase() == squash(b).to_lowercase()
 }
 
@@ -525,6 +541,19 @@ fn heading_of<'a>(
 type Control<'a> = (usize, TargetRole, &'a str, Option<Heading<'a>>);
 
 impl SemanticExtractor {
+    /// Every rendered node, also what is scrolled out of view or covered. Each handle in it is only
+    /// a number of its own, not the `#id` that the caller knows.
+    pub fn whole_page(&self, raw: &RawLayoutFrame) -> SemanticFrame {
+        // A separate extractor, so that controls the caller never sees take no `#id`.
+        SemanticExtractor::new(ExtractorConfig {
+            hygiene: self.config.hygiene,
+            enable_spatial_row_grouping: false,
+            whole_page: true,
+            ..Default::default()
+        })
+        .extract(&without_scrolling(raw), 0)
+    }
+
     /// Counts every rendered control that fits `target`, including those that are scrolled out of
     /// view or covered. Hidden ones are left out. With `whole_row`, `matched_by` has all that the
     /// description of the control names.
@@ -534,14 +563,7 @@ impl SemanticExtractor {
         target: &Target,
         whole_row: bool,
     ) -> TargetSearch {
-        // A separate extractor, so that controls the caller never sees take no `#id`.
-        let page = SemanticExtractor::new(ExtractorConfig {
-            hygiene: self.config.hygiene,
-            enable_spatial_row_grouping: false,
-            whole_page: true,
-            ..Default::default()
-        })
-        .extract(&without_scrolling(raw), 0);
+        let page = self.whole_page(raw);
 
         let boxes = &raw.boxes;
         let index: HashMap<u64, usize> = boxes
@@ -629,7 +651,7 @@ impl SemanticExtractor {
 
         let meant: Vec<Control> = if !matches.is_empty() {
             let fits = |c: &Control| matches.contains(&c.0);
-            labelled().filter(fits).take(MAX_CANDIDATES).collect()
+            labelled().filter(fits).collect()
         } else {
             // The ones that share most with what was asked for come first. The page map ends a long
             // label with `…`.
@@ -712,6 +734,7 @@ impl SemanticExtractor {
             matches: matches.iter().map(|&i| boxes[i].key).collect(),
             matched_by,
             candidates,
+            texts: page_texts(&page),
         }
     }
 }

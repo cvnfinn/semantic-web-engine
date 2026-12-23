@@ -406,6 +406,15 @@ pub enum EngineCommand {
     },
 }
 
+/// An `alert`, `confirm` or `prompt` of the page. The engine answers at once, because the page
+/// stands still until then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageDialog {
+    pub kind: String,
+    pub message: String,
+    pub accepted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeekResult {
     pub target: RawNodeKey,
@@ -541,6 +550,20 @@ pub trait EngineBackend: Send {
         boxes: &[RawNodeKey],
         texts: &[String],
     ) -> Result<bool, BackendError>;
+
+    /// Accepts the next dialog of the page if it says `text`, and forgets earlier dialogs. Every
+    /// other dialog is refused.
+    fn expect_dialog(&mut self, _text: Option<&str>) {}
+
+    /// Another one after every load of the page, or `None` if the backend cannot tell.
+    fn document_id(&self) -> Option<String> {
+        None
+    }
+
+    /// The first refused dialog since `expect_dialog`, or else the last accepted one.
+    fn take_dialog(&mut self) -> Option<PageDialog> {
+        None
+    }
 
     /// Lazily fetch (if skipped) and rasterize only the cropped bounding box of `target`.
     fn surgical_peek(

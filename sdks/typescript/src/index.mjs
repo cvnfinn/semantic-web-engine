@@ -105,6 +105,10 @@ export class SweClient {
     return this._json("POST", `/tabs/${encodeURIComponent(tabId)}/act`, body);
   }
 
+  run(request) {
+    return this._json("POST", "/run", request);
+  }
+
   async peek(tabId, handle, maxDim = 192) {
     const res = await fetch(
       `${this.baseUrl}/tabs/${encodeURIComponent(tabId)}/peek/${handle}?max_dim=${maxDim}`,

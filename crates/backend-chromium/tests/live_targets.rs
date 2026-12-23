@@ -27,6 +27,15 @@ async fn serve(page: String, frame: String) -> u16 {
                 "Net 30"
             }),
         )
+        // The head of the answer comes at once and the body never ends.
+        .route(
+            "/endless",
+            get(|| async {
+                axum::body::Body::from_stream(futures_util::stream::pending::<
+                    Result<Vec<u8>, std::io::Error>,
+                >())
+            }),
+        )
         .with_state([page, frame]);
     let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2177,6 +2186,103 @@ async fn reports_and_dialogs_are_read_as_a_person_sees_them() {
             &months,
             &credit(r#""Supplier":"Acme""#),
             "2 matches, none",
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dialog_of_the_page_stops_the_batch_unless_it_was_expected() {
+    let ask = "<button onclick=\"document.getElementById('out').textContent=confirm('Delete  INV-1?')?'deleted':'kept'\">Remove</button>";
+    let tell = "<button onclick=\"alert('Saved');document.getElementById('out').textContent='told'\">Save</button>";
+    let click = r#"{"op":"click","target":{"role":"button","label":"Remove"}}"#;
+    let with = |dialog: &str| click.replace("\"op\"", &format!("\"dialog\":\"{dialog}\",\"op\""));
+    check(&[
+        (
+            "confirm nobody expected",
+            ask,
+            click,
+            "Dialog { kind: \"confirm\", message: \"Delete  INV-1?\" }, kept",
+        ),
+        (
+            "confirm that was expected",
+            ask,
+            &with("delete INV-1?"),
+            "deleted",
+        ),
+        (
+            "confirm for another record",
+            ask,
+            &with("Delete INV-10?"),
+            "Dialog { kind: \"confirm\", message: \"Delete  INV-1?\" }, kept",
+        ),
+        (
+            "message",
+            tell,
+            r#"{"op":"click","target":{"role":"button","label":"Save"}}"#,
+            "Dialog { kind: \"alert\", message: \"Saved\" }, told",
+        ),
+        (
+            "a dialog of an earlier step is not kept",
+            &format!("{ask}{}", tell.replace("alert('Saved');", "")),
+            &format!(
+                "[{},{}]",
+                with("Delete INV-1?"),
+                r#"{"op":"click","target":{"role":"button","label":"Save"}}"#
+            ),
+            "told",
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn options_of_a_list_box_can_be_clicked_and_its_button_says_what_is_chosen() {
+    // As Radix and MUI build it: a button with the value in it, and the list elsewhere in the page.
+    let page = "<button role=combobox aria-label=Size aria-expanded=false onclick=\"document.getElementById('l').hidden=false\"><span id=v>Red</span></button><div id=l role=listbox hidden><div role=option onclick=\"v.textContent=this.textContent;this.parentNode.hidden=true;document.getElementById('out').textContent='blue'\">Blue</div><div role=option aria-selected=true>Red</div></div>";
+    check(&[(
+        "list box beside its button",
+        page,
+        r#"[{"op":"click","target":{"role":"select","label":"Size"}},{"op":"click","target":{"role":"menu_item","label":"Blue"}}]"#,
+        "blue",
+    )])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_of_the_page_before_does_not_slow_down_the_next_clicks() {
+    let page = "<script>const again=location.search;fetch('/endless')</script><button onclick=\"again?document.getElementById('out').textContent='done':location='/?2'\">Next</button>";
+    let page = page.replace("fetch('/endless')", "again||fetch('/endless')");
+    let click = r#"{"op":"click","target":{"role":"button","label":"Next"}}"#;
+    check(&[(
+        "request without an end",
+        &page,
+        &format!("[{click},{click}]"),
+        "done",
+    )])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_form_is_filled_whole_or_not_at_all() {
+    let page = "<form onsubmit=\"return false\" oninput=\"document.getElementById('out').textContent=[a.value,b.value,c.checked].join(' ')\"><label>Name <input id=a></label><label>Country <select id=b><option>Oslo<option value=it>Rome</select></label><label><input type=checkbox id=c> Company</label></form>";
+    let fill = |last: &str| {
+        format!(
+            r#"{{"op":"fill_form","fields":[{{"label":"Name","value":"Ana"}},{{"label":"Country","value":"Rome"}},{last}]}}"#
+        )
+    };
+    let company = fill(r#"{"label":"Company","checked":true}"#);
+    let card = fill(r#"{"label":"Card number","value":"4242"}"#);
+    let in_frame =
+        format!("{page}<iframe src=CROSS></iframe>@@FRAME@@<label>Card number <input></label>");
+    let blocked = "\"Card number\" belongs to another site, so a person has to fill it in. Call takeover_start, none";
+    check(&[
+        ("whole form", page, &format!("[{company}]"), "Ana it true"),
+        (
+            "card field of a payment provider",
+            &in_frame,
+            &format!("[{card}]"),
+            blocked,
         ),
     ])
     .await;

@@ -58,6 +58,8 @@ Six agents, 16 tasks per tool on changed pages, the same prompt apart from the t
 - In this comparison agent-browser waited up to 25 s and the others 5 s. `compare.py` now gives all three 5 s; the agents were not run again.
 - Tokens were counted from the agents' transcripts, without their final reports. `compare.py` does not count them.
 
+The finished `run` is measured by [`evals/run_flows.py`](../run_flows.py), on the same pages.
+
 ## Not run
 
 - Logged-in sites.

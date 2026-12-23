@@ -1,12 +1,13 @@
 use backend_trait::{BackendError, EngineBackend, EngineCommand, RawLayoutFrame, RawNodeKey};
 use diff_engine::SettleDiffEngine;
-use extractor::{row_text, SemanticExtractor};
+use extractor::{page_texts, row_text, same, SemanticExtractor, MAX_CANDIDATES};
 pub use extractor::{Target, TargetRole};
 use semantic_ir::{
     BatchSummary, InputKind, Rect, SemanticDiff, SemanticFrame, SemanticNode, SemanticRole,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter::successors;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -14,7 +15,7 @@ use uuid::Uuid;
 
 /// High-level semantic agent action (addressed by node ID or by label, with a coordinate fallback
 /// for `<canvas>`).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", remote = "Self")]
 pub enum ActionOp {
     Click {
@@ -51,12 +52,37 @@ pub enum ActionOp {
     Navigate {
         url: String,
     },
+    /// Fills in every field, or none if one of them does not fit exactly one control. Submits
+    /// nothing.
+    FillForm {
+        fields: Vec<FormField>,
+        /// Heading of the part of the page that the fields are in.
+        under: Option<String>,
+    },
     /// `op` on the control that `target` names. The `id` inside `op` is not used.
     #[serde(skip)]
     At {
         target: Target,
         op: Box<ActionOp>,
     },
+    /// `op`, during which the page asks `dialog` and gets a yes.
+    #[serde(skip)]
+    Answering {
+        dialog: String,
+        op: Box<ActionOp>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormField {
+    pub label: String,
+    /// For a text field or a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// For a checkbox, radio button or switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
 }
 
 /// Keys that go by a name. Any other key goes by its character.
@@ -72,7 +98,11 @@ impl ActionOp {
             | Self::Select { id, .. }
             | Self::Check { id, .. } => Some(*id),
             Self::KeyPress { id, .. } | Self::Scroll { id, .. } => *id,
-            Self::ClickAt { .. } | Self::Navigate { .. } | Self::At { .. } => None,
+            Self::ClickAt { .. }
+            | Self::Navigate { .. }
+            | Self::FillForm { .. }
+            | Self::At { .. }
+            | Self::Answering { .. } => None,
         }
     }
 
@@ -83,7 +113,11 @@ impl ActionOp {
             | Self::Select { id, .. }
             | Self::Check { id, .. } => Some(id),
             Self::KeyPress { id, .. } | Self::Scroll { id, .. } => Some(id.get_or_insert(0)),
-            Self::ClickAt { .. } | Self::Navigate { .. } | Self::At { .. } => None,
+            Self::ClickAt { .. }
+            | Self::Navigate { .. }
+            | Self::FillForm { .. }
+            | Self::At { .. }
+            | Self::Answering { .. } => None,
         }
     }
 }
@@ -94,12 +128,19 @@ impl<'de> Deserialize<'de> for ActionOp {
         let mut fields = serde_json::Map::deserialize(deserializer)?;
         // Some clients send every field, with null for the ones they do not use.
         fields.retain(|_, value| !value.is_null());
+        let form = fields.get("op").is_some_and(|op| op == "fill_form");
         for field in ["role", "label", "row", "under"] {
-            if fields.contains_key(field) {
+            if fields.contains_key(field) && !(form && field == "under") {
                 return Err(D::Error::custom(format!(
                     "put `{field}` inside `target` and leave out `id`"
                 )));
             }
+        }
+        if let Some(dialog) = fields.remove("dialog") {
+            return Ok(Self::Answering {
+                dialog: serde_json::from_value(dialog).map_err(D::Error::custom)?,
+                op: serde_json::from_value(fields.into()).map_err(D::Error::custom)?,
+            });
         }
         let mut target = fields.remove("target");
         if let Some(target) = target.as_mut().and_then(|t| t.as_object_mut()) {
@@ -107,6 +148,9 @@ impl<'de> Deserialize<'de> for ActionOp {
         }
         if target.is_some() && fields.insert("id".into(), 0.into()).is_some() {
             return Err(D::Error::custom("give `id` or `target`, not both"));
+        }
+        if form && fields.contains_key("id") {
+            return Err(D::Error::custom("fill_form names its controls in `fields`"));
         }
         let mut op =
             Self::deserialize(serde_json::Value::Object(fields)).map_err(D::Error::custom)?;
@@ -116,6 +160,14 @@ impl<'de> Deserialize<'de> for ActionOp {
                 return Err(D::Error::custom(format!(
                     "unknown key `{key}`, use one character or one of {KEYS}"
                 )));
+            }
+        }
+        if let Self::FillForm { fields, .. } = &op {
+            let one = |f: &FormField| f.value.is_some() != f.checked.is_some();
+            if fields.is_empty() || !fields.iter().all(one) {
+                return Err(D::Error::custom(
+                    "fill_form needs `fields`, each with `value` or `checked`",
+                ));
             }
         }
         let Some(target) = target else {
@@ -149,6 +201,7 @@ pub struct PendingApproval {
 
 /// Opt-in policy layer for domain restrictions and human approval on risky actions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyPolicy {
     /// If non-empty, only hosts matching these domains (exact or subdomain) are permitted.
     #[serde(default)]
@@ -208,6 +261,19 @@ impl SafetyPolicy {
         }
     }
 
+    /// Turns down a requested approval, also one that was approved and not used yet.
+    pub fn deny_token(&mut self, token: &str) -> bool {
+        self.approved_tokens.remove(token);
+        self.pending_approvals.remove(token).is_some()
+    }
+
+    /// Of what an op presses without naming it, the control that needs an approval.
+    fn gated<'a>(&self, pressed: &'a [SemanticNode]) -> Option<&'a SemanticNode> {
+        let click = ActionOp::Click { id: 0 };
+        let needs = |n: &&SemanticNode| self.classify_risk(&click, Some(n), None).is_some();
+        pressed.iter().find(needs)
+    }
+
     pub fn check_url(&self, raw_url: &str) -> Result<(), String> {
         let Ok(parsed) = url::Url::parse(raw_url) else {
             return Err(format!("invalid URL: {raw_url}"));
@@ -234,6 +300,20 @@ impl SafetyPolicy {
             .to_ascii_lowercase();
         if matches!(scheme, "http" | "https") && host.is_empty() {
             return Err(format!("URL `{raw_url}` is missing a host"));
+        }
+        // An agent must not answer in place of a person. By path, because the server goes by more
+        // than one name.
+        let decoded = |part: &str| {
+            let pair = format!("v={part}");
+            let value = url::form_urlencoded::parse(pair.as_bytes()).next();
+            value.map(|(_, v)| v.into_owned()).unwrap_or_default()
+        };
+        let parts: Vec<String> = parsed.path().split('/').map(decoded).collect();
+        if parts
+            .windows(2)
+            .any(|p| p[0] == "takeover" && p[1].starts_with("tk_"))
+        {
+            return Err("the takeover page is for a person, give them its URL".into());
         }
         // Built-in local fixture scheme is permitted unless explicitly restricted by domain rules.
         if scheme == "fixture" && self.allowed_domains.is_empty() && self.blocked_domains.is_empty()
@@ -304,6 +384,13 @@ impl SafetyPolicy {
                     self.pending_approvals.remove(tok);
                     return PolicyDecision::Allow;
                 }
+            }
+            // The same request again: a person should be asked once.
+            let same = self.pending_approvals.values().find(|p| {
+                p.category == category && p.url == current_url && p.action_summary == summary
+            });
+            if let Some(pending) = same {
+                return PolicyDecision::RequireApproval(pending.clone());
             }
             // Cap unapproved pending token accumulation to prevent unbounded memory growth.
             if self.pending_approvals.len() >= 1024 {
@@ -512,6 +599,11 @@ pub enum BatchHalt {
     ApprovalRequired {
         pending: PendingApproval,
     },
+    /// The page showed a message during this step, or asked something and was told no.
+    Dialog {
+        kind: String,
+        message: String,
+    },
     BackendError {
         message: String,
     },
@@ -549,13 +641,103 @@ impl BatchHalt {
                     pending.category, pending.token
                 )
             }
+            Self::Dialog { kind, message } => format!("the page's {kind} says {message:?}"),
             Self::BackendError { message } => format!("backend error: {message}"),
         }
     }
 }
 
+/// A step as it can be done again on another page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoneStep {
+    /// Like an op of a batch. A control has a `target` and no `id`. It keeps an `id` only if it has
+    /// no name.
+    pub op: serde_json::Value,
+    /// Whether it types a password, PIN or card number.
+    pub secret: bool,
+    pub url: String,
+    /// What the page said before it, see `extractor::page_texts`.
+    pub before: Vec<String>,
+}
+
+/// Labels of fields for what must not be stored.
+const SECRET_LABELS: &[&str] = &[
+    "password",
+    "passcode",
+    "passphrase",
+    "pin",
+    "otp",
+    "one time",
+    "verification code",
+    "security code",
+    "card number",
+    "cvc",
+    "cvv",
+];
+
+/// `op` with the name of its control in place of the `id`.
+fn describe(op: &ActionOp, dialog: Option<&str>, target: Option<Target>) -> serde_json::Value {
+    let mut fields = ActionOp::serialize(op, serde_json::value::Serializer).unwrap_or_default();
+    if let Some(fields) = fields.as_object_mut() {
+        if let Some(target) = target {
+            fields.remove("id");
+            fields.insert("target".into(), serde_json::json!(target));
+        }
+        if let Some(dialog) = dialog {
+            fields.insert("dialog".into(), dialog.into());
+        }
+        fields.retain(|_, value| !value.is_null());
+    }
+    fields
+}
+
+/// Names the control that a step used, so that the same step finds it on another page, and gives
+/// what the page says.
+fn name_control(
+    extractor: &SemanticExtractor,
+    raw: &RawLayoutFrame,
+    step: &ActionOp,
+    located: Option<&Located>,
+    node: Option<&SemanticNode>,
+) -> (Option<Target>, Vec<String>) {
+    let in_row = |row: &Option<_>| row.as_ref().is_some_and(|r: &BTreeMap<_, _>| !r.is_empty());
+    if let (ActionOp::At { target, .. }, Some(located)) = (step, located) {
+        let mut target = target.clone();
+        // The only such button in a table today can be the one of another record tomorrow.
+        if target.row.is_none() && in_row(&located.found.row) {
+            target.row = located.found.row.clone();
+        }
+        return (Some(target), located.page.clone());
+    }
+    let named = node.and_then(|n| Some((TargetRole::of(n.role)?, n)));
+    let Some((role, node)) = named else {
+        return (None, page_texts(&extractor.whole_page(raw)));
+    };
+    let mut target = Target {
+        role,
+        label: node.label.clone(),
+        row: None,
+        under: None,
+    };
+    let found = extractor.find_target(raw, &target, false);
+    let at = found.matches.iter().position(|k| k.0 == node.stable_key);
+    let Some(full) = at.and_then(|i| found.candidates.get(i)) else {
+        return (None, found.texts);
+    };
+    if in_row(&full.row) {
+        target.row = full.row.clone();
+    } else if found.matches.len() > 1 {
+        target = full.clone();
+    }
+    (Some(target), found.texts)
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchExecutionResult {
+    /// The steps that were done.
+    pub steps: Vec<DoneStep>,
+    /// Whether the step that stopped the batch may have reached the page.
+    pub sent: bool,
     pub completed: u32,
     pub total: u32,
     pub halt: Option<BatchHalt>,
@@ -578,7 +760,7 @@ const PAUSES_MS: [u64; 5] = [0, 20, 100, 200, 300];
 
 /// Whether what stopped a step can go away by itself.
 fn can_pass(reason: &BatchHalt, step: &ActionOp, idx: usize) -> bool {
-    let named = matches!(step, ActionOp::At { .. });
+    let named = matches!(step, ActionOp::At { .. } | ActionOp::FillForm { .. });
     match reason {
         BatchHalt::TargetKeptChanging { .. }
         | BatchHalt::TargetNotVisible { .. }
@@ -597,6 +779,8 @@ struct Located {
     found: Target,
     matched_by: Vec<RawNodeKey>,
     texts: Vec<String>,
+    /// All that the page says.
+    page: Vec<String>,
 }
 
 /// Finds the one control that `target` names, scrolling to it if it is out of view. Leaves in
@@ -623,12 +807,13 @@ fn locate(
             return Err(BatchHalt::TargetNotUnique {
                 target: Box::new(target.clone()),
                 matches: found.matches.len() as u32,
-                candidates: found.candidates,
+                candidates: found.candidates.into_iter().take(MAX_CANDIDATES).collect(),
             });
         };
         if let Some(read) = read.filter(|read| read.matched_by == found.matched_by) {
             return Ok(Located {
                 found: control.clone(),
+                page: found.texts,
                 ..read
             });
         }
@@ -645,6 +830,7 @@ fn locate(
                 found: control.clone(),
                 texts,
                 matched_by: found.matched_by,
+                page: Vec::new(),
             }),
             Err(BackendError::NodeNotFound(_)) => None,
             Err(e) => return Err(failed(e)),
@@ -707,6 +893,182 @@ fn scroll_into_reach(
     })
 }
 
+fn mask_all(extractor: &SemanticExtractor, said: &mut serde_json::Value) {
+    match said {
+        serde_json::Value::String(text) => extractor.mask(text),
+        serde_json::Value::Array(all) => all.iter_mut().for_each(|v| mask_all(extractor, v)),
+        serde_json::Value::Object(all) => all.values_mut().for_each(|v| mask_all(extractor, v)),
+        _ => {}
+    }
+}
+
+/// The controls that `op` clicks without naming them: what lies under a `click_at`, and what Enter
+/// or Space presses.
+fn pressed(
+    op: &ActionOp,
+    raw: &RawLayoutFrame,
+    shown: &SemanticFrame,
+    extractor: &mut SemanticExtractor,
+) -> Vec<SemanticNode> {
+    let (key, id) = match op {
+        ActionOp::ClickAt { x_pct, y_pct } => {
+            let x = x_pct.clamp(0.0, 100.0) / 100.0 * raw.viewport.width_px;
+            let y = y_pct.clamp(0.0, 100.0) / 100.0 * raw.viewport.height_px;
+            let nodes = shown.nodes.iter().filter(|n| n.handle.is_some());
+            let under = nodes.filter(|n| n.rect_px.contains_point(x, y));
+            return under.cloned().collect();
+        }
+        ActionOp::KeyPress { key, id } => (key.as_str(), id),
+        _ => return Vec::new(),
+    };
+    let is_enter = matches!(key, "Enter" | "Return");
+    if !is_enter && !matches!(key, "Space" | " ") {
+        return Vec::new();
+    }
+    let boxes = &raw.boxes;
+    let at = match id.and_then(|id| extractor.registry.key_for_handle(id)) {
+        Some(key) => boxes.iter().position(|b| b.key == key),
+        None => boxes.iter().rposition(|b| b.interactivity.is_focused),
+    };
+    let mut nodes = extractor.whole_page(raw).nodes;
+    let is_press = |role| {
+        let clicks = [
+            SemanticRole::Button,
+            SemanticRole::Link,
+            SemanticRole::MenuItem,
+        ];
+        clicks.contains(&role)
+    };
+    nodes.retain(|n| is_press(n.role));
+    for n in &mut nodes {
+        n.handle = Some(extractor.registry.get_or_assign(RawNodeKey(n.stable_key)));
+    }
+    if let Some(own) = at.and_then(|i| nodes.iter().find(|n| n.stable_key == boxes[i].key.0)) {
+        return vec![own.clone()];
+    }
+    if !is_enter || at.is_some_and(|i| boxes[i].tag == "textarea") {
+        return Vec::new();
+    }
+    // In a field, Enter presses a button of its form. Without one, the page decides what it does, so
+    // every button counts.
+    nodes.retain(|n| n.role == SemanticRole::Button);
+    let up = |i: usize| successors(Some(i), |&i| boxes[i].parent);
+    let form = at.and_then(|i| up(i).find(|&i| boxes[i].tag == "form"));
+    let in_form = |n: &&SemanticNode| {
+        let i = boxes.iter().position(|b| b.key.0 == n.stable_key);
+        form.is_some() && i.is_some_and(|i| up(i).any(|i| Some(i) == form))
+    };
+    let own: Vec<SemanticNode> = nodes.iter().filter(in_form).cloned().collect();
+    if own.is_empty() {
+        nodes
+    } else {
+        own
+    }
+}
+
+/// The steps that fill in a form. Fails unless each field is one control that can hold its value.
+fn form_steps(
+    extractor: &SemanticExtractor,
+    raw: &RawLayoutFrame,
+    fields: &[FormField],
+    under: Option<&str>,
+) -> Result<Vec<ActionOp>, BatchHalt> {
+    let page = extractor.whole_page(raw);
+    let refuse = |field: &FormField, why: &str| BatchHalt::BackendError {
+        message: format!("{:?}: {why}, so nothing was filled in", field.label),
+    };
+    let mut used = HashSet::new();
+    let mut steps = Vec::new();
+    for field in fields {
+        let roles = [TargetRole::Input, TargetRole::Select, TargetRole::Switch];
+        let target = |role| Target {
+            role,
+            label: field.label.clone(),
+            row: None,
+            under: under.map(String::from),
+        };
+        let found = roles.map(|role| (role, extractor.find_target(raw, &target(role), false)));
+        let matches: usize = found.iter().map(|(_, f)| f.matches.len()).sum();
+        let one = found.iter().find(|(_, f)| f.matches.len() == 1);
+        let Some((role, key)) = one
+            .filter(|_| matches == 1)
+            .map(|(r, f)| (*r, f.matches[0]))
+        else {
+            return Err(BatchHalt::TargetNotUnique {
+                target: Box::new(target(TargetRole::Input)),
+                matches: matches as u32,
+                candidates: {
+                    let all = found.into_iter().flat_map(|(_, f)| f.candidates);
+                    all.take(MAX_CANDIDATES).collect()
+                },
+            });
+        };
+        let node = page.nodes.iter().find(|n| n.stable_key == key.0);
+        let boxed = raw.boxes.iter().find(|b| b.key == key);
+        let (Some(node), Some(boxed)) = (node, boxed) else {
+            return Err(refuse(field, "the page changed"));
+        };
+        if node.frame_origin.as_ref().is_some_and(|of| !of.is_empty()) {
+            return Err(BatchHalt::BackendError {
+                message: format!(
+                    "blocked_frame: {:?} belongs to another site, so a person has to fill it in. \
+                     Call takeover_start",
+                    field.label
+                ),
+            });
+        }
+        let ticks = node.state.checked.is_some()
+            || matches!(
+                node.role,
+                SemanticRole::Input(InputKind::Checkbox | InputKind::Radio) | SemanticRole::Switch
+            );
+        let options = &boxed.select_options;
+        let why = match (&field.value, node.role) {
+            _ if !used.insert(key) => "the field is named twice".into(),
+            _ if node.state.disabled || node.state.readonly => "it is disabled or readonly".into(),
+            (Some(_), _) if ticks => "it needs `checked`".into(),
+            (None, _) if !ticks => "it needs `value`".into(),
+            (None, _) => String::new(),
+            (_, SemanticRole::Input(InputKind::Date)) => {
+                "a date or time takes one `key_press` for each digit".into()
+            }
+            (_, SemanticRole::Input(InputKind::Range | InputKind::File | InputKind::Other)) => {
+                "it is no text field".into()
+            }
+            (_, SemanticRole::Select) if options.is_empty() => {
+                "it is a list of the page's own, open it and click the option".into()
+            }
+            // shortcut: an option goes by its text here, add its `value` once the layout has it
+            (Some(v), SemanticRole::Select) if !options.iter().any(|o| same(o, v)) => {
+                format!("it has no option {v:?}")
+            }
+            _ => String::new(),
+        };
+        if !why.is_empty() {
+            return Err(refuse(field, &why));
+        }
+        let op = match (&field.value, field.checked) {
+            (Some(value), _) if role == TargetRole::Select => ActionOp::Select {
+                id: 0,
+                value: value.clone(),
+            },
+            (Some(value), _) => ActionOp::Fill {
+                id: 0,
+                value: value.clone(),
+            },
+            (None, checked) => ActionOp::Check {
+                id: 0,
+                checked: checked == Some(true),
+            },
+        };
+        steps.push(ActionOp::At {
+            target: target(role),
+            op: Box::new(op),
+        });
+    }
+    Ok(steps)
+}
+
 /// Executes a single action or multi-step batch with pre-step visibility, occlusion,
 /// layout-shift, and safety-policy verification before EVERY step.
 pub fn execute_batch(
@@ -719,7 +1081,13 @@ pub fn execute_batch(
     now_ms: u64,
 ) -> Result<BatchExecutionResult, ActionExecError> {
     let start = Instant::now();
-    let total = ops.len() as u32;
+    let (mut dialogs, mut ops): (Vec<Option<&str>>, Vec<Cow<ActionOp>>) = ops
+        .iter()
+        .map(|op| match op {
+            ActionOp::Answering { dialog, op } => (Some(dialog.as_str()), Cow::Borrowed(&**op)),
+            op => (None, Cow::Borrowed(op)),
+        })
+        .unzip();
 
     // Ensure baseline exists before batch starts.
     if diff_engine.baseline().is_none() {
@@ -741,8 +1109,9 @@ pub fn execute_batch(
     // What the table row of each `id` says. To find a named control can scroll a list, and the list
     // can then show another record in the same row, which the caller does not know.
     let mut rows: HashMap<u32, String> = HashMap::new();
-    let ids: Vec<u32> = ops.iter().filter_map(ActionOp::id).collect();
-    if !ids.is_empty() && ops.iter().any(|op| matches!(op, ActionOp::At { .. })) {
+    let ids: Vec<u32> = ops.iter().filter_map(|op| op.id()).collect();
+    let is_named = |op: &Cow<_>| matches!(**op, ActionOp::At { .. } | ActionOp::FillForm { .. });
+    if !ids.is_empty() && ops.iter().any(is_named) {
         let raw = backend.layout_frame()?;
         for id in ids {
             if let Some(key) = extractor.registry.key_for_handle(id) {
@@ -753,12 +1122,15 @@ pub fn execute_batch(
     let mut moved = false;
 
     let mut completed = 0u32;
+    let mut done = Vec::new();
+    let mut sent = false;
     let mut halt: Option<BatchHalt> = None;
 
     let mut idx = 0;
     let mut tries = 0;
     let mut scrolled = false;
-    while let Some(step) = ops.get(idx) {
+    while let Some(step) = ops.get(idx).cloned() {
+        let step = &*step;
         if let Some(reason) = &halt {
             let pause = PAUSES_MS.get(tries).filter(|_| can_pass(reason, step, idx));
             let Some(&ms) = pause else { break };
@@ -767,6 +1139,19 @@ pub fn execute_batch(
             halt = None;
         }
         let mut raw = backend.layout_frame()?;
+        if let ActionOp::FillForm { fields, under } = step {
+            match form_steps(extractor, &raw, fields, under.as_deref()) {
+                Ok(steps) => {
+                    dialogs.splice(
+                        idx..=idx,
+                        steps.iter().map(|_| dialogs[idx]).collect::<Vec<_>>(),
+                    );
+                    ops.splice(idx..=idx, steps.into_iter().map(Cow::Owned));
+                }
+                Err(reason) => halt = Some(reason),
+            }
+            continue;
+        }
         let mut located = None;
         let mut renamed = None;
         if let ActionOp::At { target, op } = step {
@@ -912,9 +1297,14 @@ pub fn execute_batch(
             target: l.found.clone(),
             op: Box::new(op.clone()),
         });
+        let under = pressed(op, &raw, &cur_frame, extractor);
+        let is_place = matches!(op, ActionOp::ClickAt { .. });
+        let presses = policy.gated(&under).or(under.last().filter(|_| is_place));
+        let press = presses.and_then(|n| n.handle);
+        let press = press.map(|id| ActionOp::Click { id });
         match policy.evaluate_action(
-            described.as_ref().unwrap_or(op),
-            target_node_cloned.as_ref(),
+            press.as_ref().or(described.as_ref()).unwrap_or(op),
+            presses.or(target_node_cloned.as_ref()),
             &raw.url,
             approval_token,
         ) {
@@ -960,9 +1350,32 @@ pub fn execute_batch(
                 dy_px: *dy_px,
             },
             ActionOp::Navigate { url } => EngineCommand::Navigate { url: url.clone() },
-            ActionOp::At { .. } => unreachable!("replaced by the op it wraps"),
+            ActionOp::At { .. } | ActionOp::Answering { .. } | ActionOp::FillForm { .. } => {
+                unreachable!("replaced by the ops it stands for")
+            }
         };
 
+        let (named, before_it) = name_control(
+            extractor,
+            &raw,
+            step,
+            located.as_ref(),
+            target_node_cloned.as_ref(),
+        );
+        let is_secret = |n: &SemanticNode| {
+            n.role == SemanticRole::Input(InputKind::Password)
+                || contains_any_phrase(&n.label.to_lowercase(), SECRET_LABELS)
+        };
+        let mut record = |dialog: Option<&str>| {
+            done.push(DoneStep {
+                op: describe(op, dialog, named.clone()),
+                secret: matches!(op, ActionOp::Fill { .. })
+                    && target_node_cloned.as_ref().is_some_and(is_secret),
+                url: raw.url.clone(),
+                before: before_it.clone(),
+            });
+        };
+        backend.expect_dialog(dialogs[idx]);
         let ran = match &located {
             Some(found) => backend.execute_if_same(cmd, &found.matched_by, &found.texts),
             None => backend.execute(cmd).map(|()| true),
@@ -993,6 +1406,19 @@ pub fn execute_batch(
             // An approval used up above was for an op that did not run.
             *policy = before;
         }
+        if let Some(dialog) = backend.take_dialog().filter(|d| !d.accepted) {
+            // A message only tells. A question was answered with no.
+            if dialog.kind == "alert" && matches!(ran, Ok(true)) {
+                completed += 1;
+                record(Some(&dialog.message));
+            }
+            sent = true;
+            halt = Some(BatchHalt::Dialog {
+                kind: dialog.kind,
+                message: dialog.message,
+            });
+            break;
+        }
         match ran {
             Ok(true) => {}
             Err(BackendError::NodeNotFound(_)) if is_closed(backend) => {}
@@ -1011,6 +1437,7 @@ pub fn execute_batch(
                     }
                     err => err.to_string(),
                 };
+                sent = !undone;
                 let id = target_handle.map_or(String::new(), |id| format!("#{id}: "));
                 halt = Some(BatchHalt::BackendError {
                     message: id + &reason,
@@ -1019,6 +1446,7 @@ pub fn execute_batch(
             }
         }
         completed += 1;
+        record(dialogs[idx]);
         tries = 0;
 
         // If this step intentionally scrolled or navigated, refresh
@@ -1044,6 +1472,12 @@ pub fn execute_batch(
     let final_raw = backend.layout_frame()?;
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let final_frame = extractor.extract(&final_raw, now_ms + elapsed_ms.max(1));
+    if let Some(reason) = halt.as_mut().filter(|_| !extractor.masks.is_empty()) {
+        let mut said = serde_json::json!(reason);
+        mask_all(extractor, &mut said);
+        *reason = serde_json::from_value(said).unwrap_or_else(|_| reason.clone());
+    }
+    let total = ops.len() as u32;
     let batch_summary = BatchSummary {
         completed,
         total,
@@ -1053,6 +1487,8 @@ pub fn execute_batch(
         diff_engine.commit_action_frame(final_frame.clone(), elapsed_ms, Some(batch_summary));
 
     Ok(BatchExecutionResult {
+        steps: done,
+        sent,
         completed,
         total,
         halt,

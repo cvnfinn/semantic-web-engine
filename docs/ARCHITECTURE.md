@@ -30,7 +30,12 @@ EngineBackend (backend-harness | backend-chromium | backend-servo)
 4. **Smart Lean Loader & Surgical Peek**:
    - Under `LoadingMode::Lean`, targeted `Fetch.enable` patterns intercept only `Image`, `Media`, `Font`, and known tracker domains (leaving site HTML/CSS/JS/XHR unintercepted for zero network overhead).
    - `surgical_peek(#id, max_dim_px)` temporarily allowlists only that single image URL, reloads it natively via `DOM.setAttributeValue` (zero JS), captures a clipped `Page.captureScreenshot`, and downscales in Rust via `png`.
-5. **Interactive Live Human Takeover (`/takeover/{token}` + `/takeover/{token}/ws`)**:
+5. **Saved tasks (`run`, `crates/daemon/src/tab_manager/run.rs`)**:
+   - Every finished op is kept per tab with the control it named and what the page said before it. `run` with `save` turns them into `.swe/flows/NAME.json`.
+   - A stopped run stays in its tab (`LastRun`). What was sent is also in `<data-dir>/runs/RUN_ID.json`, written before the click, so that a new daemon does not send it again.
+   - Tabs that a run opened close 15 minutes after it stopped.
+
+6. **Interactive Live Human Takeover (`/takeover/{token}` + `/takeover/{token}/ws`)**:
    - Calling `start_takeover` switches just that tab to `LoadingMode::Full`, starts `Page.startScreencast`, primes an immediate JPEG frame, and exposes a lock-free `TakeoverBridge`.
    - `/takeover/{token}` renders an interactive `<canvas>` + live semantic view over `/takeover/{token}/ws`, forwarding human pointer, wheel, keyboard, and navigation input straight into that single Chromium tab via CDP `Input.*`.
    - Handback calls `Page.stopScreencast` and immediately restores the tab's prior loading mode (`Lean` or per-site override).

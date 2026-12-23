@@ -11,7 +11,8 @@ export interface SweBinaryFrame {
  */
 export interface Target {
   /**
-   * `input` is also a checkbox, radio button or text area. `select` is also a combobox or list box.
+   * `input` is also a checkbox, radio button or text area. `select` is also a combobox. An option of
+   * a list that the page draws itself is a `menu_item`.
    */
   role: "button" | "link" | "input" | "select" | "tab" | "menu_item" | "switch";
   /** The whole label. Case and spaces do not matter. */
@@ -29,7 +30,7 @@ export interface Target {
 }
 
 export interface ActionOp {
-  op: "click" | "click_at" | "fill" | "select" | "check" | "key_press" | "scroll" | "navigate";
+  op: "click" | "click_at" | "fill" | "select" | "check" | "key_press" | "scroll" | "navigate" | "fill_form";
   /** Node `#id`. Give this or `target`, not both. */
   id?: number;
   target?: Target;
@@ -39,10 +40,33 @@ export interface ActionOp {
   /** One character, or a name like `Enter`, `ArrowDown` or `F5`. No combinations. */
   key?: string;
   url?: string;
+  /** fill_form: fills in all fields, or none unless each fits exactly one control. Submits nothing. */
+  fields?: { label: string; value?: string; checked?: boolean }[];
+  /** fill_form: the heading above the fields. */
+  under?: string;
+  /** The question the page will ask during this step, word for word, to answer it with yes. */
+  dialog?: string;
   x_pct?: number;
   y_pct?: number;
   dx_px?: number;
   dy_px?: number;
+}
+
+/** Exactly one of `save`, `name` and `run_id`. See "Saved tasks" in the README. */
+export interface RunRequest {
+  save?: string;
+  tab_id?: string;
+  from?: number;
+  to?: number;
+  params?: Record<string, string | number | boolean>;
+  repeatable?: number[];
+  optional?: number[];
+  name?: string;
+  args?: Record<string, string | number | boolean>;
+  run_id?: string;
+  patch?: { target?: Partial<Target>; expect?: string; wait_s?: number };
+  dismiss?: Target;
+  approval_token?: string;
 }
 
 export function parseSwe1Frame(bytes: Uint8Array | ArrayBuffer): SweBinaryFrame;
@@ -69,6 +93,8 @@ export class SweClient {
   snapshotBinary(tabId: string): Promise<SweBinaryFrame>;
   navigate(tabId: string, url: string): Promise<any>;
   act(tabId: string, batch: ActionOp[], approvalToken?: string): Promise<any>;
+  /** Saves a task done in a tab, does it again, or continues it where it stopped. */
+  run(request: RunRequest): Promise<any>;
   peek(tabId: string, handle: number, maxDim?: number): Promise<Uint8Array>;
   setSiteLoadingMode(tabId: string, hostOrUrl: string, mode: "lean" | "full"): Promise<void>;
   configurePolicy(tabId: string, policy: Record<string, any>): Promise<void>;

@@ -33,9 +33,7 @@ function isExecutable(filePath) {
   try {
     const st = fs.statSync(filePath);
     if (!st.isFile()) return false;
-    if (process.platform !== "win32") {
-      fs.accessSync(filePath, fs.constants.X_OK);
-    }
+    fs.accessSync(filePath, fs.constants.X_OK);
     return true;
   } catch {
     return false;
@@ -44,14 +42,10 @@ function isExecutable(filePath) {
 
 function findInPath(binName) {
   const pathEnv = process.env.PATH || "";
-  const sep = process.platform === "win32" ? ";" : ":";
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ""] : [""];
-  for (const dir of pathEnv.split(sep)) {
+  for (const dir of pathEnv.split(":")) {
     if (!dir) continue;
-    for (const ext of exts) {
-      const candidate = path.join(dir, `${binName}${ext}`);
-      if (isExecutable(candidate)) return candidate;
-    }
+    const candidate = path.join(dir, binName);
+    if (isExecutable(candidate)) return candidate;
   }
   return null;
 }
@@ -63,7 +57,7 @@ function targetTriple() {
   if (p === "darwin" && a === "x64") return "x86_64-apple-darwin";
   if (p === "linux" && a === "x64") return "x86_64-unknown-linux-gnu";
   if (p === "linux" && a === "arm64") return "aarch64-unknown-linux-gnu";
-  if (p === "win32" && a === "x64") return "x86_64-pc-windows-msvc";
+  // The daemon needs Unix sockets, so there is no Windows build. WSL counts as Linux.
   throw new Error(`Unsupported platform/arch: ${p}/${a}. Build from source with \`cargo build --release --bin swe\`.`);
 }
 
@@ -71,9 +65,6 @@ function cacheDir() {
   if (process.env.SWE_CACHE_DIR) return process.env.SWE_CACHE_DIR;
   if (process.platform === "darwin") {
     return path.join(os.homedir(), "Library", "Caches", "semantic-web-engine", "bin");
-  }
-  if (process.platform === "win32") {
-    return path.join(process.env.LOCALAPPDATA || os.tmpdir(), "semantic-web-engine", "bin");
   }
   return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "semantic-web-engine", "bin");
 }
@@ -118,14 +109,11 @@ async function verifySha256IfAvailable(assetName, buf) {
 
 async function downloadBinary() {
   const triple = targetTriple();
-  const isWin = process.platform === "win32";
-  const ext = isWin ? "zip" : "tar.gz";
-  const binName = isWin ? "swe.exe" : "swe";
   const dir = path.join(cacheDir(), `v${VERSION}-${triple}`);
-  const binPath = path.join(dir, binName);
+  const binPath = path.join(dir, "swe");
   if (isExecutable(binPath)) return binPath;
 
-  const assetName = `swe-v${VERSION}-${triple}.${ext}`;
+  const assetName = `swe-v${VERSION}-${triple}.tar.gz`;
   const url = `${DEFAULT_RELEASE_BASE}/${assetName}`;
   log(`Downloading ${assetName} from ${url}...`);
 
@@ -137,30 +125,12 @@ async function downloadBinary() {
   fs.writeFileSync(tmpArchive, archiveBuf);
 
   try {
-    if (isWin) {
-      // Pass paths via environment variables and capture stdout so MCP JSON-RPC stdout stays pure.
-      const res = spawnSync(
-        "powershell",
-        [
-          "-NoProfile",
-          "-Command",
-          "Expand-Archive -Force -LiteralPath $env:SWE_ARCHIVE -DestinationPath $env:SWE_DEST",
-        ],
-        {
-          stdio: ["ignore", "pipe", "inherit"],
-          env: { ...process.env, SWE_ARCHIVE: tmpArchive, SWE_DEST: dir },
-        },
-      );
-      if (res.stdout && res.stdout.length > 0) process.stderr.write(res.stdout);
-      if (res.status !== 0) throw new Error(`Expand-Archive exited with status ${res.status}`);
-    } else {
-      const res = spawnSync("tar", ["-xzf", tmpArchive, "-C", dir], {
-        stdio: ["ignore", "pipe", "inherit"],
-      });
-      if (res.stdout && res.stdout.length > 0) process.stderr.write(res.stdout);
-      if (res.status !== 0) throw new Error(`tar exited with status ${res.status}`);
-      if (fs.existsSync(binPath)) fs.chmodSync(binPath, 0o755);
-    }
+    const res = spawnSync("tar", ["-xzf", tmpArchive, "-C", dir], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    if (res.stdout && res.stdout.length > 0) process.stderr.write(res.stdout);
+    if (res.status !== 0) throw new Error(`tar exited with status ${res.status}`);
+    if (fs.existsSync(binPath)) fs.chmodSync(binPath, 0o755);
   } finally {
     fs.rmSync(tmpArchive, { force: true });
   }
@@ -180,9 +150,8 @@ async function resolveSweBinary(explicitBin) {
   }
 
   // Check local repo checkout build outputs first for seamless local development.
-  const exe = process.platform === "win32" ? "swe.exe" : "swe";
   const repoRoot = path.resolve(__dirname, "..", "..", "..");
-  for (const rel of [path.join("target", "release", exe), path.join("target", "debug", exe)]) {
+  for (const rel of [path.join("target", "release", "swe"), path.join("target", "debug", "swe")]) {
     const candidate = path.join(repoRoot, rel);
     if (isExecutable(candidate)) return candidate;
   }
