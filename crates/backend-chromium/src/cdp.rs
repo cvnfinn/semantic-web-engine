@@ -1,5 +1,5 @@
 use crate::lean_fetch::{build_fetch_patterns, LeanFetchState};
-use backend_trait::{BackendError, TakeoverFrame};
+use backend_trait::{BackendError, PageDialog, TakeoverFrame};
 use futures_util::{SinkExt, StreamExt};
 use semantic_ir::LoadingMode;
 use serde_json::{json, Value};
@@ -29,9 +29,13 @@ pub struct SessionEventState {
     pub dom_mutation_seq: AtomicU64,
     pub last_activity_ms: AtomicU64,
     pub last_mutation_ms: AtomicU64,
-    pub last_dialog_message: Mutex<Option<String>>,
+    pub last_dialog: Mutex<Option<PageDialog>>,
+    /// The loader id of the page.
+    pub document: Mutex<Option<String>>,
+    pub expected_dialog: Mutex<Option<String>>,
     pub loaded_urls: Mutex<HashSet<String>>,
-    pub request_urls: Mutex<HashMap<String, String>>,
+    /// Address and document of each request that is under way.
+    pub request_urls: Mutex<HashMap<String, (String, String)>>,
     pub screencast_tx: broadcast::Sender<TakeoverFrame>,
     pub latest_frame: Mutex<Option<TakeoverFrame>>,
     pub viewport: Mutex<(u32, u32)>,
@@ -52,7 +56,9 @@ impl SessionEventState {
             dom_mutation_seq: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(now_ms()),
             last_mutation_ms: AtomicU64::new(now_ms()),
-            last_dialog_message: Mutex::new(None),
+            last_dialog: Mutex::new(None),
+            document: Mutex::new(None),
+            expected_dialog: Mutex::new(None),
             loaded_urls: Mutex::new(HashSet::new()),
             request_urls: Mutex::new(HashMap::new()),
             screencast_tx,
@@ -562,6 +568,17 @@ fn handle_cdp_event(
                         if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
                             state.set_current_url(url);
                         }
+                        // Chrome does not say how the requests of the page before ended.
+                        if let Some(loader) = frame.get("loaderId").and_then(|v| v.as_str()) {
+                            *state.document.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(loader.to_string());
+                            let mut map =
+                                state.request_urls.lock().unwrap_or_else(|e| e.into_inner());
+                            map.retain(|_, (_, of)| of == loader);
+                            state
+                                .in_flight_requests
+                                .store(map.len() as u32, Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -680,11 +697,29 @@ fn handle_cdp_event(
                 .get("type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("alert");
-            if let Ok(mut guard) = state.last_dialog_message.lock() {
-                *guard = Some(format!("[{dialog_type}] {msg}"));
-            }
+            let words = |s: &str| {
+                s.to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let mut expected = state
+                .expected_dialog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let fits = expected
+                .take_if(|text| words(text) == words(&msg))
+                .is_some();
             // Auto-handle dialogs so CDP never deadlocks waiting on a blocking alert/confirm.
-            let accept = dialog_type == "beforeunload";
+            let accept = dialog_type == "beforeunload" || fits;
+            let mut last = state.last_dialog.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref().is_none_or(|d| d.accepted) {
+                *last = Some(PageDialog {
+                    kind: dialog_type.to_string(),
+                    message: msg,
+                    accepted: accept,
+                });
+            }
             *internal_id += 1;
             let reply = json!({
                 "id": *internal_id,
@@ -743,8 +778,10 @@ fn handle_cdp_event(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    let loader = params.get("loaderId").and_then(|v| v.as_str());
+                    let loader = loader.unwrap_or("").to_string();
                     let mut map = state.request_urls.lock().unwrap_or_else(|e| e.into_inner());
-                    if map.insert(req_id.to_string(), url).is_none() {
+                    if map.insert(req_id.to_string(), (url, loader)).is_none() {
                         state.in_flight_requests.fetch_add(1, Ordering::SeqCst);
                     }
                 }
@@ -757,7 +794,7 @@ fn handle_cdp_event(
                     let mut map = state.request_urls.lock().unwrap_or_else(|e| e.into_inner());
                     map.remove(req_id)
                 };
-                if let Some(url) = removed {
+                if let Some((url, _)) = removed {
                     dec_in_flight(&state.in_flight_requests);
                     if let Ok(mut loaded) = state.loaded_urls.lock() {
                         loaded.insert(url);

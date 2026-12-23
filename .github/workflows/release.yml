@@ -82,6 +82,33 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS.txt
 
+  publish-npm:
+    name: Publish npm launcher
+    # The launcher downloads the binaries of the release.
+    needs: publish-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Check that the package has the version of the tag
+        working-directory: packages/mcp-launcher
+        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+
+      - name: Publish
+        working-directory: packages/mcp-launcher
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance
+
   publish-docker:
     name: Build & Publish Docker Image (GHCR)
     needs: build-binaries

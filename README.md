@@ -153,17 +153,40 @@ Point your MCP client at the built binary (or via the included zero-compile Node
 ```
 
 <details>
-<summary>All 15 MCP Tools Exposed by <code>swe mcp</code></summary>
+<summary>MCP tools of <code>swe mcp</code></summary>
+
+By default a client sees `tab_open`, `tab_close`, `page_snapshot`, `page_act`, `run` and `takeover_start`. `swe mcp --tools all` offers all 14:
 
 | Category | Tools |
 | :--- | :--- |
 | **Tabs & Lifecycle** | `tab_open`, `tab_list`, `tab_close`, `tab_hibernate` |
 | **Observation** | `page_snapshot`, `page_navigate`, `page_load_html`, `page_peek` |
-| **Interaction** | `page_act` (single op or safe multi-step `batch`, on a `#id` or a control named by role, label, row and heading), `page_scroll` |
-| **Network & Safety** | `site_loading_mode`, `policy_configure`, `policy_approve` |
+| **Interaction** | `page_act` (single op or safe multi-step `batch`, on a `#id` or a control named by role, label, row and heading, or a whole form with `fill_form`), `page_scroll` |
+| **Saved tasks** | `run` |
+| **Network** | `site_loading_mode` |
 | **Human Handoff** | `takeover_start`, `takeover_end` |
 
 </details>
+
+#### Saved tasks
+
+A task done once can be saved and done again for other values, without a model:
+
+```jsonc
+// After doing it once in tab t1. Every value that was typed or chosen gets a name.
+run {"save": "credit", "tab_id": "t1", "params": {"invoice": "INV-10", "amount": "12.50"}}
+// Later, in a new tab.
+run {"name": "credit", "args": {"invoice": "INV-22", "amount": "8.00"}}
+```
+
+- The task is a JSON file in `.swe/flows/` (`--flows-dir`), which can be reviewed and committed. Passwords, PINs and card numbers are not in it. They are read from the environment, from a variable that also names the site, like `SWE_SECRET_PORTAL_EXAMPLE_COM_PASSWORD`. If it is not set, the reply says which one is needed.
+- If a step cannot be done, the reply says which one, whether anything was sent, and what the page shows. `run {"run_id": …, "from": …, "patch": …}` changes that step and goes on. The change is stored once it has worked.
+- A step that sends something is never sent a second time by the agent. If its result does not show up, a person decides on the takeover page.
+- A run on a site that needs a login: open a tab with the right `profile` and give its `tab_id`.
+
+#### Approvals
+
+`swe mcp --policy policy.json` (also `swe daemon`) sets which steps need a person, for example `{"require_approval_for_payments": true, "require_approval_for_deletions": true}`. The agent gets a link from `takeover_start`, and with `swe mcp` only the buttons on that page can approve the step. This prevents mistakes. It does not stop an agent that has a shell. With `swe daemon`, every client that has the bearer token can also approve a step or replace the policy, so do not give the token to an agent.
 
 ### 3. Run the 1–100 Tab Daemon or Docker Container
 
@@ -198,6 +221,11 @@ res = client.act(tab["tab_id"], [
     {"op": "click", "id": 3},
 ])
 print(res["diff_shorthand"])
+
+# A whole form: every field fits exactly one control, or nothing is filled in. Sends nothing
+client.act(tab["tab_id"], [
+    {"op": "fill_form", "fields": [{"label": "Name", "value": "Ana"}, {"label": "Company", "checked": True}]},
+])
 
 # Or name the control. Stops unless exactly one fits, wherever it is on the page
 client.act(tab["tab_id"], [
@@ -244,6 +272,9 @@ Report security issues privately via [SECURITY.md](SECURITY.md).
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --all-features
+
+# Saved tasks on pages that have changed since
+python3 evals/run_flows.py
 
 # Head-to-head evals vs. Playwright (deterministic live Chromium, zero API spend)
 python3 evals/run_eval.py --mode deterministic

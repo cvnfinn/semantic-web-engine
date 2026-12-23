@@ -1,5 +1,5 @@
 use crate::tab_manager::TabManager;
-use action_policy::{ActionOp, BatchHalt, SafetyPolicy};
+use action_policy::{ActionOp, BatchHalt};
 use base64::Engine;
 use semantic_ir::{
     wire::{encode_frame, WireMessage},
@@ -15,7 +15,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 pub struct McpServer {
     tabs: Arc<Mutex<TabManager>>,
     takeover_base_url: String,
+    all_tools: bool,
 }
+
+const DEFAULT_TOOLS: [&str; 6] = [
+    "tab_open",
+    "tab_close",
+    "page_snapshot",
+    "page_act",
+    "run",
+    "takeover_start",
+];
 
 #[derive(Deserialize)]
 struct JsonRpcRequest {
@@ -48,7 +58,22 @@ impl McpServer {
         Self {
             tabs,
             takeover_base_url: takeover_base_url.into(),
+            all_tools: false,
         }
+    }
+
+    /// Offers every tool, not only `DEFAULT_TOOLS`.
+    pub fn with_all_tools(mut self, all: bool) -> Self {
+        self.all_tools = all;
+        self
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        let Value::Array(mut tools) = tool_definitions() else {
+            unreachable!("a list");
+        };
+        tools.retain(|t| self.all_tools || DEFAULT_TOOLS.iter().any(|name| t["name"] == *name));
+        tools
     }
 
     fn lock_tabs(&self) -> std::sync::MutexGuard<'_, TabManager> {
@@ -93,7 +118,7 @@ impl McpServer {
                 }),
             ),
             "ping" => ok_resp(id, json!({})),
-            "tools/list" => ok_resp(id, json!({ "tools": tool_definitions() })),
+            "tools/list" => ok_resp(id, json!({ "tools": self.tools() })),
             "tools/call" => self.handle_tool_call(id, &req.params),
             "resources/list" => self.handle_resources_list(id),
             "resources/read" => self.handle_resources_read(id, &req.params),
@@ -150,7 +175,17 @@ impl McpServer {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
+        let is_hidden = !self.all_tools && !DEFAULT_TOOLS.contains(&name);
         let result = match name {
+            _ if is_hidden
+                && tool_definitions()
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|t| t["name"] == name)) =>
+            {
+                Err(format!(
+                    "`{name}` is only offered when swe is started with --tools all"
+                ))
+            }
             "tab_open" => self.tool_tab_open(&args),
             "tab_list" => self.tool_tab_list(),
             "tab_close" => self.tool_tab_close(&args),
@@ -162,8 +197,7 @@ impl McpServer {
             "page_scroll" => self.tool_page_scroll(&args),
             "page_peek" => self.tool_page_peek(&args),
             "site_loading_mode" => self.tool_site_loading_mode(&args),
-            "policy_configure" => self.tool_policy_configure(&args),
-            "policy_approve" => self.tool_policy_approve(&args),
+            "run" => self.tool_run(args),
             "takeover_start" => self.tool_takeover_start(&args),
             "takeover_end" => self.tool_takeover_end(&args),
             other => Err(format!("unknown tool: {other}")),
@@ -379,9 +413,9 @@ impl McpServer {
                 more
             }
             Some(BatchHalt::ApprovalRequired { pending }) => format!(
-                "\n\nneeds approval: {}\nOnce a person has approved it, repeat the step with \
-                 approval_token {}. If what is named here has changed by then, that needs a new \
-                 approval.",
+                "\n\nneeds approval: {}\nCall takeover_start and give a person the URL. Once they have \
+                 approved it there, repeat the step with approval_token {}. If what is named here \
+                 has changed by then, that needs a new approval.",
                 pending.action_summary, pending.token
             ),
             // The first line of the reply only has room for 80 letters.
@@ -474,29 +508,10 @@ impl McpServer {
         }))
     }
 
-    fn tool_policy_configure(&self, args: &Value) -> Result<Value, String> {
-        let tab_id = req_str(args, "tab_id")?;
-        let policy: SafetyPolicy = serde_json::from_value(
-            args.get("policy")
-                .cloned()
-                .ok_or_else(|| "missing `policy` object".to_string())?,
-        )
-        .map_err(|e| format!("invalid `policy`: {e}"))?;
-        TabManager::configure_policy_concurrent(&self.tabs, tab_id, policy)
-            .map_err(|e| e.to_string())?;
-        Ok(json!({
-            "content": [{ "type": "text", "text": format!("updated safety policy for tab {tab_id}") }]
-        }))
-    }
-
-    fn tool_policy_approve(&self, args: &Value) -> Result<Value, String> {
-        let tab_id = req_str(args, "tab_id")?;
-        let token = req_str(args, "token")?;
-        let ok = TabManager::approve_policy_token_concurrent(&self.tabs, tab_id, token)
-            .map_err(|e| e.to_string())?;
-        Ok(json!({
-            "content": [{ "type": "text", "text": if ok { format!("approved token {token}") } else { format!("unknown token {token}") } }]
-        }))
+    fn tool_run(&self, args: Value) -> Result<Value, String> {
+        let req = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        let reply = TabManager::run_concurrent(&self.tabs, req).map_err(|e| e.to_string())?;
+        Ok(json!({ "content": [{ "type": "text", "text": reply.to_string() }] }))
     }
 
     fn tool_takeover_start(&self, args: &Value) -> Result<Value, String> {
@@ -575,7 +590,7 @@ fn tool_definitions() -> Value {
         "required": ["op"],
         "description": "click, fill, select and check need `id` or `target`; key_press and scroll can have one.",
         "properties": {
-            "op": { "type": "string", "enum": ["click", "click_at", "fill", "select", "check", "key_press", "scroll", "navigate"] },
+            "op": { "type": "string", "enum": ["click", "click_at", "fill", "select", "check", "key_press", "scroll", "navigate", "fill_form"] },
             "id": { "type": "integer", "description": "Node #id from the latest snapshot or diff" },
             "target": {
                 "type": "object",
@@ -583,7 +598,7 @@ fn tool_definitions() -> Value {
                 "required": ["role", "label"],
                 "additionalProperties": false,
                 "properties": {
-                    "role": { "type": "string", "enum": ["button", "link", "input", "select", "tab", "menu_item", "switch"], "description": "input is also a checkbox, radio button or text area. select is also a combobox or list box" },
+                    "role": { "type": "string", "enum": ["button", "link", "input", "select", "tab", "menu_item", "switch"], "description": "input is also a checkbox, radio button or text area. select is also a combobox. An option of a list that the page draws itself is a menu_item" },
                     "label": { "type": "string", "description": "The whole label. Case and spaces do not matter" },
                     "row": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Column header to whole cell text, e.g. {\"Invoice\": \"INV-10\"}. Case matters in the cell text. An empty cell is \"\". A column without a header is \"1\", \"2\", ... For a control outside of table rows: {}" },
                     "under": { "type": "string", "description": "Text of the last heading before the control, or of the next one if the control comes before the title of its own card, or \"\" if there is none" }
@@ -593,6 +608,22 @@ fn tool_definitions() -> Value {
             "checked": { "type": "boolean", "description": "check: the wanted state" },
             "key": { "type": "string", "description": "key_press: one character, or Enter, Tab, Escape, Backspace, Delete, Insert, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, F1 to F12. No combinations" },
             "url": { "type": "string", "description": "navigate" },
+            "fields": {
+                "type": "array",
+                "description": "fill_form: all fields at once. Nothing is filled in unless each fits exactly one control, and nothing is submitted",
+                "items": {
+                    "type": "object",
+                    "required": ["label"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "label": { "type": "string" },
+                        "value": { "type": "string", "description": "The text, or the text of the option" },
+                        "checked": { "type": "boolean", "description": "For a checkbox, radio button or switch" }
+                    }
+                }
+            },
+            "under": { "type": "string", "description": "fill_form: the heading above the fields, if labels occur more than once" },
+            "dialog": { "type": "string", "description": "The question that the page will ask during this step, word for word, to answer it with yes. Any other one is answered with no and stops the batch" },
             "x_pct": { "type": "number", "description": "click_at: 0-100 across the viewport" },
             "y_pct": { "type": "number", "description": "click_at: 0-100 down the viewport" },
             "dx_px": { "type": "number", "description": "scroll" },
@@ -729,26 +760,32 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "policy_configure",
-            "description": "Configure opt-in domain allow/deny lists and human approval gates for payments, deletions, and logins.",
+            "name": "run",
+            "description": "Save a task you have just done in a tab, and do it again later for other values without a model. To save: `save` (its name), `tab_id`, and `params` with a name for every value you typed or chose, like {\"invoice\": \"INV-10\"}. To do it: `name` and `args`. If a step cannot be done, the reply has `stopped_at`, `step_state`, the page and the controls that come close: continue with `run_id`, `from` and, if the page has changed, `patch` or `dismiss`. A change that works is stored. A step that sends something is never sent twice. Passwords and PINs are read from the environment. If one is not set, the reply names the variable.",
             "inputSchema": {
                 "type": "object",
-                "required": ["tab_id", "policy"],
                 "properties": {
-                    "tab_id": { "type": "string" },
-                    "policy": { "type": "object" }
-                }
-            }
-        },
-        {
-            "name": "policy_approve",
-            "description": "Approve a pending risky-action token generated by a safety policy gate.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["tab_id", "token"],
-                "properties": {
-                    "tab_id": { "type": "string" },
-                    "token": { "type": "string" }
+                    "save": { "type": "string", "description": "Save the actions of `tab_id` under this name" },
+                    "tab_id": { "type": "string", "description": "With `save`: the tab the task was done in. With `name`: do it in this tab, not in a new one, for example because it has the right profile" },
+                    "from": { "type": "integer", "description": "With `save`: number of the first action, 1 is the oldest. With `run_id`: `stopped_at`, or the step after it if that step is done" },
+                    "to": { "type": "integer", "description": "With `save`: number of the last action" },
+                    "params": { "type": "object", "description": "With `save`: name and value, as used this time, of everything that will be different next time" },
+                    "repeatable": { "type": "array", "items": { "type": "integer" }, "description": "With `save`: actions that do no harm when done twice, like opening a menu. Actions of the tab are counted from 1, the reply of a save has the number of each as `action`" },
+                    "optional": { "type": "array", "items": { "type": "integer" }, "description": "With `save`: actions to leave out when their control is not there, counted in the same way" },
+                    "name": { "type": "string", "description": "Do this saved task" },
+                    "args": { "type": "object", "description": "With `name`: a value for every parameter that is not secret" },
+                    "run_id": { "type": "string", "description": "Continue this stopped run" },
+                    "patch": {
+                        "type": "object",
+                        "description": "What changes in the step it stopped at",
+                        "properties": {
+                            "target": { "type": "object", "description": "Only the fields that change: role, label, row, under" },
+                            "expect": { "type": "string", "description": "A whole text that the page shows once the step has worked" },
+                            "wait_s": { "type": "number", "description": "How long to wait for the control and for the result" }
+                        }
+                    },
+                    "dismiss": { "type": "object", "description": "A control, like {\"role\": \"button\", \"label\": \"Close\"}, to click first if it is there, now and in later runs" },
+                    "approval_token": { "type": "string", "description": "From the stop reply, once a person has approved the step" }
                 }
             }
         },

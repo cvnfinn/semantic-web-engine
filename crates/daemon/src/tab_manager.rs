@@ -1,5 +1,5 @@
 use crate::profiles::{ProfileError, ProfileStore};
-use action_policy::{execute_batch, ActionOp, BatchHalt, SafetyPolicy};
+use action_policy::{execute_batch, ActionOp, BatchHalt, DoneStep, PendingApproval, SafetyPolicy};
 use backend_chromium::{
     BackendMode, Config as ChromiumConfig, Pool as ChromiumPool, RouterBackend,
 };
@@ -25,6 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+mod run;
+pub use run::RunRequest;
 
 pub const DEFAULT_MAX_TABS: usize = 100;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -99,6 +102,9 @@ pub struct ActResponse {
     pub version: u64,
     #[serde(skip)]
     pub latest_frame: Option<SemanticFrame>,
+    /// Whether the step that stopped the batch may have reached the page.
+    #[serde(skip)]
+    pub sent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +124,9 @@ pub enum DaemonError {
     HandleNotFound(u32, String),
     #[error("takeover token `{0}` is invalid or expired")]
     InvalidTakeoverToken(String),
+    /// What `run` does not do, and why.
+    #[error("{0}")]
+    Refused(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("profile error: {0}")]
@@ -178,11 +187,20 @@ struct TabSession {
     policy: SafetyPolicy,
     takeover_token: Option<String>,
     last_frame: Option<SemanticFrame>,
+    /// What was done in the tab, for `run` to save.
+    recent: Vec<DoneStep>,
+    /// What a person is doing now.
+    handoff: Option<DoneStep>,
+    last_run: Option<run::LastRun>,
+    /// Secrets typed here, which must not be in what `run` saves.
+    typed_secrets: Vec<String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct TakeoverTokenEntry {
     pub(crate) tab_id: String,
+    /// Hidden in the forms of the page, so that an answer comes from someone who sees it.
+    pub(crate) form_key: String,
     pub(crate) bridge: Option<Arc<dyn TakeoverBridge>>,
 }
 
@@ -216,6 +234,20 @@ impl DaemonSharedState {
             .get(token)
             .ok_or_else(|| DaemonError::InvalidTakeoverToken(token.to_string()))?;
         Ok((entry.tab_id.clone(), entry.bridge.clone()))
+    }
+
+    fn form_key(&self, token: &str) -> Option<String> {
+        let tokens = self.takeover_tokens.read();
+        let tokens = tokens.unwrap_or_else(|e| e.into_inner());
+        tokens.get(token).map(|entry| entry.form_key.clone())
+    }
+
+    pub(crate) fn check_form_key(&self, token: &str, key: &str) -> Result<(), DaemonError> {
+        match self.form_key(token) {
+            Some(real) if real == key => Ok(()),
+            Some(_) => Err(DaemonError::Refused("answer on the takeover page".into())),
+            None => Err(DaemonError::InvalidTakeoverToken(token.into())),
+        }
     }
 
     pub(crate) fn tab_id_for_takeover_token(&self, token: &str) -> Result<String, DaemonError> {
@@ -296,6 +328,9 @@ pub struct TabManager {
     backend_factory: Arc<ContextBackendFactory>,
     global_site_overrides: HashMap<String, LoadingMode>,
     event_tx: broadcast::Sender<TabEvent>,
+    policy: Option<SafetyPolicy>,
+    flows_dir: std::path::PathBuf,
+    runs: HashMap<String, run::OpenRun>,
 }
 
 impl TabManager {
@@ -341,8 +376,16 @@ impl TabManager {
             encoder: CompactGridEncoder::default(),
             backend_factory: Arc::new(backend_factory),
             global_site_overrides: HashMap::new(),
+            policy: None,
+            flows_dir: ".swe/flows".into(),
+            runs: HashMap::new(),
             event_tx,
         }
+    }
+
+    /// The policy of every tab opened from now on, in place of what a profile has stored.
+    pub fn set_policy(&mut self, policy: SafetyPolicy) {
+        self.policy = Some(policy);
     }
 
     pub(crate) fn shared_state(&self) -> DaemonSharedState {
@@ -847,7 +890,7 @@ impl TabManager {
             .map(|b| b.len())
             .unwrap_or(0);
 
-        let session = TabSession {
+        let mut session = TabSession {
             tab_id: String::new(), // filled on registration
             profile_name,
             explicit_loading_mode: loading_mode,
@@ -862,7 +905,14 @@ impl TabManager {
             policy: safety_policy,
             takeover_token: None,
             last_frame: Some(frame.clone()),
+            recent: Vec::new(),
+            handoff: None,
+            last_run: None,
+            typed_secrets: Vec::new(),
         };
+        if let Some(url) = url.filter(|_| html.is_none()) {
+            Self::remember_page(&mut session, url);
+        }
         Ok((session, frame, shorthand, wire_bytes_len))
     }
 
@@ -903,6 +953,7 @@ impl TabManager {
         if let Some(m) = loading_mode {
             lean_policy.default_mode = m;
         }
+        safety_policy = self.policy.clone().unwrap_or(safety_policy);
 
         if let Some(u) = url {
             if let Err(reason) = safety_policy.check_url(u) {
@@ -990,6 +1041,7 @@ impl TabManager {
                 if let Some(m) = loading_mode {
                     lean_policy.default_mode = m;
                 }
+                safety_policy = mgr.policy.clone().unwrap_or(safety_policy);
                 if let Some(u) = url {
                     if let Err(reason) = safety_policy.check_url(u) {
                         return Err(DaemonError::Backend(BackendError::NavigationFailed {
@@ -1473,6 +1525,7 @@ impl TabManager {
         let snap = {
             let mut tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
             tab.backend.as_mut().unwrap().navigate(url)?;
+            Self::remember_page(&mut tab, url);
             tab.extractor.registry.clear();
             tab.diff_engine.reset();
             Self::snapshot_locked_session(&entry, &mut tab, &self.encoder)?
@@ -1521,6 +1574,7 @@ impl TabManager {
         let prev_frame = Self::prior_frame_for_diff(&tab);
         Self::ensure_hydrated_shared(tabs, &entry, &mut tab, true)?;
         tab.backend.as_mut().unwrap().navigate(url)?;
+        Self::remember_page(&mut tab, url);
         tab.extractor.registry.clear();
         tab.diff_engine.reset();
         let snap = Self::snapshot_locked_session(&entry, &mut tab, &encoder)?;
@@ -1686,6 +1740,7 @@ impl TabManager {
             now,
         )?;
         tab.last_frame = Some(res.latest_frame.clone());
+        Self::remember(tab, res.steps);
         Self::sync_entry_meta(entry, tab);
 
         let diff_shorthand = res
@@ -1721,6 +1776,7 @@ impl TabManager {
             snapshot_shorthand,
             version,
             latest_frame: Some(res.latest_frame),
+            sent: res.sent,
         })
     }
 
@@ -2014,6 +2070,62 @@ impl TabManager {
         Ok(tab.policy.approve_token(token))
     }
 
+    /// The answer of a person on the takeover page to a step that needs an approval.
+    pub fn answer_approval_concurrent(
+        tabs: &Arc<Mutex<TabManager>>,
+        takeover_token: &str,
+        approval: &str,
+        approve: bool,
+    ) -> Result<bool, DaemonError> {
+        let entry = {
+            let mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+            let tab_id = mgr.shared.tab_id_for_takeover_token(takeover_token)?;
+            let entry = mgr.tabs.get(&tab_id).cloned();
+            entry.ok_or(DaemonError::TabNotFound(tab_id))?
+        };
+        let mut tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(if approve {
+            tab.policy.approve_token(approval)
+        } else {
+            tab.policy.deny_token(approval)
+        })
+    }
+
+    /// What waits for an answer, as buttons for the takeover page.
+    fn questions(tab: &TabSession, token: &str, key: &str) -> String {
+        let key = format!(
+            "<input type=\"hidden\" name=\"key\" value=\"{}\">",
+            html_escape(key)
+        );
+        let policy = &tab.policy;
+        let open = policy.pending_approvals.values();
+        let open = open.filter(|p| !policy.approved_tokens.contains(&p.token));
+        let form = |p: &PendingApproval| {
+            format!(
+                "<form class=\"ask\" method=\"POST\" action=\"/takeover/{}/approvals/{}\">{key}\
+                 The agent asks to <strong>{}</strong> on {} \
+                 <button name=\"answer\" value=\"approve\">Approve once</button> \
+                 <button name=\"answer\" value=\"deny\">Deny</button></form>",
+                html_escape(token),
+                html_escape(&p.token),
+                html_escape(&p.action_summary),
+                html_escape(&p.url)
+            )
+        };
+        let mut asks: String = open.map(form).collect();
+        if let Some(step) = tab.last_run.as_ref().and_then(|run| run.question()) {
+            asks += &format!(
+                "<form class=\"ask\" method=\"POST\" action=\"/takeover/{}/run\">{key}\
+                 {} was sent, but its result did not show up. Has it happened? \
+                 <button name=\"answer\" value=\"happened\">It has happened</button> \
+                 <button name=\"answer\" value=\"again\">It has not, send it again</button></form>",
+                html_escape(token),
+                html_escape(&step)
+            );
+        }
+        asks
+    }
+
     fn start_takeover_locked(
         entry: &TabEntry,
         tab: &mut TabSession,
@@ -2026,6 +2138,7 @@ impl TabManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&old_tok);
         }
+        Self::remember_takeover(tab, true);
         let token = format!("tk_{}", Uuid::new_v4().simple());
         tab.lifecycle = TabLifecycle::Active;
         tab.last_active_ms = now_ms();
@@ -2040,6 +2153,7 @@ impl TabManager {
                 token.clone(),
                 TakeoverTokenEntry {
                     tab_id: tab.tab_id.clone(),
+                    form_key: Uuid::new_v4().simple().to_string(),
                     bridge,
                 },
             );
@@ -2112,6 +2226,7 @@ impl TabManager {
                 backend.set_takeover_active(false);
             }
             tab.takeover_token = None;
+            Self::remember_takeover(&mut tab, false);
             tab.last_active_ms = now_ms();
             Self::sync_entry_meta(&entry, &tab);
         }
@@ -2140,6 +2255,7 @@ impl TabManager {
                 backend.set_takeover_active(false);
             }
             tab.takeover_token = None;
+            Self::remember_takeover(&mut tab, false);
             tab.last_active_ms = now_ms();
             Self::sync_entry_meta(&entry, &tab);
         }
@@ -2163,6 +2279,7 @@ impl TabManager {
         if let Some(ref mut backend) = tab.backend {
             backend.set_takeover_active(false);
         }
+        Self::remember_takeover(&mut tab, false);
         tab.last_active_ms = now_ms();
         Self::sync_entry_meta(&entry, &tab);
         Ok(())
@@ -2191,6 +2308,7 @@ impl TabManager {
         if let Some(ref mut backend) = tab.backend {
             backend.set_takeover_active(false);
         }
+        Self::remember_takeover(&mut tab, false);
         tab.last_active_ms = now_ms();
         Self::sync_entry_meta(&entry, &tab);
         Ok(())
@@ -2229,8 +2347,9 @@ impl TabManager {
 
     pub fn render_takeover_view(&mut self, token: &str) -> Result<String, DaemonError> {
         let tab_id = self.shared.tab_id_for_takeover_token(token)?;
+        let key = self.shared.form_key(token).unwrap_or_default();
         let snap = self.snapshot(&tab_id)?;
-        let (bridge, raw_html) = {
+        let (bridge, raw_html, asks) = {
             let entry = self
                 .tabs
                 .get(&tab_id)
@@ -2243,10 +2362,10 @@ impl TabManager {
                 .as_ref()
                 .and_then(|bk| bk.current_html())
                 .unwrap_or_default();
-            (b, h)
+            (b, h, Self::questions(&tab, token, &key))
         };
         Ok(Self::format_takeover_view(
-            &tab_id, token, &snap, bridge, &raw_html,
+            &tab_id, token, &snap, bridge, &raw_html, &asks,
         ))
     }
 
@@ -2254,15 +2373,16 @@ impl TabManager {
         tabs: &Arc<Mutex<TabManager>>,
         token: &str,
     ) -> Result<String, DaemonError> {
-        let (tab_id, entry, encoder) = {
+        let (tab_id, entry, encoder, key) = {
             let mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
             let tab_id = mgr.shared.tab_id_for_takeover_token(token)?;
+            let key = mgr.shared.form_key(token).unwrap_or_default();
             let entry = mgr
                 .tabs
                 .get(&tab_id)
                 .cloned()
                 .ok_or_else(|| DaemonError::TabNotFound(tab_id.clone()))?;
-            (tab_id, entry, mgr.encoder.clone())
+            (tab_id, entry, mgr.encoder.clone(), key)
         };
         let mut tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure_hydrated_shared(tabs, &entry, &mut tab, false)?;
@@ -2273,9 +2393,10 @@ impl TabManager {
             .as_ref()
             .and_then(|bk| bk.current_html())
             .unwrap_or_default();
+        let asks = Self::questions(&tab, token, &key);
         drop(tab);
         Ok(Self::format_takeover_view(
-            &tab_id, token, &snap, bridge, &raw_html,
+            &tab_id, token, &snap, bridge, &raw_html, &asks,
         ))
     }
 
@@ -2285,6 +2406,7 @@ impl TabManager {
         snap: &SnapshotResponse,
         bridge: Option<Arc<dyn TakeoverBridge>>,
         raw_html: &str,
+        asks: &str,
     ) -> String {
         if let Some(live_bridge) = bridge {
             let (vw, vh) = live_bridge.viewport_size();
@@ -2309,6 +2431,7 @@ impl TabManager {
   .side-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 13px; color: #94a3b8; }}
   pre {{ margin: 0; flex: 1; overflow: auto; font-size: 12px; line-height: 1.45; color: #e2e8f0; white-space: pre-wrap; }}
   .status {{ font-size: 12px; color: #94a3b8; }}
+  .ask {{ padding: 10px 16px; background: #78350f; }}
 </style></head>
 <body>
   <div class="bar">
@@ -2327,6 +2450,7 @@ impl TabManager {
       <button class="handback" type="submit">Hand Back to Agent (Restore Zero-Paint)</button>
     </form>
   </div>
+  {asks}
   <div class="grid">
     <div class="stage">
       <canvas id="screen" width="{vw}" height="{vh}" tabindex="0"></canvas>
@@ -2507,12 +2631,14 @@ impl TabManager {
   iframe {{ width: 100%; height: 100%; border: 1px solid #334155; background: #ffffff; border-radius: 6px; }}
   pre {{ background: #020617; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; border: 1px solid #334155; }}
   button {{ background: #22c55e; color: #052e16; border: none; padding: 8px 16px; border-radius: 6px; font-weight: 700; cursor: pointer; }}
+  .ask {{ padding: 10px 20px; background: #78350f; }}
 </style></head>
 <body>
   <div class="bar">
     <div><strong>Live Human Takeover</strong> · Tab <code>{safe_tab_id}</code> · Mode: <code>FULL</code> · {url}</div>
     <form method="POST" action="/takeover/{safe_token}/handback"><button type="submit">Hand Back to Agent (Restore Zero-Paint)</button></form>
   </div>
+  {asks}
   <div class="grid">
     <iframe sandbox="allow-forms" srcdoc="{escaped_doc}"></iframe>
     <div>

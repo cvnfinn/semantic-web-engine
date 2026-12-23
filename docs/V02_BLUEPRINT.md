@@ -1,6 +1,6 @@
 # Semantic Web Engine v0.2 Blueprint: Controls Addressed by Name
 
-> **Status:** 2026-12-21. The spike for saved tasks (`run`, §4.2) **did not pass** (§8.1), so `run` is not to be built on this evidence. v0.2 is now only label-addressed `page_act` (§4.1), which is built. The rest of this document is the design as it stood before the spike.
+> **Status:** 2026-12-23. Everything in §3.1, §4 and §5 is built. The spike for saved tasks (`run`, §4.2) **did not pass** on 2026-12-21 (§8.1), and `run` was not to be built on that evidence. The maintainer decided to build it all the same. The faults that the spike found are fixed, but the gates of §8 that need real portals, other tools or other people **have not been run** (§8.5). Where the code differs from the design, §8.5 says so. The rest of this document is the design as it stood.
 > **Target Repository:** [`cvnfinn/semantic-web-engine`](https://github.com/cvnfinn/semantic-web-engine)
 > **Related Docs:** [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) · [`evals/RESULTS.md`](../evals/RESULTS.md) · [`benchmarks/RESULTS.md`](../benchmarks/RESULTS.md)
 
@@ -10,9 +10,9 @@
 
 `semantic-web-engine` **v0.1.0** covers observation and safety: zero-JS Chromium CDP extraction (`DOMSnapshot.captureSnapshot` + `Accessibility.getFullAXTree`), 2D occlusion culling, CSS prompt-injection hygiene, settled diffs, action batches that stop on popups (`execute_batch`), lean asset loading with `surgical_peek`, and `/takeover/{token}` human handoff.
 
-**v0.2 now does one thing: `page_act` finds a control by what it says, and checks that again right before the click (§4.1).**
+**The base of v0.2: `page_act` finds a control by what it says, and checks that again right before the click (§4.1).**
 
-The original goal was to finish a half-done task without repeating any of it:
+On top of it, `run` is to finish a half-done task without repeating any of it:
 
 - A task the agent performed once is saved and replayed with no model calls.
 - When a step breaks, `swe` reports which step, whether its input was already sent, and which steps are done.
@@ -52,7 +52,7 @@ Every architectural decision in this blueprint obeys seven hard engineering guar
 
 ## 2. Architecture
 
-No new crates. `run` would live in `daemon`. The search for a named control is in `extractor`; the op, the retries and the approval text are in `action-policy`; the check right before the input is in `backend-chromium`.
+No new crates. `run` lives in `daemon`. The search for a named control is in `extractor`; the op, the retries and the approval text are in `action-policy`; the check right before the input is in `backend-chromium`.
 
 ```mermaid
 flowchart TB
@@ -118,7 +118,7 @@ Built in `page_act`, HTTP, MCP and both SDKs. A numeric `id` stays valid.
   "target": { "role": "button", "label": "Issue credit", "row": { "Invoice": "INV-10" } } }
 ```
 
-`commit`, `dialog` and `expect` were fields for `run` and are not built.
+`dialog` is a field of every op. `commit` and `expect` are fields of the steps in a flow file.
 
 - **Matching:** role and whole label, ignoring case and spaces. Matches are counted in the raw layout, including what is scrolled out of view. Zero or several matches stop the batch and return up to 8 possible targets, the closest first. `under` names the last heading before the control, or the next one if the control comes before the title of its own card. Rows that a long list has not drawn yet cannot be counted.
 - **Rows:** `row` gives column header and whole cell text, so `INV-10` never matches `INV-100`. Case counts in the cell text. An empty cell is `""`, and a column without a header is `"1"`, `"2"` and so on. `{}` is a control outside table rows. Exactly one row of the table must fit, also if the other fitting row has no such control.
@@ -288,10 +288,37 @@ Written before the spike. Days 6–7 are done, and the exact `select` of days 3�
 
 ---
 
+### 8.5 As Built (2026-12-23)
+
+**Measured** with `evals/run_flows.py`: 4 local flows, 6 page changes and none, fixed repair rules, no model.
+
+| Measure | Result |
+| :--- | :--- |
+| Runs that left exactly the expected writes | 56 of 56, half of them after a repair without further help |
+| Table redraws 0–149 ms after typing | 196 of 200 finished, 4 stopped without a wrong write, 0 wrong or repeated. Six runs at once. 200 runs cannot rule out an error rate of about 1%, and `page_act` alone had 0.9% in 1,800 runs (§8.1) |
+
+**Different from the design above**
+- `expect` may already be on the page if the step is in a table row, because another row can have the same status. Then it has to be there once more than before.
+- A secret is read from `SWE_SECRET_<SITE>_<NAME>`. The page chooses the label of a field, so without the site one site could ask for the password of another. A secret is typed only on the exact origin of the flow, and a `patch` cannot move it.
+- Values shorter than 3 characters are not used to find a row or as `readback`, unless they are the whole text. They are on too many pages by chance.
+- Two runs with the same args cannot be open at once in one daemon. Two daemons that share a data directory only see what the other one has already sent.
+- The buttons of the takeover page need a key that is only in the page, and `swe` does not open that page in its own tabs.
+- `swe daemon` keeps its policy routes. Whoever has the bearer token can approve.
+- `fill_form` leaves out dates, files and custom lists.
+
+**Not run**
+- §8.1: 3 logged-in portals, relaywright, model tokens per repair with the finished `run`.
+- §8.2 gate: 5 separate days on real portals.
+- §8.3 gate: 12 real forms. By its own rule `fill_form` is to be dropped if it misses that gate.
+- §8.4: 5 outside developers.
+- §3.4: nothing is published to npm. The release job needs the secret `NPM_TOKEN`.
+
+---
+
 ## 9. Open Risks
 
 1. **The 30-line script.** `run` loses to a script for sites with an API (including Stripe refunds), CI on your own app, branching on row data, bulk exports, and one-offs. It should win when an earlier step cannot be repeated, when approval or MFA interrupts, or when several agents share a fix.
 2. **Copying.** agent-browser changes its flow code weekly, and an open pull request there adds automatic recording. Adding resume looks like a few hundred lines for them (estimate).
-3. **Custom widgets.** Until §3.1 lands, flows through Radix, MUI, AntD or react-select popups cannot be recorded.
+3. **Custom widgets.** §3.1 is tested with a list built like those of Radix and MUI, not with the libraries themselves. AntD and react-select were not tested again.
 4. **Repeated labels.** `under` depends on headings. Pages without them will stop more often.
 5. **Not tested yet:** logged-in portals, real payment frames, and approvals by a person on the takeover page.

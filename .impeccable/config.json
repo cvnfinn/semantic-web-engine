@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "low-contrast",
+        "value": "*",
+        "files": [
+          "evals/apps/prompt_injection.html"
+        ],
+        "createdAt": "2026-12-23T19:42:09.260Z",
+        "reason": "Claude: test fixture, the camouflaged text is the injection attack that swe has to filter out"
+      },
+      {
+        "rule": "tiny-text",
+        "value": "*",
+        "files": [
+          "evals/apps/prompt_injection.html"
+        ],
+        "createdAt": "2026-12-23T19:42:09.273Z",
+        "reason": "Claude: test fixture, the tiny text is the injection attack that swe has to filter out"
+      }
+    ]
+  }
+}

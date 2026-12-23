@@ -89,6 +89,9 @@ async function main() {
     const navSnap = await client.navigate(snap.tab_id, "fixture://github-pr");
     assert.ok(navSnap.shorthand.includes("Implement exact 2D occlusion culling"));
 
+    // A request that `run` refuses says why.
+    await assert.rejects(() => client.run({ name: "missing" }), /HTTP 409.*missing\.json/);
+
     // Security: file:// MUST be rejected!
     await assert.rejects(() => client.openTab({ url: "file:///etc/hosts" }), /HTTP 400/);
 

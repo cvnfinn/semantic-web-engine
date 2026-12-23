@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `run` (MCP, `POST /run`, both SDKs) saves a task done in a tab as a JSON file, does it again for other values without a model, and continues it from the step where it stopped. A click that sends something is recorded on disk first and never sent again by the agent. Before it, the values filled in and the ones the page has to show are read again. Secrets come from the environment and are masked in what the page says.
+- `page_act` has `fill_form`: all fields by label, or none unless each fits exactly one control. It submits nothing. A field that belongs to another site, such as a card number, is left to a person.
+- A step can carry `dialog`, the question that the page will ask, to have it answered with yes.
+- `--policy <file>` for `swe daemon` and `swe mcp`, and buttons on the takeover page to approve or deny a step.
+- `--flows-dir` for `swe daemon` and `swe mcp`.
+- The release workflow publishes the npm launcher. It needs the secret `NPM_TOKEN`.
 - `page_act` ops can name a control instead of giving its `#id`: `{"op": "click", "target": {"role": "button", "label": "Credit", "row": {"Invoice": "INV-10"}, "under": "Open invoices"}}`. Works over HTTP, MCP and both SDKs.
   - The whole page is searched, including what is scrolled out of view. Rows that a long list has not drawn yet are not, so scroll or filter it first. Unless exactly one control fits, the batch stops and returns the possible targets.
   - Right before the click or the first key, the click position or the keyboard focus is checked and the matched text is read again. A click checks once more while the mouse is down, and if something changed, lets go outside the page. If anything changed before that, the control is found again, for up to 0.6 s.
@@ -17,6 +23,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The MCP schema of `page_act` lists every op and field. Its replies say what needs approval, which step of a batch is invalid, and the whole reason when a step stops.
 
 ### Changed
+- `swe mcp` offers 6 tools. `--tools all` brings back the others.
+- A message or question of the page (`alert`, `confirm`, `prompt`) stops the batch with the halt reason `dialog` and its text. A question used to be answered with no while the click was reported as done.
+- Approvals for payments, deletions and logins also cover `click_at` and Enter or Space, by the button that they press.
+- Asking again for the same step gives the same approval token, so a person sees one question.
+- A policy with an unknown field is refused. A typing error used to turn the gate off without a word.
+- Options of lists that the page draws itself are `menu_item`s that can be clicked, and the button of such a list shows what is chosen.
 - `fill`, `select` and `check` read the control afterwards and report an error if it does not hold what was asked. They used to report success. `fill` compares numbers as numbers: `1,234` is 1234, but `1250` is not 12.50. Phone numbers and codes may be divided in another way.
 - `select` needs the whole text or value of an option, or a long text as the page map cuts it off, with its `…`. `US` used to select Australia.
 - `fill` is refused on checkboxes, radio buttons, ranges, files, dates, colours, buttons and native selects, which it only clicked. `check` is refused on controls without a checked state.
@@ -27,7 +39,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Links, buttons and fields inside a heading, link or button (`<h3><a>`) now get their own `#id`.
 - Python SDK: the text of a raised `HTTPError` includes the daemon's error message.
 
+### Removed
+- The MCP tools `policy_approve` and `policy_configure`, with which an agent could approve its own steps. HTTP and the SDKs keep them.
+- The npm launcher no longer asks for a Windows build, which never existed.
+
 ### Fixed
+- Text on a background in `oklch()`, `oklab()`, `lch()` or `lab()` could be missing from the page map.
+- If a page loaded another one while a request was open, clicks on that tab took 3 to 10 s from then on.
 - A click on a link that wraps over two lines goes to the longer part, not between the two.
 - Clicks and fills inside frames from another site were off by the frame's border and padding, and when the frame was scaled or turned.
 - In frames from another site without a background of their own, dark text was missing from the page map, and light text on a light page was shown although nobody can see it. The colour behind the frame now decides. Behind a gradient or picture, all text is shown.

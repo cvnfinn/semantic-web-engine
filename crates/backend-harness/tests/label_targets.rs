@@ -769,3 +769,236 @@ fn invisible_characters_are_ignored_on_both_sides() {
     page.act(json!([{"op": "click", "target": {"role": "button", "label": "👩\u{200d}💻 Hire"}}]));
     assert_eq!(page.out(), "hired");
 }
+
+#[test]
+fn a_click_by_place_and_enter_need_the_approval_of_the_button_they_press() {
+    let mut page = Page::new(
+        "<form><label for=\"card\">Name</label><input id=\"card\"><div>\
+           <button data-action=\"set-text:out:paid\">Pay $9</button></div></form>\
+         <form><label for=\"find\">Find</label><input id=\"find\"><button>Go</button></form>\
+         <button data-action=\"set-text:out:gone\">Delete account</button>",
+    );
+    page.policy.require_approval_for_payments = true;
+    page.policy.require_approval_for_deletions = true;
+    let center = |page: &mut Page, label: &str| {
+        let raw = page.backend.layout_frame().unwrap();
+        let shown = page.extractor.extract(&raw, 1);
+        let node = shown.nodes.iter().find(|n| n.label == label).unwrap();
+        let (x, y) = node.rect_px.center();
+        let view = raw.viewport;
+        json!([{"op": "click_at", "x_pct": x / view.width_px * 100.0, "y_pct": y / view.height_px * 100.0}])
+    };
+    let field = |label: &str| json!({"role": "input", "label": label});
+    let pay_at = center(&mut page, "Pay $9");
+    let delete_at = center(&mut page, "Delete account");
+    let go_at = center(&mut page, "Go");
+    let gated = [
+        (pay_at.clone(), "Pay $9"),
+        (delete_at, "Delete account"),
+        (
+            json!([{"op": "key_press", "key": "Enter", "target": field("Name")}]),
+            "Pay $9",
+        ),
+        (
+            json!([{"op": "key_press", "key": "Return", "target": field("Name")}]),
+            "Pay $9",
+        ),
+        (
+            json!([{"op": "key_press", "key": "Space",
+            "target": {"role": "button", "label": "Delete account"}}]),
+            "Delete account",
+        ),
+    ];
+    for (ops, names) in gated {
+        let res = page.act(ops.clone());
+        let halt = halt(&res);
+        assert_eq!(halt["reason"], "approval_required", "{ops}: {halt}");
+        let summary = halt["pending"]["action_summary"].as_str().unwrap();
+        assert!(summary.contains(names), "{ops}: {summary}");
+    }
+    assert_eq!(page.out(), "nothing");
+    for ops in [
+        go_at,
+        json!([{"op": "key_press", "key": "Enter", "target": field("Find")}]),
+        json!([{"op": "key_press", "key": "Tab", "target": field("Name")}]),
+        json!([{"op": "key_press", "key": "Space", "target": field("Name")}]),
+    ] {
+        assert_eq!(page.act(ops.clone()).halt, None, "{ops}");
+    }
+
+    let token =
+        |res: &BatchExecutionResult| halt(res)["pending"]["token"].as_str().unwrap().to_string();
+    let denied = token(&page.act(pay_at.clone()));
+    assert!(page.policy.approve_token(&denied));
+    assert!(page.policy.deny_token(&denied));
+    assert_eq!(
+        halt(&page.act_approved(pay_at.clone(), Some(&denied)))["reason"],
+        "approval_required"
+    );
+    let approved = token(&page.act(pay_at.clone()));
+    assert!(page.policy.approve_token(&approved));
+    assert_eq!(page.act_approved(pay_at, Some(&approved)).halt, None);
+}
+
+#[test]
+fn finished_steps_are_described_so_that_they_can_be_repeated_on_another_page() {
+    let mut page = Page::new(
+        "<h1>Bills</h1><label for=\"pin\">PIN</label><input id=\"pin\" type=\"password\">\
+         <table><tr><th>Bill</th><th>Act</th></tr>\
+           <tr><td>B-1</td><td><button data-action=\"set-text:out:one\">Pay</button></td></tr>\
+           <tr><td>B-2</td><td><button data-action=\"set-text:out:two\">Pay</button></td></tr></table>\
+         <h2>Top</h2><button>Go</button><h2>Low</h2><button>Go</button><button>Only</button>",
+    );
+    let raw = page.backend.layout_frame().unwrap();
+    let shown = page.extractor.extract(&raw, 1);
+    let ids = |label: &str| -> Vec<u32> {
+        let nodes = shown.nodes.iter().filter(|n| n.label == label);
+        nodes.filter_map(|n| n.handle).collect()
+    };
+    let res = page.act(json!([
+        {"op": "fill", "id": ids("PIN")[0], "value": "804417"},
+        {"op": "click", "id": ids("Pay")[1]},
+        {"op": "click", "target": {"role": "button", "label": "pay", "row": {"bill": "B-1"}}},
+        {"op": "click", "id": ids("Go")[1]},
+        {"op": "click", "id": ids("Only")[0]},
+        {"op": "scroll", "dy_px": 10},
+        {"op": "click", "target": {"role": "button", "label": "None"}},
+    ]));
+    assert_eq!((res.completed, res.sent), (6, false));
+    let ops: Vec<&Value> = res.steps.iter().map(|s| &s.op).collect();
+    assert_eq!(
+        json!(ops),
+        json!([
+            {"op": "fill", "target": {"role": "input", "label": "PIN"}, "value": "804417"},
+            {"op": "click", "target": {"role": "button", "label": "Pay", "row": {"Bill": "B-2"}}},
+            {"op": "click", "target": {"role": "button", "label": "pay", "row": {"bill": "B-1"}}},
+            {"op": "click", "target": {"role": "button", "label": "Go", "under": "Low"}},
+            {"op": "click", "target": {"role": "button", "label": "Only"}},
+            {"op": "scroll", "dx_px": 0.0, "dy_px": 10.0},
+        ])
+    );
+    let secrets: Vec<bool> = res.steps.iter().map(|s| s.secret).collect();
+    assert_eq!(secrets, [true, false, false, false, false, false]);
+    // Headings come first. What the click changed is only in the texts before the next step.
+    assert_eq!(res.steps[1].before[..3], ["Bills", "Top", "Low"]);
+    assert!(!res.steps[1].before.contains(&"two".to_string()));
+    assert!(res.steps[2].before.contains(&"two".to_string()));
+}
+
+#[test]
+fn a_secret_is_masked_in_all_that_the_page_and_a_stop_say() {
+    let mut page = Page::new(
+        "<h1>Key 80\"4417 set</h1><input aria-label=\"Key\" value=\"80&quot;4417\">\
+         <button>Use 80\"4417</button>",
+    );
+    page.extractor.masks = vec![("pin".into(), "80\"4417".into())];
+    let res = page.act(json!([{"op": "click", "target": {"role": "button", "label": "Use"}}]));
+    let said = json!([res.latest_frame, res.halt]).to_string();
+    assert!(!said.contains("4417"), "{said}");
+    assert_eq!(said.matches("<secret:pin>").count(), 5, "{said}");
+    // It is still found by what it says.
+    let by_name = json!([{"op": "click", "target": {"role": "button", "label": "Use 80\"4417"}}]);
+    assert_eq!(page.act(by_name).halt, None);
+}
+
+const FORM: &str = "<h2>Bill to</h2><label for=\"a\">Name</label><input id=\"a\">\
+    <label for=\"b\">Country</label><select id=\"b\"><option>Oslo</option><option>Rome</option></select>\
+    <label for=\"c\">Company</label><input id=\"c\" type=\"checkbox\">\
+    <h2>Ship to</h2><label for=\"d\">Name</label><input id=\"d\">\
+    <label for=\"e\">Day</label><input id=\"e\" type=\"date\">\
+    <label for=\"f\">Locked</label><input id=\"f\" readonly>\
+    <button data-action=\"set-text:out:sent\">Send</button>";
+
+/// What every field of `FORM` holds.
+fn held(page: &mut Page) -> Vec<String> {
+    let boxes = page.backend.layout_frame().unwrap().boxes;
+    let field = |id: &str| {
+        let b = boxes.iter().find(|b| b.id_attr.as_deref() == Some(id));
+        let b = b.unwrap();
+        let checked = b.interactivity.checked.filter(|_| id == "c");
+        checked.map_or(b.value.clone().unwrap_or_default(), |c| c.to_string())
+    };
+    ["a", "b", "c", "d"].map(field).to_vec()
+}
+
+#[test]
+fn a_form_is_filled_in_one_step_and_not_sent() {
+    let mut page = Page::new(FORM);
+    let res = page.act(json!([{"op": "fill_form", "under": "Bill to", "fields": [
+        {"label": "name", "value": "Ana"},
+        {"label": "Country", "value": "Rome"},
+        {"label": "Company", "checked": true},
+    ]}]));
+    assert_eq!((res.completed, res.total, &res.halt), (3, 3, &None));
+    assert_eq!(held(&mut page), ["Ana", "Rome", "true", ""]);
+    assert_eq!(page.out(), "nothing");
+    // A run repeats them one by one.
+    let ops: Vec<&Value> = res.steps.iter().map(|s| &s.op["op"]).collect();
+    assert_eq!(ops, ["fill", "select", "check"]);
+    assert_eq!(res.steps[0].op["target"]["under"], "Bill to");
+}
+
+#[test]
+fn a_form_stays_empty_unless_every_field_fits_exactly_one_control() {
+    let company = json!({"label": "Company", "checked": true});
+    for (field, why) in [
+        (json!({"label": "Name", "value": "Ana"}), "2 matches"),
+        (json!({"label": "Nam", "value": "Ana"}), "0 matches"),
+        (json!({"label": "Day", "value": "2027-01-15"}), "date"),
+        (json!({"label": "Locked", "value": "x"}), "readonly"),
+        (json!({"label": "Country", "checked": true}), "`value`"),
+        (json!({"label": "Country", "value": "Mars"}), "Mars"),
+        (json!({"label": "company", "checked": false}), "twice"),
+    ] {
+        let mut page = Page::new(FORM);
+        let res = page.act(json!([{"op": "fill_form", "fields": [company, field]}]));
+        let said = res.halt.as_ref().unwrap().short_description();
+        assert!(said.contains(why), "want {why}, got {said}");
+        assert_eq!(held(&mut page), ["", "Oslo", "false", ""], "{why}");
+        assert_eq!(res.completed, 0);
+    }
+    for bad in [
+        json!({"op": "fill_form", "fields": []}),
+        json!({"op": "fill_form", "fields": [{"label": "Name"}]}),
+        json!({"op": "fill_form", "fields": [{"label": "Name", "value": "a", "checked": true}]}),
+        json!({"op": "fill_form", "id": 1, "fields": [{"label": "Name", "value": "a"}]}),
+    ] {
+        assert!(
+            serde_json::from_value::<ActionOp>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn the_tenth_of_equal_buttons_is_described_too() {
+    let row = |i: u32| format!("<tr><td>B-{i}</td><td><button>Pay</button></td></tr>");
+    let rows: String = (1..=12).map(row).collect();
+    let mut page = Page::new(&format!(
+        "<table><tr><th>Bill</th><th>Act</th></tr>{rows}</table>"
+    ));
+    let raw = page.backend.layout_frame().unwrap();
+    let shown = page.extractor.extract(&raw, 1);
+    let pays: Vec<_> = shown.nodes.iter().filter(|n| n.label == "Pay").collect();
+    let res = page.act(json!([{"op": "click", "id": pays[9].handle}]));
+    assert_eq!(res.steps[0].op["target"]["row"], json!({"Bill": "B-10"}));
+    let res = page.act(json!([{"op": "click", "target": {"role": "button", "label": "Pay"}}]));
+    let said = halt(&res);
+    assert_eq!(
+        (
+            &said["matches"],
+            said["candidates"].as_array().unwrap().len()
+        ),
+        (&json!(12), 8)
+    );
+}
+
+#[test]
+fn a_text_field_with_the_role_of_a_list_can_be_filled() {
+    for role in ["listbox", "option"] {
+        let mut page = Page::new(&format!("<input role={role} aria-label=Name value=old>"));
+        let fill =
+            json!([{"op": "fill", "target": {"role": "input", "label": "Name"}, "value": "Ann"}]);
+        assert!(page.act(fill).halt.is_none(), "{role}");
+    }
+}

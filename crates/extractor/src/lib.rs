@@ -13,7 +13,7 @@ use semantic_ir::{
     SemanticFrame, SemanticNode, SemanticRole,
 };
 use std::collections::{HashMap, HashSet};
-pub use target::{row_text, Target, TargetRole, TargetSearch};
+pub use target::{page_texts, row_text, same, Target, TargetRole, TargetSearch, MAX_CANDIDATES};
 
 /// Persistent stable handle allocator (`RawNodeKey -> #1, #2, ...`) maintained per tab.
 #[derive(Debug, Clone)]
@@ -120,6 +120,8 @@ impl Default for ExtractorConfig {
 pub struct SemanticExtractor {
     pub config: ExtractorConfig,
     pub registry: NodeIdRegistry,
+    /// Name and value of each secret that frames show as `<secret:NAME>`.
+    pub masks: Vec<(String, String)>,
     version: u64,
 }
 
@@ -128,6 +130,7 @@ impl SemanticExtractor {
         Self {
             config,
             registry: NodeIdRegistry::new(),
+            masks: Vec::new(),
             version: 0,
         }
     }
@@ -138,13 +141,47 @@ impl SemanticExtractor {
 
     /// Extract a clean, occluded, sanitized Layer-1 `SemanticFrame` from a paint-free `RawLayoutFrame`.
     pub fn extract(&mut self, raw: &RawLayoutFrame, timestamp_ms: u64) -> SemanticFrame {
-        self.extract_internal(raw, timestamp_ms, true)
+        let frame = self.extract_internal(raw, timestamp_ms, true);
+        self.mask_frame(frame)
     }
 
     /// Extracts a preview `SemanticFrame` without advancing `version` (used for intermediate
     /// pre-step validation inside transactional action batches).
     pub fn extract_preview(&mut self, raw: &RawLayoutFrame, timestamp_ms: u64) -> SemanticFrame {
-        self.extract_internal(raw, timestamp_ms, false)
+        let frame = self.extract_internal(raw, timestamp_ms, false);
+        self.mask_frame(frame)
+    }
+
+    /// Replaces every secret in `text`.
+    pub fn mask(&self, text: &mut String) {
+        for (name, value) in &self.masks {
+            if text.contains(value) {
+                *text = text.replace(value, &format!("<secret:{name}>"));
+            }
+        }
+    }
+
+    fn mask_frame(&self, mut frame: SemanticFrame) -> SemanticFrame {
+        if self.masks.is_empty() {
+            return frame;
+        }
+        self.mask(&mut frame.url);
+        self.mask(&mut frame.title);
+        for node in &mut frame.nodes {
+            self.mask(&mut node.label);
+            let optional = [&mut node.value, &mut node.placeholder, &mut node.href];
+            optional.into_iter().flatten().for_each(|t| self.mask(t));
+            let lists = node.options.iter_mut().chain(&mut node.clues);
+            lists.for_each(|t| self.mask(t));
+        }
+        for notice in &mut frame.occluded_regions {
+            self.mask(&mut notice.region);
+            self.mask(&mut notice.occluded_by);
+        }
+        // Those are cut off and in lower case, so a secret in them could not be found.
+        frame.offscreen.above.clear();
+        frame.offscreen.below.clear();
+        frame
     }
 
     fn extract_internal(
@@ -1194,7 +1231,13 @@ fn classify_role(b: &RawLayoutBox) -> Option<SemanticRole> {
             "radio" => return Some(SemanticRole::Input(InputKind::Radio)),
             "textbox" => return Some(SemanticRole::Input(InputKind::Text)),
             "searchbox" => return Some(SemanticRole::Input(InputKind::Search)),
-            "combobox" | "listbox" => return Some(SemanticRole::Select),
+            "combobox" => return Some(SemanticRole::Select),
+            // Chrome gives this role to a native select that shows several options, too.
+            "listbox" if b.tag == "select" => return Some(SemanticRole::Select),
+            // On a field it is wrong, and the field can be typed in all the same.
+            "listbox" | "option" if matches!(&*b.tag, "input" | "textarea") => {}
+            "listbox" => return Some(SemanticRole::Region(RegionKind::List)),
+            "option" => return Some(SemanticRole::MenuItem),
             "img" => return Some(SemanticRole::Image),
             "heading" => return Some(SemanticRole::Heading(2)),
             _ => {}

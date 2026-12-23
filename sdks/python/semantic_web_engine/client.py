@@ -159,6 +159,14 @@ class SweClient:
             body["approval_token"] = approval_token
         return self._req("POST", f"/tabs/{urllib.parse.quote(tab_id, safe='')}/act", body)
 
+    def run(self, **request: Any) -> Dict[str, Any]:
+        """Save a task done in a tab, do it again, or continue it where it stopped.
+
+        Takes the fields of the `run` tool: `save=`, `name=` or `run_id=`, and what goes with it.
+        A run can take minutes, so give the client a `timeout_s` to match.
+        """
+        return self._req("POST", "/run", request)
+
     def peek(self, tab_id: str, handle: int, max_dim: int = 192) -> bytes:
         return self._req(
             "GET",
