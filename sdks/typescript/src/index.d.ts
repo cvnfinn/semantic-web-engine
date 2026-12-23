@@ -5,11 +5,38 @@ export interface SweBinaryFrame {
   payload: Uint8Array;
 }
 
+/**
+ * Names one control on the page. The op does nothing unless exactly one control fits. Rows that a
+ * long list has not drawn yet are not searched or counted.
+ */
+export interface Target {
+  /**
+   * `input` is also a checkbox, radio button or text area. `select` is also a combobox or list box.
+   */
+  role: "button" | "link" | "input" | "select" | "tab" | "menu_item" | "switch";
+  /** The whole label. Case and spaces do not matter. */
+  label: string;
+  /**
+   * Column header to whole cell text, e.g. `{ Invoice: "INV-10" }`. Case matters in the text. An
+   * empty cell is `""`. For a control outside of table rows: `{}`.
+   */
+  row?: Record<string, string>;
+  /**
+   * Text of the last heading before the control, or of the next one if the control comes before the
+   * title of its own card, or `""` if there is none.
+   */
+  under?: string;
+}
+
 export interface ActionOp {
   op: "click" | "click_at" | "fill" | "select" | "check" | "key_press" | "scroll" | "navigate";
+  /** Node `#id`. Give this or `target`, not both. */
   id?: number;
+  target?: Target;
+  /** fill: the text. select: the whole text of the option, or its value. */
   value?: string;
   checked?: boolean;
+  /** One character, or a name like `Enter`, `ArrowDown` or `F5`. No combinations. */
   key?: string;
   url?: string;
   x_pct?: number;

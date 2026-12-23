@@ -6,6 +6,7 @@ Canonical Binary IR without requiring external dependencies.
 
 from __future__ import annotations
 
+import io
 import json
 import struct
 import urllib.error
@@ -82,13 +83,21 @@ class SweClient:
         if self.auth_token:
             headers["Authorization"] = f"Bearer {self.auth_token}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            raw = resp.read()
-            if expect_bytes:
-                return raw
-            if not raw:
-                return None
-            return json.loads(raw.decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            # The daemon says in the body what was wrong with the request.
+            why = e.read()
+            message = f"{e.reason}: {why.decode('utf-8', 'replace')}"
+            raise urllib.error.HTTPError(
+                e.url, e.code, message, e.headers, io.BytesIO(why)
+            ) from None
+        if expect_bytes:
+            return raw
+        if not raw:
+            return None
+        return json.loads(raw.decode("utf-8"))
 
     def health(self) -> Dict[str, Any]:
         return self._req("GET", "/health")

@@ -161,7 +161,6 @@ struct HibernatedState {
     scroll_y_px: f32,
     /// Maps `(semantic fingerprint, occurrence index)` -> preserved pre-hibernation `#id` handle.
     saved_handles: HashMap<(HandleFingerprint, usize), u32>,
-    saved_next_handle: u32,
 }
 
 struct TabSession {
@@ -704,32 +703,31 @@ impl TabManager {
         if let Some(raw) = initial_raw {
             tab.extractor.registry.clear();
             tab.diff_engine.reset();
+            let mut next_h = tab.extractor.registry.next_handle();
             let mut preview_frame = tab.extractor.extract_preview(&raw, now);
-            if let Some(ref h) = saved {
-                if !h.saved_handles.is_empty() || h.saved_next_handle > 1 {
-                    let mut next_h = h.saved_next_handle.max(1);
-                    let mut counts: HashMap<HandleFingerprint, usize> = HashMap::new();
-                    let mut new_bindings: Vec<(RawNodeKey, u32)> = Vec::new();
-                    for node in &mut preview_frame.nodes {
-                        if node.handle.is_some() {
-                            let fp = HandleFingerprint::from_node(node);
-                            let occ = *counts.get(&fp).unwrap_or(&0);
-                            counts.insert(fp.clone(), occ + 1);
-                            let assigned = if let Some(&orig) = h.saved_handles.get(&(fp, occ)) {
-                                orig
-                            } else {
-                                let fresh = next_h;
-                                next_h = next_h.saturating_add(1);
-                                fresh
-                            };
-                            node.handle = Some(assigned);
-                            new_bindings.push((RawNodeKey(node.stable_key), assigned));
-                        }
+            // A page loaded from a server again can show other records.
+            if let Some(h) = saved.as_ref().filter(|h| h.saved_html.is_some()) {
+                let mut counts: HashMap<HandleFingerprint, usize> = HashMap::new();
+                let mut new_bindings: Vec<(RawNodeKey, u32)> = Vec::new();
+                for node in &mut preview_frame.nodes {
+                    if node.handle.is_some() {
+                        let fp = HandleFingerprint::from_node(node);
+                        let occ = *counts.get(&fp).unwrap_or(&0);
+                        counts.insert(fp.clone(), occ + 1);
+                        let assigned = if let Some(&orig) = h.saved_handles.get(&(fp, occ)) {
+                            orig
+                        } else {
+                            let fresh = next_h;
+                            next_h = next_h.saturating_add(1);
+                            fresh
+                        };
+                        node.handle = Some(assigned);
+                        new_bindings.push((RawNodeKey(node.stable_key), assigned));
                     }
-                    tab.extractor
-                        .registry
-                        .rebind_from_saved(new_bindings, next_h);
                 }
+                tab.extractor
+                    .registry
+                    .rebind_from_saved(new_bindings, next_h);
             }
             tab.diff_engine
                 .commit_action_frame(preview_frame.clone(), 0, None);
@@ -1167,7 +1165,6 @@ impl TabManager {
                     HashMap::new(),
                 )
             };
-        let saved_next_handle = tab.extractor.registry.next_handle();
 
         let old_backend = tab.backend.take();
         let (saved, old_backend) = if let Some(mut backend) = old_backend {
@@ -1184,7 +1181,6 @@ impl TabManager {
                 scroll_x_px,
                 scroll_y_px,
                 saved_handles,
-                saved_next_handle,
             };
             (h, Some(backend))
         } else {
@@ -1198,7 +1194,6 @@ impl TabManager {
                 scroll_x_px,
                 scroll_y_px,
                 saved_handles,
-                saved_next_handle,
             });
             (h, None)
         };

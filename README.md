@@ -11,7 +11,7 @@
 [![CI](https://github.com/cvnfinn/semantic-web-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/cvnfinn/semantic-web-engine/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-10b981.svg)](LICENSE-MIT)
 [![Rust 2021](https://img.shields.io/badge/rust-2021%20edition-f97316.svg)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-77%20passing-06b6d4.svg)](#verification--evaluations)
+[![Tests](https://img.shields.io/badge/tests-unit%20%2B%20live%20Chromium-06b6d4.svg)](#verification--evaluations)
 [![Token Savings](https://img.shields.io/badge/tokens-%E2%88%9299.6%25%20vs%20AXTree-22c55e.svg)](#head-to-head-evals-vs-playwright)
 
 **An open-source, Rust-native MCP browser and 1–100 tab daemon built for AI agents.**  
@@ -159,7 +159,7 @@ Point your MCP client at the built binary (or via the included zero-compile Node
 | :--- | :--- |
 | **Tabs & Lifecycle** | `tab_open`, `tab_list`, `tab_close`, `tab_hibernate` |
 | **Observation** | `page_snapshot`, `page_navigate`, `page_load_html`, `page_peek` |
-| **Interaction** | `page_act` (single op or safe multi-step `batch`), `page_scroll` |
+| **Interaction** | `page_act` (single op or safe multi-step `batch`, on a `#id` or a control named by role, label, row and heading), `page_scroll` |
 | **Network & Safety** | `site_loading_mode`, `policy_configure`, `policy_approve` |
 | **Human Handoff** | `takeover_start`, `takeover_end` |
 
@@ -198,6 +198,11 @@ res = client.act(tab["tab_id"], [
     {"op": "click", "id": 3},
 ])
 print(res["diff_shorthand"])
+
+# Or name the control. Stops unless exactly one fits, wherever it is on the page
+client.act(tab["tab_id"], [
+    {"op": "click", "target": {"role": "button", "label": "Credit", "row": {"Invoice": "INV-10"}}},
+])
 ```
 
 </details>
@@ -235,7 +240,7 @@ Report security issues privately via [SECURITY.md](SECURITY.md).
 ## Verification & Evaluations
 
 ```bash
-# Formatting, Clippy lints, and all 77 Rust + live Chromium CDP + takeover WS tests
+# Formatting, Clippy lints, and all Rust + live Chromium CDP + takeover WS tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --all-features
@@ -270,7 +275,7 @@ semantic-web-engine/
 │   ├── extractor/                   # Exact 2D occlusion culling, prompt-injection hygiene, wrapper collapse, row grouping
 │   ├── shorthand/                   # Layer 2 compact 0–100 viewport grid DSL + anti-spoofing escaping
 │   ├── diff-engine/                 # Animation/jitter suppression, settle coalescing, minimal diffs & urgent alerts
-│   ├── action-policy/               # Semantic #id actions, transactional batching, cross-origin & approval guardrails
+│   ├── action-policy/               # Actions by #id or by name, transactional batching, cross-origin & approval guardrails
 │   ├── daemon/                      # 1–100 tab runtime, profiles, hibernation, HTTP/WS/Unix IPC, MCP server, takeover WS
 │   └── cli/                         # `swe` CLI (`setup`, `inspect`, `diff`, `daemon`, `mcp`, `bench`, `fixtures`)
 ├── evals/                           # Head-to-head eval harness (SWE vs. Playwright AXTree/ARIA/Screenshots)
@@ -285,7 +290,7 @@ semantic-web-engine/
 
 - [x] **Phase 1 — Modular Rust Core & Protocol**: Binary IR (`SWE1`), 2D occlusion culling, CSS prompt-injection hygiene, compact `0–100` shorthand, settled diff engine, transactional batching, 1–100 tab daemon, MCP server, and Python/TS SDKs.
 - [x] **Phase 2A — Live Zero-JS Chromium CDP & Release Packaging**: Auto-detected local Chrome + `swe setup`, zero-JS `DOMSnapshot` + `AXTree` merger (Shadow DOM + OOPIFs), CDP `Fetch` lean loader + scrolled PNG surgical peek, interactive `/takeover/{token}` screencast stream, 14-task head-to-head Playwright eval suite, Docker image, MCP launcher, and CI/Release workflows.
-- [ ] **v0.2 — Composable Zero-LLM Agent Primitives** ([Blueprint](docs/V02_BLUEPRINT.md)): Desired-state conditional form reconciliation (`converge`), zero-config `swe.lock.json` skill compilation with paused-tab caller-delegated `yield`/`resume` (`detour` vs. `harden`), pure-Rust `.sweatlas` lateral teleporting (`warp`), and opaque RAM handle transfer with echo redaction.
+- [ ] **v0.2 — Controls addressed by name** ([Blueprint](docs/V02_BLUEPRINT.md)): `page_act` takes `{"role": "button", "label": "Credit", "row": {"Invoice": "INV-10"}}` instead of a `#id`, stops unless exactly one control fits, and checks the match again right before the click. Built, not released.
 - [ ] **Phase 2B — Paint-Free Servo Fast Lane**: Link Servo's `FragmentTree` + `StackingContextTree` + `FetchContext` behind `crates/backend-servo` for ultra-dense zero-GPU 100-tab execution, with automatic Chromium fallback on unsupported Web APIs.
 
 ---

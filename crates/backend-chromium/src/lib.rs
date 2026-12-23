@@ -224,6 +224,13 @@ impl ChromiumBackend {
             }),
             Duration::from_secs(5),
         );
+        // Without it, a tab that opens another one waits 5 s with each click after that.
+        let _ = browser.cdp.send(
+            Some(&session_id),
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+            Duration::from_secs(5),
+        );
         let _ = browser.cdp.send(
             Some(&session_id),
             "Emulation.setDeviceMetricsOverride",
@@ -401,6 +408,187 @@ impl ChromiumBackend {
             .cloned()
             .ok_or(BackendError::NodeNotFound(key))
     }
+
+    fn resolve_targets(&self, keys: &[RawNodeKey]) -> Result<Vec<NodeTargetInfo>, BackendError> {
+        keys.iter().map(|&key| self.resolve_target(key)).collect()
+    }
+
+    /// Runs `cmd`. With `expected`, only if the control is still what was found, and tells whether
+    /// it was.
+    fn run(
+        &mut self,
+        cmd: EngineCommand,
+        expected: Option<&input::Expected>,
+    ) -> Result<bool, BackendError> {
+        match cmd {
+            EngineCommand::Navigate { url } => self.navigate(&url)?,
+            EngineCommand::SetViewport {
+                width_px,
+                height_px,
+            } => {
+                let w = width_px.max(320.0).round() as u32;
+                let h = height_px.max(240.0).round() as u32;
+                self.viewport_w = w as f32;
+                self.viewport_h = h as f32;
+                if let Ok(mut vp) = self.event_state.viewport.lock() {
+                    *vp = (w, h);
+                }
+                self.browser.cdp.send(
+                    Some(&self.session_id),
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": w,
+                        "height": h,
+                        "deviceScaleFactor": 1.0,
+                        "mobile": false
+                    }),
+                    Duration::from_secs(5),
+                )?;
+            }
+            EngineCommand::SetLoadingMode { mode } => {
+                self.set_loading_mode(mode);
+            }
+            EngineCommand::Click { target } => {
+                let info = self.resolve_target(target)?;
+                let prev_load = self.event_state.load_seq.load(Ordering::SeqCst);
+                let prev_nav = self.event_state.nav_started_seq.load(Ordering::SeqCst);
+                let clicked = input::dispatch_click_target(
+                    &self.browser.cdp,
+                    &self.session_id,
+                    &info,
+                    self.viewport_w,
+                    self.viewport_h,
+                    expected,
+                )
+                .map(|clicked| clicked || expected.is_none());
+                // Also if the control is gone, because that can be what the click did.
+                if !matches!(clicked, Ok(false)) {
+                    self.wait_for_action_settle(prev_load, prev_nav);
+                }
+                return clicked;
+            }
+            EngineCommand::ClickAt { x_px, y_px } => {
+                let prev_load = self.event_state.load_seq.load(Ordering::SeqCst);
+                let prev_nav = self.event_state.nav_started_seq.load(Ordering::SeqCst);
+                input::dispatch_click_at(&self.browser.cdp, &self.session_id, x_px, y_px)?;
+                self.wait_for_action_settle(prev_load, prev_nav);
+            }
+            EngineCommand::Fill { target, value } => {
+                let info = self.resolve_target(target)?;
+                if !input::dispatch_fill_target(
+                    &self.browser.cdp,
+                    &self.session_id,
+                    &info,
+                    &value,
+                    self.viewport_w,
+                    self.viewport_h,
+                    expected,
+                )? {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            EngineCommand::Select { target, value } => {
+                let info = self.resolve_target(target)?;
+                if !input::dispatch_select_target(
+                    &self.browser.cdp,
+                    &self.session_id,
+                    &info,
+                    &value,
+                    self.viewport_w,
+                    self.viewport_h,
+                    expected,
+                )? {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            EngineCommand::Check { target, checked } => {
+                let info = self.resolve_target(target)?;
+                if !input::dispatch_check_target(
+                    &self.browser.cdp,
+                    &self.session_id,
+                    &info,
+                    checked,
+                    self.viewport_w,
+                    self.viewport_h,
+                    expected,
+                )? {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            EngineCommand::KeyPress { target, key } => {
+                if let Some(k) = target {
+                    let info = self.resolve_target(k)?;
+                    if !input::dispatch_focus_target(
+                        &self.browser.cdp,
+                        &self.session_id,
+                        &info,
+                        self.viewport_w,
+                        self.viewport_h,
+                        expected,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                let prev_load = self.event_state.load_seq.load(Ordering::SeqCst);
+                let prev_nav = self.event_state.nav_started_seq.load(Ordering::SeqCst);
+                input::dispatch_key_press(&self.browser.cdp, &self.session_id, &key)?;
+                self.wait_for_action_settle(prev_load, prev_nav);
+            }
+            EngineCommand::Scroll {
+                target,
+                dx_px,
+                dy_px,
+            } => {
+                let target_info = match target {
+                    Some(k) => Some(self.resolve_target(k)?),
+                    None => None,
+                };
+                if let Some(expected) = expected {
+                    if !expected.holds(&self.browser.cdp)? {
+                        return Ok(false);
+                    }
+                }
+                input::dispatch_scroll(
+                    &self.browser.cdp,
+                    &self.session_id,
+                    target_info.as_ref(),
+                    self.viewport_w,
+                    self.viewport_h,
+                    dx_px,
+                    dy_px,
+                )?;
+            }
+            EngineCommand::ScrollIntoView { target, area } => {
+                let info = self.resolve_target(target)?;
+                self.browser.cdp.send(
+                    Some(&info.session_id),
+                    "DOM.scrollIntoViewIfNeeded",
+                    json!({
+                        "backendNodeId": info.backend_node_id,
+                        "rect": { "x": area.x, "y": area.y, "width": area.w, "height": area.h }
+                    }),
+                    Duration::from_secs(5),
+                )?;
+                // Lets the page's `scroll` listeners run, as in `dispatch_scroll`.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            EngineCommand::Focus { target } => {
+                let info = self.resolve_target(target)?;
+                return input::dispatch_focus_target(
+                    &self.browser.cdp,
+                    &self.session_id,
+                    &info,
+                    self.viewport_w,
+                    self.viewport_h,
+                    expected,
+                );
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl Drop for ChromiumBackend {
@@ -574,146 +762,33 @@ impl EngineBackend for ChromiumBackend {
         Ok(snap.frame)
     }
 
-    fn execute(&mut self, cmd: EngineCommand) -> Result<(), BackendError> {
-        match cmd {
-            EngineCommand::Navigate { url } => self.navigate(&url),
-            EngineCommand::SetViewport {
-                width_px,
-                height_px,
-            } => {
-                let w = width_px.max(320.0).round() as u32;
-                let h = height_px.max(240.0).round() as u32;
-                self.viewport_w = w as f32;
-                self.viewport_h = h as f32;
-                if let Ok(mut vp) = self.event_state.viewport.lock() {
-                    *vp = (w, h);
-                }
-                self.browser.cdp.send(
-                    Some(&self.session_id),
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({
-                        "width": w,
-                        "height": h,
-                        "deviceScaleFactor": 1.0,
-                        "mobile": false
-                    }),
-                    Duration::from_secs(5),
-                )?;
-                Ok(())
-            }
-            EngineCommand::SetLoadingMode { mode } => {
-                self.set_loading_mode(mode);
-                Ok(())
-            }
-            EngineCommand::Click { target } => {
-                let info = self.resolve_target(target)?;
-                let prev_load = self.event_state.load_seq.load(Ordering::SeqCst);
-                let prev_nav = self.event_state.nav_started_seq.load(Ordering::SeqCst);
-                input::dispatch_click_target(
-                    &self.browser.cdp,
-                    &self.session_id,
-                    &info,
-                    self.viewport_w,
-                    self.viewport_h,
-                )?;
-                self.wait_for_action_settle(prev_load, prev_nav);
-                Ok(())
-            }
-            EngineCommand::ClickAt { x_px, y_px } => {
-                let prev_load = self.event_state.load_seq.load(Ordering::SeqCst);
-                let prev_nav = self.event_state.nav_started_seq.load(Ordering::SeqCst);
-                input::dispatch_click_at(&self.browser.cdp, &self.session_id, x_px, y_px)?;
-                self.wait_for_action_settle(prev_load, prev_nav);
-                Ok(())
-            }
-            EngineCommand::Fill { target, value } => {
-                let info = self.resolve_target(target)?;
-                input::dispatch_fill_target(
-                    &self.browser.cdp,
-                    &self.session_id,
-                    &info,
-                    &value,
-                    self.viewport_w,
-                    self.viewport_h,
-                )?;
-                std::thread::sleep(Duration::from_millis(25));
-                Ok(())
-            }
-            EngineCommand::Select { target, value } => {
-                let info = self.resolve_target(target)?;
-                input::dispatch_select_target(
-                    &self.browser.cdp,
-                    &self.session_id,
-                    target,
-                    &info,
-                    &value,
-                    self.viewport_w,
-                    self.viewport_h,
-                )?;
-                std::thread::sleep(Duration::from_millis(30));
-                Ok(())
-            }
-            EngineCommand::Check { target, checked } => {
-                let info = self.resolve_target(target)?;
-                input::dispatch_check_target(
-                    &self.browser.cdp,
-                    &self.session_id,
-                    &info,
-                    checked,
-                    self.viewport_w,
-                    self.viewport_h,
-                )?;
-                std::thread::sleep(Duration::from_millis(25));
-                Ok(())
-            }
-            EngineCommand::KeyPress { target, key } => {
-                if let Some(k) = target {
-                    let info = self.resolve_target(k)?;
-                    input::dispatch_focus_target(
-                        &self.browser.cdp,
-                        &self.session_id,
-                        &info,
-                        self.viewport_w,
-                        self.viewport_h,
-                    )?;
-                }
-                let prev_load = self.event_state.load_seq.load(Ordering::SeqCst);
-                let prev_nav = self.event_state.nav_started_seq.load(Ordering::SeqCst);
-                input::dispatch_key_press(&self.browser.cdp, &self.session_id, &key)?;
-                self.wait_for_action_settle(prev_load, prev_nav);
-                Ok(())
-            }
-            EngineCommand::Scroll {
-                target,
-                dx_px,
-                dy_px,
-            } => {
-                let target_info = match target {
-                    Some(k) => Some(self.resolve_target(k)?),
-                    None => None,
-                };
-                input::dispatch_scroll(
-                    &self.browser.cdp,
-                    &self.session_id,
-                    target_info.as_ref(),
-                    self.viewport_w,
-                    self.viewport_h,
-                    dx_px,
-                    dy_px,
-                )?;
-                Ok(())
-            }
-            EngineCommand::Focus { target } => {
-                let info = self.resolve_target(target)?;
-                input::dispatch_focus_target(
-                    &self.browser.cdp,
-                    &self.session_id,
-                    &info,
-                    self.viewport_w,
-                    self.viewport_h,
-                )
-            }
+    fn live_texts(&mut self, boxes: &[RawNodeKey]) -> Result<Vec<String>, BackendError> {
+        let infos = self.resolve_targets(boxes)?;
+        match input::read_live(&self.browser.cdp, &infos)? {
+            Some(now) => Ok(now.texts),
+            None => Err(BackendError::NodeNotFound(boxes[0])),
         }
+    }
+
+    fn execute_if_same(
+        &mut self,
+        cmd: EngineCommand,
+        boxes: &[RawNodeKey],
+        texts: &[String],
+    ) -> Result<bool, BackendError> {
+        let boxes = &self.resolve_targets(boxes)?;
+        self.run(cmd, Some(&input::Expected { boxes, texts }))
+    }
+
+    fn execute(&mut self, cmd: EngineCommand) -> Result<(), BackendError> {
+        let mut ran = self.run(cmd.clone(), None);
+        // The options of a list can be loaded when it gets the focus, which it has by now.
+        let is_select = matches!(cmd, EngineCommand::Select { .. });
+        if is_select && matches!(ran, Err(BackendError::NodeNotFound(_))) {
+            self.layout_frame()?;
+            ran = self.run(cmd, None);
+        }
+        ran.map(|_| ())
     }
 
     fn surgical_peek(
@@ -995,6 +1070,19 @@ impl EngineBackend for RouterBackend {
 
     fn layout_frame(&mut self) -> Result<RawLayoutFrame, BackendError> {
         self.active.layout_frame()
+    }
+
+    fn live_texts(&mut self, boxes: &[RawNodeKey]) -> Result<Vec<String>, BackendError> {
+        self.active.live_texts(boxes)
+    }
+
+    fn execute_if_same(
+        &mut self,
+        cmd: EngineCommand,
+        boxes: &[RawNodeKey],
+        texts: &[String],
+    ) -> Result<bool, BackendError> {
+        self.active.execute_if_same(cmd, boxes, texts)
     }
 
     fn execute(&mut self, cmd: EngineCommand) -> Result<(), BackendError> {

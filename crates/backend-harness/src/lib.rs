@@ -226,6 +226,20 @@ impl EngineBackend for HarnessBackend {
         ))
     }
 
+    // Nothing changes a page here between two commands.
+    fn live_texts(&mut self, _boxes: &[RawNodeKey]) -> Result<Vec<String>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    fn execute_if_same(
+        &mut self,
+        cmd: EngineCommand,
+        _boxes: &[RawNodeKey],
+        _texts: &[String],
+    ) -> Result<bool, BackendError> {
+        self.execute(cmd).map(|()| true)
+    }
+
     fn execute(&mut self, cmd: EngineCommand) -> Result<(), BackendError> {
         match cmd {
             EngineCommand::Navigate { url } => self.navigate(&url)?,
@@ -431,6 +445,21 @@ impl EngineBackend for HarnessBackend {
                     self.scroll_y = (self.scroll_y + dy_px).clamp(0.0, max_y);
                 }
                 self.last_mutation_ms = now_ms();
+            }
+            EngineCommand::ScrollIntoView { target, area } => {
+                // shortcut: scrolls the page only, extend if a fixture needs a container scrolled
+                let frame = self.layout_frame()?;
+                let rect = frame
+                    .boxes
+                    .iter()
+                    .find(|b| b.key == target)
+                    .ok_or(BackendError::NodeNotFound(target))?
+                    .rect;
+                self.execute(EngineCommand::Scroll {
+                    target: None,
+                    dx_px: 0.0,
+                    dy_px: rect.y + area.center().1 - self.viewport_h * 0.5,
+                })?;
             }
             EngineCommand::Focus { target } => {
                 let idx = self

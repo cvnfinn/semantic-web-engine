@@ -84,7 +84,8 @@ pub fn is_box_visually_rendered(
     if b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5) {
         return false;
     }
-    if let Some(clip) = effective_clip {
+    // `<body>` can be scrolled out of a frame while what overflows it is in view.
+    if let Some(clip) = effective_clip.filter(|_| b.tag != "body") {
         match b.rect.intersect(&clip) {
             None => return false,
             Some(vis) if vis.w < 1.0 || vis.h < 1.0 => return false,
@@ -93,10 +94,11 @@ pub fn is_box_visually_rendered(
     }
 
     let doc_w = viewport.doc_width_px.max(viewport.width_px);
-    if b.rect.right() <= -20.0 || b.rect.x >= doc_w + 100.0 {
+    let left_of_page = b.rect.right() + viewport.scroll_x_px <= -20.0;
+    if b.tag != "body" && (left_of_page || b.rect.x >= doc_w + 100.0) {
         return false;
     }
-    if viewport.scroll_y_px <= 1.0 && b.rect.bottom() <= -100.0 {
+    if b.tag != "body" && viewport.scroll_y_px <= 1.0 && b.rect.bottom() <= -100.0 {
         return false;
     }
 
@@ -130,7 +132,8 @@ pub fn evaluate_box_hygiene(
     if b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5) {
         return HygieneVerdict::ClippedOut;
     }
-    if let Some(clip) = effective_clip {
+    // `<body>` can be scrolled out of a frame while what overflows it is in view.
+    if let Some(clip) = effective_clip.filter(|_| b.tag != "body") {
         match b.rect.intersect(&clip) {
             None => return HygieneVerdict::ClippedOut,
             Some(vis) if vis.w < 1.0 || vis.h < 1.0 => return HygieneVerdict::ClippedOut,
@@ -141,10 +144,13 @@ pub fn evaluate_box_hygiene(
     // Detect CSS offscreen hiding traps (e.g. `left: -9999px`, `text-indent: -9999px`).
     // Distinguish from legitimate vertically scrolled document flow.
     let doc_w = viewport.doc_width_px.max(viewport.width_px);
-    if b.rect.right() <= -20.0 || b.rect.x >= doc_w + 100.0 {
+    // shortcut: a page of right-to-left text can scroll there, tell its direction in
+    // `ViewportMetrics` when such pages matter
+    let left_of_page = b.rect.right() + viewport.scroll_x_px <= -20.0;
+    if b.tag != "body" && (left_of_page || b.rect.x >= doc_w + 100.0) {
         return HygieneVerdict::OffscreenTrap;
     }
-    if viewport.scroll_y_px <= 1.0 && b.rect.bottom() <= -100.0 {
+    if b.tag != "body" && viewport.scroll_y_px <= 1.0 && b.rect.bottom() <= -100.0 {
         return HygieneVerdict::OffscreenTrap;
     }
 
@@ -159,10 +165,12 @@ pub fn evaluate_box_hygiene(
         if fg.a < cfg.min_opacity {
             return HygieneVerdict::CamouflagedText;
         }
-        let composited_fg = fg.composite_over(b.style.background_color);
-        let contrast = composited_fg.contrast_ratio(b.style.background_color);
-        let dist = composited_fg.rgb_distance(b.style.background_color);
-        if contrast < cfg.min_contrast_ratio && dist < cfg.min_rgb_distance {
+        let bg = b.style.background_color;
+        let composited_fg = fg.composite_over(bg);
+        let contrast = composited_fg.contrast_ratio(bg);
+        let dist = composited_fg.rgb_distance(bg);
+        // A mostly transparent background lies on something of an unknown colour.
+        if bg.a >= 0.5 && contrast < cfg.min_contrast_ratio && dist < cfg.min_rgb_distance {
             return HygieneVerdict::CamouflagedText;
         }
     }

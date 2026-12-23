@@ -6,28 +6,32 @@ use backend_trait::{
 use semantic_ir::{LoadingMode, Rect, Rgba, ViewportMetrics};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const COMPUTED_STYLE_PROPS: &[&str] = &[
-    "display",          // 0
-    "visibility",       // 1
-    "opacity",          // 2
-    "color",            // 3
-    "background-color", // 4
-    "font-size",        // 5
-    "z-index",          // 6
-    "overflow",         // 7
-    "overflow-x",       // 8
-    "overflow-y",       // 9
-    "position",         // 10
-    "cursor",           // 11
-    "pointer-events",   // 12
+    "display",            // 0
+    "visibility",         // 1
+    "opacity",            // 2
+    "color",              // 3
+    "background-color",   // 4
+    "font-size",          // 5
+    "z-index",            // 6
+    "overflow",           // 7
+    "overflow-x",         // 8
+    "overflow-y",         // 9
+    "position",           // 10
+    "cursor",             // 11
+    "pointer-events",     // 12
+    "content-visibility", // 13
+    "background-image",   // 14
 ];
 
 /// Metadata cached from the most recent snapshot so `input.rs` and `peek.rs` can target
 /// any `RawNodeKey` natively via CDP with zero JS injection.
 #[derive(Debug, Clone)]
 pub struct NodeTargetInfo {
+    pub key: RawNodeKey,
     pub backend_node_id: i64,
     pub frame_id: String,
     /// CDP flattened session owning `backend_node_id` (main tab session or attached OOPIF session).
@@ -38,13 +42,14 @@ pub struct NodeTargetInfo {
     pub frame_offset_x: f32,
     pub frame_offset_y: f32,
     pub src: Option<String>,
-    pub checked: Option<bool>,
     pub select_options: Vec<SelectOptionInfo>,
-    pub selected_option_index: Option<usize>,
+    /// The `<iframe>` around the document, if Chrome runs the two in different processes.
+    pub frame_owner: Option<Arc<NodeTargetInfo>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SelectOptionInfo {
+    pub backend_node_id: i64,
     pub text: String,
     pub value: Option<String>,
     pub selected: bool,
@@ -291,6 +296,7 @@ pub fn capture_native_snapshot(
         0,
         true,
         &actual_url,
+        None,
     );
 
     let frame = RawLayoutFrame {
@@ -330,6 +336,7 @@ struct MergeCtx<'a> {
     targets: &'a mut HashMap<RawNodeKey, NodeTargetInfo>,
 }
 
+#[derive(Clone, Copy)]
 struct LayoutNodeAggregate {
     rect_doc: Rect,
     styles_idx: Option<usize>,
@@ -337,6 +344,8 @@ struct LayoutNodeAggregate {
     creates_stacking_context: bool,
     blended_bg: Option<Rgba>,
     text_opacity: Option<f32>,
+    /// Index of the text that a style sheet puts into a `::before`.
+    text: Option<i64>,
     scrollable_x: bool,
     scrollable_y: bool,
 }
@@ -355,6 +364,7 @@ fn emit_document(
     base_stacking_order: u32,
     is_top_doc: bool,
     fallback_url: &str,
+    frame_owner: Option<Arc<NodeTargetInfo>>,
 ) {
     if doc_idx >= bundle.documents.len() || !visited_docs.insert(doc_idx) {
         return;
@@ -409,6 +419,8 @@ fn emit_document(
     let Some(layout_obj) = doc.get("layout") else {
         return;
     };
+    // Chrome leaves out what is behind a frame of another site.
+    let behind = parent_box_idx.map_or(Rgba::WHITE, |i| ctx.boxes[i].style.background_color);
 
     let parent_indices = i64_array(nodes_obj.get("parentIndex"));
     let node_types = i64_array(nodes_obj.get("nodeType"));
@@ -460,6 +472,7 @@ fn emit_document(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let layout_texts = i64_array(layout_obj.get("text"));
     let layout_paint_orders = i64_array(layout_obj.get("paintOrders"));
     let layout_stacking = parse_rare_bool(layout_obj.get("stackingContexts"));
     let layout_blended_bgs = i64_array(layout_obj.get("blendedBackgroundColors"));
@@ -490,13 +503,10 @@ fn emit_document(
         let creates_sc = layout_stacking.contains(&li);
         let blended_bg = layout_blended_bgs.get(li).and_then(|&si| {
             let s = str_at(&bundle.strings, Some(si));
-            if s.is_empty() {
-                None
-            } else {
-                parse_css_color(&s)
-            }
+            parse_css_color(&s).map(|bg| bg.composite_over(behind))
         });
         let text_op = layout_text_opacities.get(li).map(|&v| v as f32);
+        let text = layout_texts.get(li).copied().filter(|&text| text >= 0);
         let (scroll_x_ok, scroll_y_ok) = match (
             layout_scroll_rects.get(li).map(|v| parse_rect_4(Some(v))),
             layout_client_rects.get(li).map(|v| parse_rect_4(Some(v))),
@@ -516,6 +526,7 @@ fn emit_document(
                     agg.paint_order = paint_order;
                 }
                 agg.creates_stacking_context |= creates_sc;
+                agg.text = agg.text.or(text);
                 if agg.blended_bg.is_none() {
                     agg.blended_bg = blended_bg;
                 }
@@ -529,9 +540,37 @@ fn emit_document(
                 creates_stacking_context: creates_sc,
                 blended_bg,
                 text_opacity: text_op,
+                text,
                 scrollable_x: scroll_x_ok,
                 scrollable_y: scroll_y_ok,
             });
+    }
+
+    // Chrome lays out what is in a `content-visibility: auto` section only when the section comes
+    // near the view. Until then, take it to be where the section is.
+    for (li, &section) in layout_node_indices.iter().enumerate() {
+        let style = layout_styles.get(li).and_then(|v| v.get(13));
+        let Some(&place) = layout_map.get(&(section as usize)) else {
+            continue;
+        };
+        if str_at(&bundle.strings, style.and_then(Value::as_i64)) != "auto" {
+            continue;
+        }
+        let mut inside = dom_children[section as usize].clone();
+        let mut at = 0;
+        while let Some(&u) = inside.get(at) {
+            inside.extend(&dom_children[u]);
+            at += 1;
+        }
+        if !inside.iter().any(|u| layout_map.contains_key(u)) {
+            let place = LayoutNodeAggregate {
+                styles_idx: None,
+                scrollable_x: false,
+                scrollable_y: false,
+                ..place
+            };
+            layout_map.extend(inside.into_iter().map(|u| (u, place)));
+        }
     }
 
     // Precompute which DOM subtrees have at least one laid-out descendant (so `display: contents`
@@ -622,6 +661,7 @@ fn emit_document(
         option_selected: &'a HashSet<usize>,
         is_clickable: &'a HashSet<usize>,
         content_doc_indices: &'a HashMap<usize, i64>,
+        frame_owner: &'a Option<Arc<NodeTargetInfo>>,
         has_laid_out_desc: &'a [bool],
         has_text_desc: &'a [bool],
     }
@@ -728,8 +768,37 @@ fn emit_document(
         if agg_opt.is_none() {
             if walk.has_laid_out_desc[u] {
                 // E.g. `display: contents` or `<html>` wrapper with laid-out children -> pass through!
+                // Only a table row is kept, because it says which cells belong together.
+                let role_attr = attrs.get("role").cloned();
+                let row = walk.ctx.boxes.len();
+                let is_row = tag == "tr" || role_attr.as_deref() == Some("row");
+                if is_row {
+                    let mut style = parent_style.clone();
+                    style.display = DisplayMode::Contents;
+                    // The box around it already has that opacity.
+                    style.opacity = 1.0;
+                    style.is_opaque_backdrop = false;
+                    style.overflow_hidden = false;
+                    walk.ctx.boxes.push(RawLayoutBox {
+                        key,
+                        parent: parent_box,
+                        tag,
+                        role_attr,
+                        clip_rect: walk.frame_clip,
+                        style,
+                        frame_origin: walk.frame_origin.clone(),
+                        ..Default::default()
+                    });
+                }
+                let parent_box = if is_row { Some(row) } else { parent_box };
                 for &c in &walk.dom_children[u] {
                     walk_dom(c, parent_box, parent_style, parent_paint_order, walk);
+                }
+                if is_row {
+                    let cells = walk.ctx.boxes[row + 1..].iter();
+                    walk.ctx.boxes[row].rect = cells
+                        .filter(|b| b.parent == Some(row))
+                        .fold(Rect::default(), |all, b| union_rect(all, b.rect));
                 }
             } else if walk.has_text_desc[u] {
                 // Truly `display: none` element containing hidden text (e.g. prompt injection trap).
@@ -811,7 +880,9 @@ fn emit_document(
         let name_attr = attrs.get("name").cloned();
         let for_attr = attrs.get("for").cloned();
         let input_type = attrs.get("type").map(|s| s.to_ascii_lowercase());
-        let placeholder = attrs.get("placeholder").cloned();
+        let drawn = agg.text.filter(|_| tag == "::before");
+        let drawn = drawn.map(|text| str_at(&walk.bundle.strings, Some(text)));
+        let placeholder = drawn.or_else(|| attrs.get("placeholder").cloned());
         let href = attrs
             .get("href")
             .or_else(|| attrs.get("xlink:href"))
@@ -858,7 +929,6 @@ fn emit_document(
 
         let mut select_options_info: Vec<SelectOptionInfo> = Vec::new();
         let mut select_options: Vec<String> = Vec::new();
-        let mut selected_option_index: Option<usize> = None;
         if tag == "select" {
             collect_select_options(
                 u,
@@ -866,23 +936,17 @@ fn emit_document(
                 walk.node_types,
                 walk.node_names,
                 walk.node_values,
+                walk.backend_node_ids,
                 walk.attributes,
                 walk.option_selected,
                 &walk.bundle.strings,
                 false,
                 &mut select_options_info,
             );
-            for (idx, opt) in select_options_info.iter().enumerate() {
+            for opt in &select_options_info {
                 select_options.push(opt.text.clone());
                 if opt.selected {
-                    selected_option_index = Some(idx);
                     value = Some(opt.text.clone());
-                }
-            }
-            if value.is_none() {
-                if let Some(first) = select_options_info.first() {
-                    selected_option_index = Some(0);
-                    value = Some(first.text.clone());
                 }
             }
         }
@@ -1004,6 +1068,7 @@ fn emit_document(
 
         let box_idx = walk.ctx.boxes.len();
         let target_info = NodeTargetInfo {
+            key,
             backend_node_id: backend_id,
             frame_id: walk.frame_id.to_string(),
             session_id: walk.bundle.session_id.clone(),
@@ -1013,9 +1078,8 @@ fn emit_document(
             frame_offset_x: walk.frame_offset_x,
             frame_offset_y: walk.frame_offset_y,
             src: resolved_src.or_else(|| src.clone()),
-            checked,
             select_options: select_options_info,
-            selected_option_index,
+            frame_owner: walk.frame_owner.clone(),
         };
         walk.ctx.targets.insert(key, target_info);
 
@@ -1048,7 +1112,12 @@ fn emit_document(
             title_attr,
             select_options,
             rect: rect_vp,
-            clip_rect: walk.frame_clip,
+            // What Chrome has not laid out can be hidden for good, so only the search of the whole
+            // page may see it.
+            clip_rect: match agg.styles_idx {
+                Some(_) => walk.frame_clip,
+                None => Some(Rect::default()),
+            },
             style,
             interactivity,
             frame_origin: walk.frame_origin.clone(),
@@ -1080,6 +1149,7 @@ fn emit_document(
                     my_paint_order,
                     false,
                     &iframe_fallback_url,
+                    walk.frame_owner.clone(),
                 );
                 stitched_iframe = true;
             }
@@ -1145,6 +1215,7 @@ fn emit_document(
                         walk.doc_url.to_string()
                     };
                     let mut oopif_visited_docs = HashSet::new();
+                    let frame_owner = walk.ctx.targets.get(&key).cloned().map(Arc::new);
                     emit_document(
                         walk.ctx,
                         oopif_bundle,
@@ -1158,6 +1229,7 @@ fn emit_document(
                         my_paint_order,
                         false,
                         &fallback,
+                        frame_owner,
                     );
                 }
             }
@@ -1289,11 +1361,15 @@ fn emit_document(
         option_selected: &option_selected,
         is_clickable: &is_clickable,
         content_doc_indices: &content_doc_indices,
+        frame_owner: &frame_owner,
         has_laid_out_desc: &has_laid_out_desc,
         has_text_desc: &has_text_desc,
     };
 
-    let root_style = ComputedStyleSummary::default();
+    let root_style = ComputedStyleSummary {
+        background_color: behind,
+        ..Default::default()
+    };
     for &r in &dom_roots {
         walk_dom(
             r,
@@ -1500,7 +1576,10 @@ fn parse_computed_style(
     let color = parse_css_color(get(3)).unwrap_or(parent.color);
     let own_bg = parse_css_color(get(4)).unwrap_or(Rgba::TRANSPARENT);
     let effective_bg = agg.blended_bg.unwrap_or_else(|| {
-        if own_bg.a > 0.01 {
+        // The colour of a gradient or picture is not known.
+        if !matches!(get(14), "" | "none") {
+            Rgba::TRANSPARENT
+        } else if own_bg.a > 0.01 {
             own_bg.composite_over(parent.background_color)
         } else {
             parent.background_color
@@ -1519,8 +1598,8 @@ fn parse_computed_style(
     let overflow_hidden = tag != "body"
         && tag != "html"
         && (is_clip_val(ov) || is_clip_val(ov_x) || is_clip_val(ov_y));
-    let scrollable_x = tag != "body" && tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_x));
-    let scrollable_y = tag != "body" && tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_y));
+    let scrollable_x = tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_x));
+    let scrollable_y = tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_y));
 
     let pos = get(10);
     let position_fixed_or_sticky = matches!(pos, "fixed" | "sticky");
@@ -1623,88 +1702,45 @@ fn collect_select_options(
     node_types: &[i64],
     node_names: &[i64],
     node_values: &[i64],
+    backend_node_ids: &[i64],
     attributes: &[Value],
     option_selected: &HashSet<usize>,
     strings: &[String],
     parent_disabled: bool,
     out: &mut Vec<SelectOptionInfo>,
 ) {
-    let mut raw_attr_selected: Vec<bool> = Vec::new();
-    let start_len = out.len();
-
-    #[allow(clippy::too_many_arguments)]
-    fn rec(
-        u: usize,
-        dom_children: &[Vec<usize>],
-        node_types: &[i64],
-        node_names: &[i64],
-        node_values: &[i64],
-        attributes: &[Value],
-        option_selected: &HashSet<usize>,
-        strings: &[String],
-        parent_disabled: bool,
-        out: &mut Vec<SelectOptionInfo>,
-        raw_attr_selected: &mut Vec<bool>,
-    ) {
-        for &c in &dom_children[u] {
-            let cname = str_at(strings, node_names.get(c).copied()).to_ascii_lowercase();
-            if cname == "option" {
-                let attrs = parse_attrs(attributes.get(c), strings);
-                let txt = collect_raw_dom_text(c, dom_children, node_types, node_values, strings);
-                let val = attrs.get("value").cloned();
-                let live_selected = option_selected.contains(&c);
-                let disabled = parent_disabled || attrs.contains_key("disabled");
-                let display = if !txt.is_empty() {
-                    txt
+    for &c in &dom_children[u] {
+        let cname = str_at(strings, node_names.get(c).copied()).to_ascii_lowercase();
+        let attrs = parse_attrs(attributes.get(c), strings);
+        let disabled = parent_disabled || attrs.contains_key("disabled");
+        if cname == "option" {
+            let txt = collect_raw_dom_text(c, dom_children, node_types, node_values, strings);
+            let value = attrs.get("value").cloned();
+            out.push(SelectOptionInfo {
+                backend_node_id: backend_node_ids.get(c).copied().unwrap_or(0),
+                text: if txt.is_empty() {
+                    value.clone().unwrap_or_default()
                 } else {
-                    val.clone().unwrap_or_default()
-                };
-                raw_attr_selected.push(attrs.contains_key("selected"));
-                out.push(SelectOptionInfo {
-                    text: display,
-                    value: val,
-                    selected: live_selected,
-                    disabled,
-                });
-            } else if cname == "optgroup" {
-                let attrs = parse_attrs(attributes.get(c), strings);
-                let grp_disabled = parent_disabled || attrs.contains_key("disabled");
-                rec(
-                    c,
-                    dom_children,
-                    node_types,
-                    node_names,
-                    node_values,
-                    attributes,
-                    option_selected,
-                    strings,
-                    grp_disabled,
-                    out,
-                    raw_attr_selected,
-                );
-            }
-        }
-    }
-
-    rec(
-        u,
-        dom_children,
-        node_types,
-        node_names,
-        node_values,
-        attributes,
-        option_selected,
-        strings,
-        parent_disabled,
-        out,
-        &mut raw_attr_selected,
-    );
-
-    // Fallback to static HTML `selected` attribute ONLY if Blink's authoritative `optionSelected`
-    // set contained no entry for this `<select>`.
-    if !out[start_len..].iter().any(|o| o.selected) {
-        for (opt, attr_sel) in out[start_len..].iter_mut().zip(raw_attr_selected) {
-            opt.selected = attr_sel;
+                    txt
+                },
+                value,
+                selected: option_selected.contains(&c),
+                disabled,
+            });
+        } else if cname == "optgroup" {
+            collect_select_options(
+                c,
+                dom_children,
+                node_types,
+                node_names,
+                node_values,
+                backend_node_ids,
+                attributes,
+                option_selected,
+                strings,
+                disabled,
+                out,
+            );
         }
     }
 }
