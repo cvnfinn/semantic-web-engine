@@ -1,5 +1,6 @@
 pub mod hygiene;
 pub mod occlusion;
+mod target;
 
 use backend_trait::{DisplayMode, RawLayoutBox, RawLayoutFrame, RawNodeKey};
 use hygiene::{
@@ -12,6 +13,7 @@ use semantic_ir::{
     SemanticFrame, SemanticNode, SemanticRole,
 };
 use std::collections::{HashMap, HashSet};
+pub use target::{row_text, Target, TargetRole, TargetSearch};
 
 /// Persistent stable handle allocator (`RawNodeKey -> #1, #2, ...`) maintained per tab.
 #[derive(Debug, Clone)]
@@ -77,10 +79,11 @@ impl NodeIdRegistry {
         self.next_handle = min_next_handle.max(max_seen.saturating_add(1)).max(1);
     }
 
+    /// Forgets all handles, for a new page. They are not given out again, so what a caller still
+    /// has from the old page does not stand for something on the new one.
     pub fn clear(&mut self) {
         self.key_to_handle.clear();
         self.handle_to_key.clear();
-        self.next_handle = 1;
     }
 }
 
@@ -95,6 +98,8 @@ pub struct ExtractorConfig {
     pub max_offscreen_labels: usize,
     /// Maximum number of `<select>` options retained in IR.
     pub max_select_options: usize,
+    /// Emit every rendered node, also those off-screen or covered, with each text on its own.
+    pub whole_page: bool,
 }
 
 impl Default for ExtractorConfig {
@@ -105,6 +110,7 @@ impl Default for ExtractorConfig {
             enable_spatial_row_grouping: true,
             max_offscreen_labels: 6,
             max_select_options: 12,
+            whole_page: false,
         }
     }
 }
@@ -461,6 +467,10 @@ impl SemanticExtractor {
             if !subtree_alive[i] {
                 continue;
             }
+            if self.config.whole_page {
+                visible_in_vp[i] = true;
+                continue;
+            }
             let b = &raw.boxes[i];
             let clipped_rect = match eff_clip[i] {
                 Some(c) => match b.rect.intersect(&c) {
@@ -563,8 +573,28 @@ impl SemanticExtractor {
             out_nodes: &'a mut Vec<SemanticNode>,
         }
 
+        /// Emits the outermost nodes inside `u` whose role is `wanted`.
+        fn emit_inner(
+            u: usize,
+            parent_ir: Option<u32>,
+            wanted: fn(SemanticRole) -> bool,
+            ctx: &mut BuildCtx<'_>,
+            emitted: &mut Vec<u32>,
+        ) {
+            let children_map = ctx.children_map;
+            for &c in &children_map[u] {
+                if classify_role(&ctx.raw.boxes[c]).is_some_and(wanted) {
+                    emitted.extend(emit_subtree(c, parent_ir, ctx));
+                } else if ctx.kept[c] {
+                    emit_inner(c, parent_ir, wanted, ctx, emitted);
+                }
+            }
+        }
+
         fn emit_subtree(u: usize, parent_ir: Option<u32>, ctx: &mut BuildCtx<'_>) -> Vec<u32> {
-            if !ctx.kept[u] || ctx.consumed_label_nodes.contains(&u) {
+            // The text of a `<label>` is on its control, but it can also be the text of a table cell.
+            let label_taken = ctx.consumed_label_nodes.contains(&u) && !ctx.config.whole_page;
+            if !ctx.kept[u] || label_taken {
                 return Vec::new();
             }
             let b = &ctx.raw.boxes[u];
@@ -588,7 +618,7 @@ impl SemanticExtractor {
                     let mut emitted = Vec::new();
                     for &c in kids {
                         // Skip bare text children inside wrapping `<label>` since their text is absorbed onto the control!
-                        if ctx.raw.boxes[c].tag == "#text" {
+                        if ctx.raw.boxes[c].tag == "#text" && !ctx.config.whole_page {
                             continue;
                         }
                         let sub = emit_subtree(c, parent_ir, ctx);
@@ -700,7 +730,32 @@ impl SemanticExtractor {
                         parent: parent_ir,
                         children: Vec::new(),
                     });
-                    return vec![ir_id];
+                    // The label holds the text inside, but not the controls: `<h2><button>`, or a
+                    // card that is a link and has buttons in it.
+                    let mut emitted = vec![ir_id];
+                    let whole_page = ctx.config.whole_page;
+                    if whole_page && b.tag == "tr" {
+                        // `<tr role="checkbox">` is still a row of cells.
+                        for &c in &ctx.children_map[u] {
+                            emitted.extend(emit_subtree(c, parent_ir, ctx));
+                        }
+                        return emitted;
+                    }
+                    // Headings in it are only needed to find controls by them.
+                    let wanted: fn(SemanticRole) -> bool = if whole_page {
+                        |r| r.is_interactive() || matches!(r, SemanticRole::Heading(_))
+                    } else {
+                        |r| r.is_interactive()
+                    };
+                    emit_inner(u, parent_ir, wanted, ctx, &mut emitted);
+                    // `<span role="button"><button>Upload` and `<a><button>Sign in` are one control.
+                    let outer = ctx.out_nodes[ir_id as usize].label.clone();
+                    emitted.retain(|&id| {
+                        let inner = &ctx.out_nodes[id as usize];
+                        let both = role.is_interactive() && inner.role.is_interactive();
+                        id == ir_id || !(both && inner.label == outer)
+                    });
+                    return emitted;
                 }
 
                 // Semantic Region container (nav, main, form, dialog, card, row, table, etc.)
@@ -772,7 +827,9 @@ impl SemanticExtractor {
                 }
 
                 // Merge adjacent inline text siblings inside this region
-                child_ids = merge_adjacent_text_nodes(child_ids, ctx.out_nodes);
+                if !ctx.config.whole_page {
+                    child_ids = merge_adjacent_text_nodes(child_ids, ctx.out_nodes);
+                }
 
                 // Drop empty regions that have no visible children (e.g., completely offscreen or occluded regions)
                 if child_ids.is_empty() {
@@ -832,6 +889,9 @@ impl SemanticExtractor {
             }
             for &c in &ctx.children_map[u] {
                 emitted.extend(emit_subtree(c, parent_ir, ctx));
+            }
+            if ctx.config.whole_page {
+                return emitted;
             }
             merge_adjacent_text_nodes(emitted, ctx.out_nodes)
         }
@@ -1195,11 +1255,13 @@ fn classify_role(b: &RawLayoutBox) -> Option<SemanticRole> {
                 "number" => InputKind::Number,
                 "tel" => InputKind::Tel,
                 "url" => InputKind::Url,
-                "date" | "datetime-local" | "month" | "time" => InputKind::Date,
+                "date" | "datetime-local" | "month" | "time" | "week" => InputKind::Date,
                 "checkbox" => InputKind::Checkbox,
                 "radio" => InputKind::Radio,
                 "range" => InputKind::Range,
                 "file" => InputKind::File,
+                // It takes no keys.
+                "color" => InputKind::Other,
                 _ => InputKind::Text,
             };
             Some(SemanticRole::Input(kind))
@@ -1322,10 +1384,31 @@ fn extract_node_label(
                 if let Some(desc_lbl) = extract_descendant_label(u, tree) {
                     return desc_lbl;
                 }
+                return normalize_ws(&text_for_screen_readers(u, false, tree));
             }
             String::new()
         }
     }
+}
+
+/// The text of `<span class="sr-only">Open menu</span>` in an icon button. `within` such a span,
+/// everything counts.
+fn text_for_screen_readers(u: usize, within: bool, tree: &HygieneTree<'_>) -> String {
+    let mut text = String::new();
+    for &c in &tree.children_map[u] {
+        let b = &tree.boxes[c];
+        let tiny = b.style.overflow_hidden && b.rect.w <= 1.5 && b.rect.h <= 1.5;
+        let hidden = b.aria_hidden || b.style.display == DisplayMode::None;
+        if hidden || !(within || tiny || tree.kept[c]) {
+            continue;
+        }
+        let within = within || tiny;
+        if within {
+            text += &sanitize_invisible_unicode(&b.text).0;
+        }
+        text = text + " " + &text_for_screen_readers(c, within, tree);
+    }
+    text
 }
 
 /// Searches alive (`kept`), non-suppressed, non-degenerate descendants of `u` for an accessible

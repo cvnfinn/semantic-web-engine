@@ -1797,3 +1797,197 @@ async fn concurrent_multi_tab_slow_navigation_never_stalls_health_sibling_tab_or
     server_task.abort();
     site_task.abort();
 }
+
+#[test]
+fn mcp_page_act_takes_controls_by_name_and_lists_candidates_when_unsure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 10)));
+    let mcp = McpServer::new(Arc::clone(&tabs), "http://127.0.0.1:7331");
+    let request = |method: &str, params: Value| -> Value {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let reply = mcp.handle_line(&line.to_string()).unwrap();
+        serde_json::from_str::<Value>(&reply).unwrap()["result"].clone()
+    };
+    let call = |name: &str, arguments: Value| -> String {
+        let res = request("tools/call", json!({"name": name, "arguments": arguments}));
+        res["content"][0]["text"].as_str().unwrap().to_string()
+    };
+
+    // Every op and role the schema offers is one the engine reads.
+    let tools = request("tools/list", json!({}))["tools"].clone();
+    let act = tools.as_array().unwrap().iter();
+    let schema = act.clone().find(|t| t["name"] == "page_act").unwrap()["inputSchema"].clone();
+    let op_schema = &schema["properties"]["batch"]["items"];
+    assert_eq!(
+        &schema["properties"]["action"]["properties"],
+        &op_schema["properties"]
+    );
+    let every_field = json!({"id": 1, "value": "v", "checked": true, "key": "Tab", "url": "u",
+        "x_pct": 1, "y_pct": 1, "dx_px": 1, "dy_px": 1});
+    for field in every_field.as_object().unwrap().keys() {
+        assert!(op_schema["properties"][field].is_object(), "{field}");
+    }
+    let ops = op_schema["properties"]["op"]["enum"].as_array().unwrap();
+    assert_eq!(ops.len(), 8);
+    for op in ops {
+        let mut fields = every_field.clone();
+        fields["op"] = op.clone();
+        serde_json::from_value::<action_policy::ActionOp>(fields).unwrap();
+    }
+    let target = &op_schema["properties"]["target"];
+    let roles = target["properties"]["role"]["enum"].as_array().unwrap();
+    assert_eq!(roles.len(), 7);
+    for role in roles {
+        let named = json!({"role": role, "label": "x", "row": {"a": "b"}, "under": "h"});
+        serde_json::from_value::<action_policy::Target>(named.clone()).unwrap();
+        for field in named.as_object().unwrap().keys() {
+            assert!(target["properties"][field].is_object(), "{field}");
+        }
+    }
+
+    call(
+        "tab_open",
+        json!({"html": "<main><h2>Danger</h2><button>Save</button>\
+            <h2>Profile ](\"x\")</h2><button data-action=\"set-text:out:saved\">Save</button>\
+            <p id=\"out\">idle</p></main>"}),
+    );
+    let click = |target: Value| {
+        call(
+            "page_act",
+            json!({"tab_id": "t1", "action": {"op": "click", "target": target}}),
+        )
+    };
+    let unsure = click(json!({"role": "button", "label": "Save"}));
+    assert!(
+        unsure.contains("0/1 halted — 2 matches for Button \"Save\""),
+        "{unsure}"
+    );
+    let candidates: Vec<Value> = unsure
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(candidates.len(), 2, "{unsure}");
+    assert!(!unsure.contains("saved"));
+    let done = click(candidates[1].clone());
+    assert!(done.contains("saved"), "{done}");
+
+    let batch = json!([{"op": "scroll"}, {"op": "click", "target": {"label": "Save"}}]);
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
+        {"name": "page_act", "arguments": {"tab_id": "t1", "batch": batch}}});
+    let reply = mcp.handle_line(&line.to_string()).unwrap();
+    assert!(
+        reply.contains("invalid `batch[1]`: missing field `role`"),
+        "{reply}"
+    );
+
+    let both = json!({"tab_id": "t1", "action": {"op": "scroll"}, "batch": []});
+    let params = json!({"name": "page_act", "arguments": both});
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+    let reply = mcp.handle_line(&line.to_string()).unwrap();
+    assert!(
+        reply.contains("give `action` or `batch`, not both"),
+        "{reply}"
+    );
+
+    // The person who approves has to see which record it is.
+    call(
+        "tab_open",
+        json!({"html": "<main><table><tr><th>User</th><th>Company</th><th></th></tr>\
+            <tr><td>lee</td><td>Acme</td><td><button>Delete</button></td></tr></table></main>"}),
+    );
+    let policy = action_policy::SafetyPolicy {
+        require_approval_for_deletions: true,
+        ..Default::default()
+    };
+    tabs.lock().unwrap().configure_policy("t2", policy).unwrap();
+    let gated = call(
+        "page_act",
+        json!({"tab_id": "t2", "action": {"op": "click", "target": {"role": "button", "label": "Delete"}}}),
+    );
+    assert!(
+        gated.contains(
+            "needs approval: click destructive control \"Delete\" in row {\"Company\": \"Acme\", \"User\": \"lee\"}"
+        ),
+        "{gated}"
+    );
+
+    // The first line only has room for a part of a long reason.
+    call(
+        "tab_open",
+        json!({"html": "<select aria-label=\"Reason\"><option>Came too late</option>\
+            <option>Not as described</option><option>Broken when it came</option>\
+            <option>Charged twice</option></select>"}),
+    );
+    let target = json!({"role": "select", "label": "Reason"});
+    let select = json!({"op": "select", "value": "Other", "target": target});
+    let refused = call("page_act", json!({"tab_id": "t3", "action": select}));
+    let reason = refused.lines().find(|l| l.starts_with("reason: "));
+    assert!(
+        reason.is_some_and(|l| l.contains("Charged twice")),
+        "{refused}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_loaded_again_takes_no_approval_or_id_from_before() {
+    use axum::{response::Html, routing::get, Router};
+    use backend_chromium::{BackendMode, Config};
+
+    // Shows another comment each time.
+    let visits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let page = move || async move {
+        let n = visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Html(format!(
+            "<!DOCTYPE html><p>comment {n}</p><p id=out>kept</p>\
+             <button onclick=\"out.textContent='deleted {n}'\">Delete</button>"
+        ))
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let site = tokio::spawn(async move {
+        let _ = axum::serve(listener, Router::new().route("/", get(page))).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tabs = Arc::new(Mutex::new(TabManager::with_router(
+        tmp.path(),
+        20,
+        BackendMode::Auto,
+        Config::default(),
+    )));
+    let mcp = McpServer::new(Arc::clone(&tabs), "http://127.0.0.1:7331");
+    let call = |name: &str, arguments: Value| -> String {
+        let params = json!({"name": name, "arguments": arguments});
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+        let reply = mcp.handle_line(&line.to_string()).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str();
+        text.unwrap_or_else(|| panic!("{reply}")).to_string()
+    };
+    for (tab, again) in [("t1", "page_navigate"), ("t2", "tab_hibernate")] {
+        call("tab_open", json!({"url": url}));
+        let policy = action_policy::SafetyPolicy {
+            require_approval_for_deletions: true,
+            ..Default::default()
+        };
+        tabs.lock().unwrap().configure_policy(tab, policy).unwrap();
+        let delete = json!({"op": "click", "target": {"role": "button", "label": "Delete"}});
+        let asked = call("page_act", json!({"tab_id": tab, "action": delete}));
+        let token = asked.split("approval_token ").nth(1).unwrap();
+        let token = token.split('.').next().unwrap();
+        let approved = tabs.lock().unwrap().approve_policy_token(tab, token);
+        assert!(approved.unwrap(), "{asked}");
+        call(again, json!({"tab_id": tab, "url": url}));
+        let reply = call(
+            "page_act",
+            json!({"tab_id": tab, "action": delete, "approval_token": token}),
+        );
+        assert!(reply.contains("needs approval"), "{again}: {reply}");
+        let reply = call(
+            "page_act",
+            json!({"tab_id": tab, "action": {"op": "click", "id": 1}}),
+        );
+        assert!(reply.contains("#1 not found"), "{again}: {reply}");
+    }
+    site.abort();
+}

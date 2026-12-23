@@ -311,7 +311,8 @@ fn launch_managed_chrome(
         "--disable-component-update",
         "--disable-default-apps",
         "--disable-extensions",
-        "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
+        // On macOS, Chrome starts from a copy of its app that another one may be deleting just then.
+        "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,MacAppCodeSignClone",
         "--disable-hang-monitor",
         "--disable-ipc-flooding-protection",
         "--disable-popup-blocking",

@@ -117,25 +117,7 @@ fn reload_image_natively(
     backend_node_id: i64,
     abs_src: &str,
 ) -> Result<(), BackendError> {
-    // Ensure DOM document is pushed so `pushNodesByBackendIdsToFrontend` resolves nodeId.
-    let _ = cdp.send(
-        Some(session_id),
-        "DOM.getDocument",
-        json!({ "depth": 0 }),
-        Duration::from_secs(3),
-    );
-    let pushed = cdp.send(
-        Some(session_id),
-        "DOM.pushNodesByBackendIdsToFrontend",
-        json!({ "backendNodeIds": [backend_node_id] }),
-        Duration::from_secs(3),
-    )?;
-    let node_id = pushed
-        .get("nodeIds")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let node_id = cdp.node_id(session_id, backend_node_id)?;
     if node_id <= 0 {
         return Ok(());
     }

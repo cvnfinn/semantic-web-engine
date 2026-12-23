@@ -1,373 +1,206 @@
-# Semantic Web Engine v0.2 Blueprint — Composable, Zero-LLM Agent Primitives
+# Semantic Web Engine v0.2 Blueprint: Controls Addressed by Name
 
-> **Status:** Draft Architecture & Implementation Plan (Post-v0.1.0, Pre-Implementation Review)  
-> **Target Repository:** [`cvnfinn/semantic-web-engine`](https://github.com/cvnfinn/semantic-web-engine)  
+> **Status:** 2026-12-21. The spike for saved tasks (`run`, §4.2) **did not pass** (§8.1), so `run` is not to be built on this evidence. v0.2 is now only label-addressed `page_act` (§4.1), which is built. The rest of this document is the design as it stood before the spike.
+> **Target Repository:** [`cvnfinn/semantic-web-engine`](https://github.com/cvnfinn/semantic-web-engine)
 > **Related Docs:** [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) · [`evals/RESULTS.md`](../evals/RESULTS.md) · [`benchmarks/RESULTS.md`](../benchmarks/RESULTS.md)
 
 ---
 
-## 1. Executive Summary & Product Thesis
+## 1. Thesis
 
-`semantic-web-engine` **v0.1.0** solved the **observation and safety layer** for browser agents: native zero-JS Chromium CDP extraction (`DOMSnapshot.captureSnapshot` + `Accessibility.getFullAXTree`), exact 2D occlusion culling, 7/7 CSS prompt-injection hygiene, 33–136 token settled diffs (`−99.6%` tokens vs. Playwright AXTree), safe transactional action batches (`execute_batch`), CDP `Fetch` lean asset loading + `surgical_peek`, and live `/takeover/{token}` human handoff.
+`semantic-web-engine` **v0.1.0** covers observation and safety: zero-JS Chromium CDP extraction (`DOMSnapshot.captureSnapshot` + `Accessibility.getFullAXTree`), 2D occlusion culling, CSS prompt-injection hygiene, settled diffs, action batches that stop on popups (`execute_batch`), lean asset loading with `surgical_peek`, and `/takeover/{token}` human handoff.
 
-**v0.2** attacks the next bottleneck: **agents still re-discover the same websites on every run using slow, linear `snapshot → click → snapshot` loops.**
+**v0.2 now does one thing: `page_act` finds a control by what it says, and checks that again right before the click (§4.1).**
 
-Rather than adding a kitchen sink of unrelated features or embedding paid LLM APIs inside the browser runtime, v0.2 fuses ten validated mechanisms into **one cohesive 3-layer stack** exposed as **four composable MCP/SDK verbs**:
+The original goal was to finish a half-done task without repeating any of it:
 
-1. **`converge(target)`** — Declarative, fixed-point reconciliation for messy conditional web forms (literals or opaque RAM handles) using zero-click `DOMSnapshot`/AX constraints, format-tolerant readback, interactive ARIA comboboxes, and strict abstain-on-ambiguity.
-2. **`run_lock(skill, args)`** — Zero-internal-LLM execution of human-readable, git-diffable `swe.lock.json` workflows captured automatically from Run 1, with URL templates, ordered dependency-safe steps, bounded `repeat(max_iters)` pagination, dynamic CDP domain jailing, and mandatory pre-commit readback guards.
-3. **`resume(trap_id, mode, ...)`** — **Caller-delegated paused-tab coroutine recovery.** On UI drift, ambiguity, surprise modals, or MFA, `swe` freezes the live authenticated tab in place and yields a ~60-token `SWE1` interrupt (`AmbiguousTarget`, `UnexpectedState`, `HumanTakeover`) back to the calling MCP agent (or `/takeover/{token}`), cleanly separating **transient detours** (dismiss a one-off banner without polluting the lockfile) from **permanent hot-patches** (`mode: "harden"`).
-4. **`warp(intent, params)`** — Pure-Rust BM25 + frecency lateral teleporting across authenticated dashboards via a portable, git-committable `.sweatlas` (`{id}` URL templates with strict tenant/mode-prefix pinning + 1-hop read-only modal/tab edges + ~50-token single-hop drift healing).
+- A task the agent performed once is saved and replayed with no model calls.
+- When a step breaks, `swe` reports which step, whether its input was already sent, and which steps are done.
+- The calling agent fixes that step in the open tab, and the remaining steps run.
+- The fix is a one-step change to a JSON file that can be committed.
 
-### Why This Exact Moat (2026 Competitive Landscape)
+**Target workload:** a repeated multi-step change in a third-party portal with no API, where an earlier step cannot be repeated and an approval or MFA step may interrupt the run.
 
-| Incumbent | What It Owns Today | The Structural Gap v0.2 Targets |
-| :--- | :--- | :--- |
-| **`vercel-labs/agent-browser`** (Rust, ~56k★) | Compact snapshots, `batch --bail`, `--capture flow` / `flow run --param`, encrypted auth vault, `--allowed-domains`, `--confirm-actions`, WebMCP | Saved flows return flat failure statuses (`drifted`, `auth_expired`) rather than suspending a live tab mid-execution for caller-delegated recovery; imperative flows lack read-before-write desired-state form convergence (`converge`). |
-| **`browserbase/stagehand`** (TS/Py, ~26k★) | Cached `act()`/`observe()` replay with internal LLM self-healing | v4 removed local `cacheDir` in favor of hosted Browserbase `serverCache`, archived self-hostable `mcp-server-browserbase`, and couples self-healing to an embedded LLM/cloud runtime. |
-| **`Skyvern` / `Midscene` / `workflow-use`** | Compiled/cached scripts with AI drift fallback | All embed paid internal LLM/VLM keys inside the automation runtime rather than inverting recovery back across MCP to the caller's already-authenticated agent. |
-| **`microsoft/playwright-mcp` & `chrome-devtools-mcp`** | Official accessibility/CDP MCP servers with single-pass `fill_form` | Single-pass ref filling breaks on conditional reveals/resets; multi-step execution relies on unsandboxed JS (`browser_run_code_unsafe`). |
-| **W3C `WebMCP`** | Declarative HTML form schemas for agents | Requires site-owner opt-in and explicitly notes in `agentic-forms.md` that *Highly Dependent Fields* break static declarative schemas. |
-| **`unbrowse-ai/unbrowse`** (Rust, ~980★) | Local BoringSSL capture/replay of direct first-party HTTP/JSON APIs | Operates at the HTTP API layer rather than DOM/CSRF/widget-coupled workflows requiring live browser layout & interactive recovery. |
+### What Others Do When a Saved Task Breaks (checked 2026-12-21)
+
+| Tool | Behaviour today |
+| :--- | :--- |
+| **`vercel-labs/agent-browser`** (56.7k★, v0.45.1) | Flows replay the site's JSON requests first and UI commands last. On failure the tab stays open and the docs tell the agent to finish by hand and save again. No resume from a step. |
+| **`microsoft/playwright-mcp`** | The test runner pauses on failure but cannot resume. An agent can hand-write the remaining lines with `browser_run_code_unsafe`, which runs arbitrary code and saves nothing. |
+| **`chrome-devtools-mcp`** | Single-pass `fill_form`. No saved replay in its tool list. |
+| **`browserbase/stagehand`** | v4 removed the local cache in favour of a hosted one. v3 still replays from a local cache and heals with its own model. |
+| **`browser-use`** 1.0 | Removed history replay. The separate `workflow-use` project has a no-AI replay mode. |
+| **`Skyvern`** | Its MCP primitives use no Skyvern LLM and turn caller actions into Playwright code, in cloud sessions only. |
+| **`unbrowse-ai/unbrowse`** | Replays API requests, not UI steps, and re-learns a broken route itself. |
+| **`relaywright`** (0★) | Closest match. Over MCP it replays, stops, patches one step's target, continues, and saves a new version. It repairs only targets it cannot find. No tracking of whether a click was already sent was found. |
+
+None of this is hard to copy. The bet is fewer wrong or repeated actions, plus distribution.
 
 ### Hard Non-Negotiable Constraints
 
 Every architectural decision in this blueprint obeys seven hard engineering guardrails derived from prior-art analysis and CDP protocol constraints:
 
-1. **Zero mandatory paid LLM APIs inside `swe`:** All local execution, matching, coercion, BM25 ranking, and trapping run deterministically in Rust for free; reasoning on drift is delegated strictly to the external calling MCP client (or `/takeover` human).
+1. **Zero mandatory paid LLM APIs inside `swe`:** All local execution and matching run deterministically in Rust for free; reasoning on drift is left to the calling MCP client (or a `/takeover` human).
 2. **Zero JavaScript injected into web pages:** All extraction, constraint reading, and input dispatch continue using native Blink CDP (`DOMSnapshot`, `Accessibility`, `Input`, `Network`, `Fetch`).
-3. **No blanket non-GET / WebSocket write-fencing on live SPAs:** Modern SPAs (GraphQL, Salesforce Aura, Linear, Next.js Server Actions, OAuth refresh, coupon/tax calculators) routinely issue `POST` requests for read-only views and hydration. Network telemetry is **observational by default**, using baseline read-request allowlists captured at record time and explicit pre-commit action gating rather than aborting every non-GET request.
+3. **No blanket non-GET / WebSocket write-fencing on live SPAs:** Modern SPAs (GraphQL, Salesforce Aura, Linear, Next.js Server Actions, OAuth refresh, coupon/tax calculators) routinely issue `POST` requests for read-only views and hydration. Any network telemetry is **observational**. Commit steps are gated before the click, and no request is aborted for being non-GET.
 4. **No shadow-tab cookie+`localStorage` cloning of live modals/wizards:** CDP cannot clone V8/React JS heap, drops `sessionStorage`/`IndexedDB`, and risks invalidating single-use CSRF or rotating OAuth refresh tokens.
-5. **No live `Fetch.requestPaused` parking across LLM/human think turns:** Holding live HTTP requests paused trips 10–30s client fetch timeouts and breaks multi-request submits; all approval/yield pauses happen cleanly **between actions while the page is idle**.
-6. **No "no-BAA HIPAA compliance" claims:** Handle vaulting and echo redaction are explicitly positioned as **defense-in-depth PII minimization and zero-transcription-error transfer**, never a legal substitute for BAA/ZDR/VPC controls.
-7. **No Day-100 cold-start YAML authoring wall:** Every reusable artifact (`swe.lock.json`, `.sweatlas`) is captured passively or from a single exploratory run / `/takeover` walkthrough—never requiring users to hand-write a bespoke DSL before seeing value.
+5. **No live `Fetch.requestPaused` parking across LLM/human think turns:** Holding live HTTP requests paused trips 10–30s client fetch timeouts and breaks multi-request submits; all approval and stop pauses happen **between actions while the page is idle**.
+6. **No "no-BAA HIPAA compliance" claims:** Secret parameters and echo masking reduce what the model sees. They are never a legal substitute for BAA/ZDR/VPC controls.
+7. **No Day-100 cold-start YAML authoring wall:** A saved flow is written from actions the agent already performed. Users never have to hand-write one.
 
 ---
 
-## 2. Unified 3-Layer System Architecture
+## 2. Architecture
 
-v0.2 adds four focused workspace crates directly atop v0.1's `semantic-ir`, `backend-trait`, `extractor`, `diff-engine`, `action-policy`, `backend-chromium`, and `daemon`, keeping `EngineBackend` clean so Phase 2B (`backend-servo`) inherits all v0.2 primitives automatically:
+No new crates. `run` would live in `daemon`. The search for a named control is in `extractor`; the op, the retries and the approval text are in `action-policy`; the check right before the input is in `backend-chromium`.
 
 ```mermaid
 flowchart TB
-    Client["MCP Client / SDK / CLI (Claude, Cursor, Python, TS)"]
-
-    subgraph Daemon["crates/daemon (McpServer, Axum HTTP/WS, TabManager)"]
-        MCP["MCP Tools: existing 15 + warp, converge, run_lock, resume, handle_capture"]
-        Capture["Passive Trace & Atlas Recorder"]
-        Suspended["Suspended Trap Registry (trap_id -> pinned live tab + continuation)"]
-        Takeover["Existing /takeover/{token} Screencast Bridge"]
-    end
-
-    subgraph V02["New v0.2 Rust Crates"]
-        Flow["Layer 3: crates/flow-runtime\n(swe.lock.json compiler, bounded VM, yield/resume, detour vs harden)"]
-        Reconciler["Layer 2: crates/reconciler\n(3-pass fixed-point converge, ARIA combobox, format-tolerant readback)"]
-        Vault["Layer 2b: crates/handle-vault\n(RAM $h/$row handles, formatters, exact-value echo redaction & peek taint)"]
-        Atlas["Layer 1: crates/atlas\n(.sweatlas {id} URL templates, prefix pinning, BM25 + frecency warp)"]
-    end
-
-    subgraph V01["Existing v0.1.0 Core Pipeline"]
-        Policy["crates/action-policy (execute_batch, SafetyPolicy, dynamic domain jail)"]
-        Core["crates/extractor + diff-engine + shorthand + semantic-ir"]
-        Backend["crates/backend-chromium (Zero-JS CDP) / backend-harness / backend-servo"]
-    end
-
-    Client --> MCP
-    MCP --> Flow
-    MCP --> Reconciler
-    MCP --> Atlas
-    MCP --> Vault
-    Flow --> Atlas
-    Flow --> Reconciler
-    Flow --> Suspended
-    Flow --> Policy
-    Suspended -. "HumanTakeover" .-> Takeover
-    Reconciler --> Vault
-    Reconciler --> Policy
-    Atlas --> Policy
-    Policy --> Core
-    Core --> Backend
-    Backend -. "Passive SWE1 + NetworkTelemetry" .-> Capture
-    Capture -.-> Atlas
-    Capture -.-> Flow
+    Client["MCP client / SDK / CLI"] --> MCP["crates/daemon: McpServer (6 default tools)"]
+    MCP --> Run["crates/daemon: run (save, replay, resume)"]
+    MCP --> Batch["crates/action-policy: execute_batch (label targets, row rule, policy)"]
+    Run --> Batch
+    Run <--> Session["TabSession: recent actions + last_run"]
+    Run <--> File[".swe/flows/NAME.json"]
+    Batch --> Core["extractor + diff-engine + shorthand + semantic-ir"]
+    Core --> Backend["backend-chromium (zero-JS CDP) / harness / servo"]
+    MCP --> Takeover["/takeover/{token}: handoff and approval"]
 ```
 
-### Workspace Layout Delta (`Cargo.toml`)
-
-```text
-crates/
-├── semantic-ir/        # [extend] additive HTML5/ARIA constraint fields, Combobox role, NetworkTelemetry
-├── backend-trait/      # [extend] RawLayoutBox constraint attrs, passive network observation hook
-├── backend-chromium/   # [extend] zero-JS constraint harvest in snapshot.rs, CDP navigation domain jail, observational Network tap
-├── extractor/          # [extend] preserve Combobox/Listbox/Option semantics & section ancestry
-├── diff-engine/        # [unchanged core] feeds settled diffs straight to reconciler & yield traps
-├── action-policy/      # [extend] dynamic redirect confinement + hook into flow-runtime guards
-├── atlas/              # [NEW - Slice 2] .sweatlas persistence, URL parameterization, BM25 + frecency warp
-├── reconciler/         # [NEW - Slice 1] fixed-point converge(), abstain-on-ambiguity, format-tolerant readback
-├── handle-vault/       # [NEW - Slice 3] RAM handle store, formatters, echo redaction, surgical_peek taint
-├── flow-runtime/       # [NEW - Slice 1] capture -> swe.lock.json, bounded runner, paused-tab yield/resume
-├── daemon/             # [extend] TabSession trap registry, auto-exposed locked MCP tools, REST routes
-└── cli/                # [extend] `swe lock`, `swe warp`, `swe converge` subcommands
-```
+| Crate | Change |
+| :--- | :--- |
+| `action-policy` | `target` on ops, scrolling to the match, finding it again when the page changes (built). `dialog` and `expect` fields |
+| `backend-chromium` | The check before and after an op, exact select (built). Dialog text and accept, option rows and current value, unparsed background colours |
+| `extractor` | Match counting on the raw layout, whole-cell row rule (built). `listbox` as a container, `option` as a clickable item |
+| `daemon` | `run`, recent actions per tab, `last_run`, idle close, approve button on the takeover page |
+| `cli` | `--tools all`, `--policy <file>` |
 
 ---
 
-## 3. Prerequisites in Existing v0.1.0 Crates
+## 3. Prerequisites in v0.1.0
 
-Before building Slice 1, four minimal, backward-compatible extensions are required in the existing core:
+### 3.1 Faults on the Replay Path
 
-### 3.1 Zero-JS Constraint & Combobox Harvesting (`semantic-ir`, `backend-trait`, `backend-chromium`)
+Each was reproduced on the v0.1.0 binary unless marked *read*.
 
-`crates/backend-chromium/src/snapshot.rs` already queries `DOMSnapshot.captureSnapshot` and `Accessibility.getFullAXTree` with zero injected JS. Extend `RawLayoutBox`, `SemanticNode`, and `NodeState` additively (`#[serde(default, skip_serializing_if = ...)]` so `SWE1` wire compatibility is preserved):
+| Fault | Where | Fix |
+| :--- | :--- | :--- |
+| When no option matches exactly, `select` takes the first substring hit and reports success ("US" chose Australia) | `backend-chromium/src/input.rs:287` | Built: only a whole text or value counts |
+| `confirm()` is auto-dismissed and the click is reported as done | `backend-chromium/src/cdp.rs:637` | Clear the message before each op, stop with the text if one appears, and accept only when the step's `dialog` text matches |
+| ARIA popups expose no clickable options and no current value (Radix, react-select, MUI Select, AntD) | `extractor/src/lib.rs:1137`, `backend-chromium/src/snapshot.rs:941` | `listbox` becomes a container, `option` a clickable item, and the value is read for `combobox`. Retest all four; AntD may still fail |
+| Light text on an `oklch()` or `lab()` background loses its label | `backend-chromium/src/snapshot.rs:1930` | Skip the contrast check when the background cannot be parsed |
+| `fill`, `select` and `check` never wait for the page | `backend-chromium/src/lib.rs:639` | Built: a named op waits up to 0.6 s for its control. Each step waits for its own `expect` (§4.2) |
+| If a page navigates before a response body is read, the in-flight counter never returns to 0. That click waits 10 s and later clicks on the tab wait 3 s, or 10 s if they navigate | `backend-chromium/src/cdp.rs:708`, `lib.rs:384` | Drop the old document's requests from the counter when the main frame navigates |
+| The approval token is returned to the agent, which also has `policy_approve` (*read*) | `action-policy/src/lib.rs:417`, `daemon/src/mcp.rs:671` | §4.3 |
 
-- **From `DOMSnapshot` node attributes (zero extra CDP round-trips):**
-  - `autocomplete: Option<String>` (e.g., `"billing postal-code"`, `"email"`, `"tel"`)
-  - `pattern: Option<String>`, `min: Option<String>`, `max: Option<String>`, `maxlength: Option<u32>`
-  - `aria_controls: Option<String>`, `aria_haspopup: Option<String>`, `aria_errormessage: Option<String>`
-- **From `Accessibility.getFullAXTree` (`AxNodeInfo` in `snapshot.rs`):**
-  - `invalid: bool` (`AXPropertyName::Invalid` where value != `"false"`)
-  - `errormessage_text: Option<String>` (resolved via `AXPropertyName::Errormessage` `relatedNodes`)
-  - `autocomplete_mode: Option<String>` (`AXPropertyName::Autocomplete`: `"inline" | "list" | "both"`)
-  - Explicit `SemanticRole::Combobox` + `RegionKind::ListBox` / `SemanticRole::Option` so custom React/Radix/MUI dropdowns are cleanly distinguished from native `<select>` elements.
+### 3.2 Network Telemetry (deferred)
 
-### 3.2 Observational Network Telemetry (`backend-trait`, `backend-chromium`)
+`NetworkActivitySummary` is not needed by `run`. Revisit it with `fill_form` (§4.4).
 
-Do **not** expand `Fetch.enable` to block non-GET traffic. Instead, listen passively to `Network.requestWillBeSent` (already lightweight over the existing tab CDP session) and attach a rolling per-action `NetworkActivitySummary` to `RawLayoutFrame`:
+### 3.3 Domain Check
 
-```rust
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkRequestStamp {
-    pub method: String,          // GET, POST, PUT, PATCH, DELETE
-    pub host: String,
-    pub path_template: String,   // normalized path without query secrets
-    pub graphql_op: Option<String>, // parsed only when JSON body has `operationName` + `query` starts with `query `
-    pub is_tracker: bool,
-}
+`execute_batch` already checks the current URL against the policy before every step. `run` sets the allowed domain from the saved flow's `origin`, so a redirected tab stops at the next step. Blocking the redirect itself is a later change.
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkActivitySummary {
-    pub inflight_count: u32,
-    pub requests_since_last_action: Vec<NetworkRequestStamp>,
-}
-```
+### 3.4 Release
 
-This powers two critical behaviors without breaking GraphQL or OAuth SPAs:
-1. **Network-quiet cascade settling** inside `converge` (waiting up to a tight cap, e.g. `400ms`, when a field change kicks off an async dependent-field fetch).
-2. **Auto-save mutation detection** inside `converge` (halting cleanly if filling a field fires an unexpected non-baseline `PUT`/`PATCH`/`DELETE` or non-query `POST` before the user intends to commit).
-
-### 3.3 Dynamic Navigation Domain Confinement (`backend-chromium`, `action-policy`)
-
-Currently `SafetyPolicy::check_url` validates explicit `ActionOp::Navigate` URLs and current/iframe origins, but a `Click` can trigger an HTTP `302` or JS `window.location` redirect to an unauthorized host before the next step runs. Add a lightweight `Page.frameRequestedNavigation` / document-stage `Fetch` guard (active **only** when `SafetyPolicy::allowed_domains` or `blocked_domains` is non-empty, targeting `resourceType: "Document"` only) so locked flows cannot be redirected out of their domain jail mid-execution.
+There is no install path today: the v0.1.0 release run was cancelled, the npm package does not exist, and `release.yml` has no npm step. The launcher also asks for a Windows build that `release.yml` never makes; add it or drop it.
 
 ---
 
-## 4. Slice 1 (Weeks 1–2 — Core Wedge): `crates/reconciler` + `crates/flow-runtime`
+## 4. Slice 1: `run`
 
-Slice 1 delivers the headline differentiator on its own and must pass empirical kill-criteria before Slices 2–3 begin.
+### 4.1 Ops Addressed by Label
 
-### 4.1 `crates/reconciler` — Desired-State Conditional Form Reconciler (`converge`)
-
-#### Public MCP / REST Contract
-- **MCP Tool:** `page_converge`
-- **HTTP Endpoint:** `POST /tabs/{id}/converge`
+Built in `page_act`, HTTP, MCP and both SDKs. A numeric `id` stays valid.
 
 ```json
-{
-  "tab_id": "t_01",
-  "scope": "form \"Billing Details\"",
-  "target": {
-    "plan": "Pro",
-    "country": "United States",
-    "state": "California",
-    "postal_code": "94107",
-    "billing_cycle": "Annual",
-    "agree_terms": true
-  },
-  "field_hints": {
-    "postal_code": "#14"
-  },
-  "baseline_read_endpoints": ["POST /graphql#GetStates"],
-  "max_passes": 3,
-  "halt_on_autosave": true
-}
+{ "op": "click",
+  "target": { "role": "button", "label": "Issue credit", "row": { "Invoice": "INV-10" } } }
 ```
 
-#### Algorithm (3-Pass Fixed-Point Reconciliation)
+`commit`, `dialog` and `expect` were fields for `run` and are not built.
 
-1. **Scope Resolution:** If `scope` is provided, restrict candidate nodes to the matching `Region` (`Form`, `Dialog`, `Section`, `Main`) via `SemanticFrame::semantic_path`. If omitted and multiple forms exist with colliding labels, abstain rather than guess.
-2. **Pass `p ∈ 1..=max_passes`:**
-   - Capture live `SemanticFrame` (including zero-click `autocomplete`, `pattern`, `required`, `invalid`, `options`).
-   - **Deterministic Section-Scoped Binding (Strict Abstain-on-Ambiguity):**
-     - Priority 1: Explicit caller `field_hints[key]` (`#handle` or semantic path).
-     - Priority 2: Exact HTML `autocomplete` token match (e.g. `postal-code`, `email`, `country-name`).
-     - Priority 3: Exact normalized label / `aria-label` / `name` / `placeholder` match inside `scope`.
-     - Priority 4: Controlled token-overlap match (`score >= 0.85` AND runner-up margin `>= 0.20`).
-     - **Hard Safety Rule:** If ≥2 visible controls tie within the margin (e.g., `"Billing ZIP"` vs `"Shipping ZIP"` when caller passed `"zip"`), **never guess**—record `Abstain::Ambiguous { key, candidates }` and leave both controls untouched.
-   - **Idempotent Delta Check (Format-Tolerant Readback):**
-     - Compare each bound control's live AX/DOM value against desired `target[key]` using deterministic type-aware normalizers:
-       - Currency/Number: strip currency symbols, thousands separators, trailing `.00` (`"1000"` ≡ `"$1,000.00"`).
-       - Phone: strip formatting punctuation / compare E.164 / local digits (`"4155551234"` ≡ `"(415) 555-1234"`).
-       - Date: parse common ISO / US / month-name projections (`"2026-07-14"` ≡ `"07/14/2026"` ≡ `"Jul 14, 2026"`).
-       - Alias / Option Display vs Value: canonical ISO-2/ISO-3/full-name country & US-state tables (`"US"` ≡ `"United States"`), plus exact case-insensitive match against native `<select>` `SelectOptionInfo` (`text` or `value`).
-     - Already-converged controls are **skipped with zero clicks** (preventing checkbox double-toggling and redundant `onChange` cascades).
-   - **Execution & Interactive ARIA Combobox Handling:**
-     - Native inputs/selects/checkboxes/radios dispatch through `action_policy::execute_batch`.
-     - For `SemanticRole::Combobox` whose options are not mounted until opened: click anchor → wait for `settled_diff` listbox/portal (`role="listbox"` / `role="option"` anywhere in the top stacking layer, not only inside the form subtree!) → match option (or type filter text if `aria_autocomplete` is `list`/`both` and re-settle) → click exact matching option → verify readback. If popup fails to mount or has no unambiguous option, press `Escape` only if focus is inside the combobox listbox (never inside a parent modal without verifying the listbox owns focus) and mark `UnsupportedWidget`.
-   - **Cascade & Auto-Save Guard:**
-     - After mutations in pass `p`, wait for `SettleDiffEngine` settle + `NetworkActivitySummary::inflight_count == 0` (capped at `400ms`).
-     - If `halt_on_autosave == true` and an unexpected non-baseline `PUT`/`PATCH`/`DELETE` or non-query `POST` fires during fill, halt immediately and return `status: "halted_autosave"` with the observed request stamp so the caller can decide whether to add it to `baseline_read_endpoints` or stop.
-   - **Fixed-Point Termination:**
-     - Re-read all targeted controls after settle.
-     - If any previously set field was **clobbered/reset** by a sibling cascade (e.g., changing `country` wiped `state`) or a previously `Unmatched` target key **just mounted** in the DOM, continue to pass `p + 1`.
-     - If all bound keys match desired state and no new target keys mounted, break early!
-3. **Post-Convergence Audit (Pre-Submit):**
-   - Scan `scope` for any `required && empty` or `aria_invalid` controls not in `target` and return them explicitly under `missing_required` and `validation_errors`.
-   - **Never auto-clicks Submit.**
+- **Matching:** role and whole label, ignoring case and spaces. Matches are counted in the raw layout, including what is scrolled out of view. Zero or several matches stop the batch and return up to 8 possible targets, the closest first. `under` names the last heading before the control, or the next one if the control comes before the title of its own card. Rows that a long list has not drawn yet cannot be counted.
+- **Rows:** `row` gives column header and whole cell text, so `INV-10` never matches `INV-100`. Case counts in the cell text. An empty cell is `""`, and a column without a header is `"1"`, `"2"` and so on. `{}` is a control outside table rows. Exactly one row of the table must fit, also if the other fitting row has no such control.
+- **Before acting:** scroll to the control, find it again, then focus it or move the mouse to it. Act only if the click or the keys go to that control and the control, its cells and its heading still say the same. Otherwise find it again, for up to 0.6 s. A click reads the texts once more while the mouse is down, and if they changed, lets go outside the page. If the page took the control out by then, Chrome sends no click, and the step stops and says so. All of it is one engine request. When these were separate requests, a table that redrew in between made the spike write to the wrong record (§8.1).
+- **After acting:** `fill`, `select` and `check` read the control and stop if it does not hold what was asked. `select` and `check` give the page half a second for that. A field may add signs, a unit or zeros in front, but `1250` is not `12.50`. In doubt the op stops.
+- **What is left:** a short gap between the last read and the key or the release of the mouse. In the redraw test of §8.1 no write went to the wrong record in 900 runs with one tab at a time, and 17 in 1,800 with six tabs at once. A page that already acts when the mouse goes down does so before the second read.
+- **Approvals:** an approval names the whole row and heading, and all of that is read again before the op. If other cells of the row keep changing, use `id`. A step that is refused before it acts does not use the approval up.
+- **Schema:** `page_act` declares every op and field.
 
-#### Deliberate v1 Cut
-- **No route-keyed topological dependency cache in v1.** Caching unconditional `reveals`/`resets` edges per URL breaks on SPAs hosting multiple modals per route and on value-dependent branches (`US → State` vs `DE → VAT ID`), while 2–3 local CDP passes take <250 ms next to a single LLM turn.
+### 4.2 `run`
 
----
+| Call | Effect |
+| :--- | :--- |
+| `run(save, from, to, params)` | Writes `.swe/flows/NAME.json` from the tab's recent actions and returns the numbered steps with their `commit` marks |
+| `run(name, args)` | Replays. Returns `done`, or a stop |
+| `run(run_id, from, patch?)` | Continues a stopped run on the same tab |
 
-### 4.2 `crates/flow-runtime` — Zero-Config Capture, `swe.lock.json`, & Paused-Tab Coroutine (`yield` / `resume`)
-
-#### Zero-Config Capture Pipeline (No Hand-Authored YAML Wall)
-1. Agent (or developer via `/takeover`) runs a normal exploratory session with `flow_capture_start(tab_id, skill_id, sample_args)` (or `swe mcp --auto-capture`).
-2. `TabManager` passively appends every successful `page_navigate`, `page_act`, `page_converge`, and `page_scroll` alongside its pre/post `SemanticFrame` landmark hash, semantic target descriptor `(role, normalized_label, section_path, occurrence_idx)`, and `NetworkActivitySummary`.
-3. Calling `flow_capture_freeze(tab_id, skill_id)` deterministically compiles the recorded trace into a **human-readable, git-diffable `swe.lock.json`** (zero LLM calls):
-   - Lifts observed `sample_args` occurrences into `{{arg}}` parameter slots across URLs (`url_template`), `fill`/`select` values, and dynamic row predicates (`row_match: { contains: "{{invoice_id}}" }`).
-   - Collapses adjacent single-screen form edits into an ordered `Converge` step (preserving dependency order observed during capture).
-   - Records observed read-only XHR/GraphQL patterns as `baseline_read_endpoints`.
-   - Attaches a mandatory `pre_commit_readback` guard automatically before any step classified by `SafetyPolicy` (or final submit click) so a drifted or laggy search table can never click `"Refund"` on the wrong entity!
-   - Optionally registers the frozen skill dynamically in `McpServer` (`tools/list`) when listed under `.swe/locks/*.lock.json` (opt-in `--expose-locks` flag so `tools/list` never bloats by default).
-
-#### `swe.lock.json` Schema (v1, Bounded & Non-Turing-Complete)
+A stop looks like this:
 
 ```json
-{
-  "schema_version": 1,
-  "skill_id": "stripe_issue_partial_refund",
-  "allowed_domains": ["dashboard.stripe.com"],
-  "baseline_read_endpoints": ["POST /v1/graphql#ChargeDetails"],
-  "params": {
-    "charge_id": { "type": "string", "required": true },
-    "amount_cents": { "type": "number", "required": true },
-    "reason": { "type": "string", "default": "requested_by_customer" }
-  },
-  "steps": [
-    {
-      "pc": 0,
-      "op": "navigate_template",
-      "url_template": "https://dashboard.stripe.com/payments/{{charge_id}}",
-      "expect_landmark": { "url_prefix": "https://dashboard.stripe.com/payments/", "heading_contains": "Payment" }
-    },
-    {
-      "pc": 1,
-      "op": "guarded_click",
-      "target": { "role": "button", "label": "Refund", "section": "region main" },
-      "expect_change": { "modal_opened": true }
-    },
-    {
-      "pc": 2,
-      "op": "converge",
-      "scope": "region dialog \"Refund payment\"",
-      "target": {
-        "amount": "{{amount_cents}}",
-        "reason": "{{reason}}"
-      },
-      "field_hints": {}
-    },
-    {
-      "pc": 3,
-      "op": "commit_click",
-      "target": { "role": "button", "label": "Refund", "section": "region dialog \"Refund payment\"" },
-      "pre_commit_readback": [
-        { "section": "region dialog \"Refund payment\"", "contains": "{{charge_id}}" }
-      ],
-      "require_approval": true
-    }
-  ]
-}
+{ "stopped_at": 4, "of": 6, "run_id": "r_1", "step_state": "not_sent",
+  "reason": "no button \"Submit\"", "candidates": ["Send for approval"], "done": [1, 2, 3] }
 ```
 
-Supported bounded ops (statically verified by Rust before execution — zero arbitrary JS, guaranteed termination):
-- `navigate_template` (checked against `allowed_domains` + dynamic CDP redirect jail)
-- `warp` *(wired in Slice 2)*
-- `guarded_click` / `guarded_row_click` (semantic `role + label + section` or parameterized row predicate `contains: "{{id}}"`, verified unobstructed via `extractor::check_target_occlusion`)
-- `converge` (delegates to `crates/reconciler`, supporting both literals and Slice 3 `$h` handles)
-- `repeat_bounded` (`max_iters <= 50`, cycle-checked by `SWE1` structural hash + cursor/page progress check — stops immediately on no-op or duplicate page)
-- `extract` (pulls structured fields or Slice 3 `$row` handles from matching region/table)
-- `commit_click` (requires `pre_commit_readback` verification + `SafetyPolicy` approval gate if configured)
+**Saving**
+- Every typed value becomes a parameter. Password, one-time-code and card fields are never stored and are marked `secret`.
+- Every click is a `commit` unless it is a link, tab or menu item, or the file says `repeatable: true`.
+- A `commit` with no visible result cannot be saved, and two parameters may not share a value, because the file could not tell them apart.
+- `expect` is text still on the page once it stops changing. The first new text can be a progress label such as "Submitting".
+- A step may be marked `optional` (dismiss a banner if there is one) and may set its own wait. Without these, half of the spike's repairs could not be saved.
+- Password fields are recognised by their type as well as their label.
+- A takeover inside the saved range becomes an explicit `handoff` step.
+- The origin and path prefix stay literal, so `/test/` can never become a parameter.
 
-#### Paused-Tab Coroutine: `yield` → `resume(detour | harden)`
+**Running**
+- `step_state` is `not_sent` or `sent_unconfirmed`. It is `not_sent` only when nothing was dispatched to the page.
+- Each step waits for its own `expect`, which must equal a whole piece of page text. In the spike, looking for the words "Verification" anywhere was satisfied by a button "Go to verification".
+- Every stop lists the visible controls. A banner can hide the next page's heading, so a click that worked looks unconfirmed.
+- For a `commit` step, `expect` must be false before the click; otherwise an old "Submitted" message would confirm a click that did nothing.
+- `sent_unconfirmed` is written to disk just before a `commit` is sent, so a crash cannot lead to a second send.
+- Before a `commit`, every field filled since the last one is read again, because a page can reset a field after it was filled.
+- `pre_commit_readback` lists values that must be visible as whole words before a `commit` step. It includes the amount as typed, not only the record id. Units are never converted.
 
-When `flow_run(tab_id, lock_path, args)` runs locally in Rust:
-- **Happy Path:** Executes every step natively over CDP with **0 LLM tokens** and returns `{ status: "completed", completed_steps, extracted, diff_shorthand }`.
-- **Interrupt Path (Live Tab Suspended In Place):**
-  - On any guard failure, `converge` abstention, unexpected modal/cookie banner, MFA/CAPTCHA screen, or domain-jail alert, `flow-runtime` **halts atomically before the failing step**, keeps the live authenticated tab parked in `TabSession` bound to a single-use `trap_id` (default idle TTL: `300s`, configurable), and returns a **~60-token typed interrupt**:
+**Continuing**
+- `last_run` on the tab holds `run_id`, file hash, args hash, document id, next step and `step_state`. A mismatch in any of the first four refuses the call with the reason.
+- `not_sent`: run the step, with the patch if given.
+- `sent_unconfirmed`: check `expect` first. If it now holds, the step is done and the run moves on. If it does not and the step is a `commit`, refuse to send it again; only a human handoff can clear it.
+- Only one caller can continue a run at a time.
+- `from` may skip a step only when that step's `expect` holds now and did not hold when the run stopped.
+- For a banner, dismiss it with `page_act`, then continue without a patch.
+- A patch may change only `target` and `expect`, and is written to the file only after the patched step's `expect` is seen. Values copied from the stop keep their `{{name}}`.
 
-```json
-{
-  "status": "yielded",
-  "trap_id": "trp_8f3a2c",
-  "tab_id": "t_01",
-  "skill_id": "stripe_issue_partial_refund",
-  "pc": 1,
-  "interrupt": "unexpected_state",
-  "reason": "modal opened: \"What's new in Billing\" occluding button \"Refund\"",
-  "diff_shorthand": "@diff v4->v5 [settled 14ms]\n+ region dialog modal \"What's new in Billing\" { #21 btn \"Dismiss\" }\n! occluded: main (behind dialog)",
-  "takeover_url": null
-}
-```
+**Losing the tab**
+- A closed, hibernated or crashed tab, or a client restart, returns `tab_lost` with the completed steps. A restart from step 1 is refused if any `commit` was sent, including one whose result was never seen.
+- Idle stopped tabs close after 15 minutes.
+- Serverless or multi-worker setups are unsupported unless every worker reaches the same daemon.
 
-The three closed interrupt variants:
-1. **`AmbiguousTarget`**: Multiple controls match `(role, label)` or `converge` abstained on a key; includes the candidate `#id` handles + semantic paths.
-2. **`UnexpectedState`**: Landmark missing, modal/banner occluding target, pre-commit readback mismatch, or unexpected auto-save write.
-3. **`HumanTakeover`**: Login/2FA/CAPTCHA detected or `SafetyPolicy::RequireApproval` triggered; automatically arms `/takeover/{token}` and returns `takeover_url` (or `approval_token`).
+### 4.3 Tools and Approval
 
-**Resuming Without Poisoning `swe.lock.json`:**
-Calling `flow_resume(trap_id, mode, ...)` supports two explicit modes:
-- **`mode: "detour"` (Transient — Never Touches Lockfile):** Executes one-off `ops` (e.g., `[{"op":"click","id":21}]` to dismiss a promo/cookie banner, or waits for `/takeover` handback), verifies the occlusion cleared, and **retries step `pc` identically** using the untouched `swe.lock.json`.
-- **`mode: "harden"` (Permanent Structural Drift Hot-Patch):** Applies a typed structural patch (`rebind_target`, `add_field_hint`, `update_url_template`, or `allow_baseline_read`), executes step `pc` live to verify it succeeds, and **atomically rewrites only that step in `swe.lock.json`** (returning a unified JSON diff for Git review) before continuing execution through `pc + 1..end` at zero tokens!
+- **Default tools:** `tab_open`, `page_snapshot`, `page_act`, `run`, `takeover_start`, `tab_close`. The rest need `--tools all`.
+- `policy_approve` and `policy_configure` leave MCP. Policy loads from a file at startup, and the takeover page gets approve and deny buttons that show the exact action.
+- Payment and deletion gates must also cover `click_at` and Enter, which skip them today.
+- This prevents mistakes. It does not stop an agent that has a shell.
+
+### 4.4 After Slice 1: `fill_form`
+
+`converge` becomes a `fill_form` op inside `page_act`, in weeks 3–4. It keeps exact binding, format-tolerant readback, refusal on ambiguity, and never submitting. It drops the fuzzy match and the autosave stop. It never fills cross-origin payment frames; it returns `blocked_frame` and offers takeover.
 
 ---
 
-## 5. Slice 2 (Week 3): `crates/atlas` — Pure-Rust `.sweatlas` & `warp`
+## 5. URL Templates
 
-Once Slice 1 passes its kill-criteria, Slice 2 adds lateral SPA navigation memory with **zero ML runtime dependencies** (pure-Rust BM25 + frecency; no 22 MB ONNX weights hurting binary size or Docker images).
-
-### Data Model (`.sweatlas.json` — Per-Origin, Git-Committable)
-- **Strict Tenant / Mode Prefix Pinning:** Origins configure or detect mode/environment prefixes (e.g., `/test/` vs `/` on Stripe, `/sandbox/` vs `/prod/`) so `warp` **never** silently jumps across live/test or tenant boundaries.
-- **Safe URL Parameterization (Avoiding Slug Collisions):** Passive URL templating ONLY parameterizes segments that match high-entropy ID shapes (UUIDs, numeric IDs, prefixed Stripe/Jira tokens like `cus_*`, `ch_*`, `PROJ-123`) OR segments explicitly observed varying across ≥2 distinct values in the same structural landmark position—preventing `/{owner}/{repo}` from colliding with static routes like `/settings/profile`.
-- **Nodes:** `{ route_id, url_template, required_params, mode_prefix, landmark_title, landmark_headings, visible_region_labels, frecency_score, last_verified_ms }`.
-- **Read-Only 1-Hop Edges:** Only edges triggered by `Link`, `Tab`, `MenuItem`, or `Nav` buttons whose `NetworkActivitySummary` contained zero non-baseline write requests (covering non-URL modal drawers and settings tabs one click past a URL anchor).
-
-### Seeding & Execution (`page_warp` / `POST /tabs/{id}/warp`)
-- **60-Second Cold-Start Seeding (Solves Day-1 Empty Atlas):** In addition to passive browsing accumulation, `atlas_seed(tab_id)` harvests all visible `<nav>` / sidebar `<a href>` links zero-click on the current authenticated page, and any `/takeover/{token}` human walkthrough automatically populates `.sweatlas` with zero LLM cost.
-- **Query & Margin-Gated Abstention:** `warp(tab_id, intent, params?)` runs pure-Rust BM25 over `(route_id, url_template, landmark_title, landmark_headings, visible_region_labels)` weighted by frecency:
-  - If top-1 score clears the confidence margin over top-2 AND all `required_params` are bound (explicitly or extracted from the active tab's URL under matching `mode_prefix`): executes the `{id}` URL jump (+ optional 1-hop read-only click), verifies destination landmarks, and returns the settled frame.
-  - On ambiguous margin or missing param: **abstains cleanly**, returning the top-3 candidate routes (~80 tokens) so the calling LLM picks in one turn.
-  - On drifted landmark (~50-token diff): returns the diff and triggers single-hop healing without mutating any form.
+Saved flows may use a parameter in a URL path segment or query value, for example `/invoices/{{invoice}}`. Nothing else from the atlas design is kept (§7).
 
 ---
 
-## 6. Slice 3 (Week 4): `crates/handle-vault` — Opaque RAM Handles & Echo Redaction
+## 6. Secret Parameters
 
-Slice 3 plugs directly into `crates/reconciler` and `crates/flow-runtime` to serve **sandboxed no-codegen MCP agents** and **cross-portal data transfers** where raw customer rows or credentials should not traverse LLM prompts or suffer digit transposition.
-
-### Design & Security Boundaries (Honest Positioning)
-- **Explicit Scope:** Defense-in-depth PII minimization and zero-transcription-error cross-tab actuation—**NOT** a legal replacement for HIPAA BAAs, ZDR endpoints, or VPC isolation.
-- **Handle Minting (`handle_capture`):**
-  - Mints RAM-only typed handles (`$h_<id>` for scalars, `$row_<id>.<col>` for paginated table rows or local JSON profiles) tagged with immutable provenance `(source_origin, data_class, allow_egress_origins)`.
-  - Returns **only** column names, inferred shape masks (`"***@***.***"`, `"####-##-##"`), and row count (~40 tokens) to the LLM.
-- **Deterministic Formatters & Composable Execution:**
-  - `converge` and `swe.lock.json` accept `"$h_12"` or `"$row.dob | date:MM/DD/YYYY"` directly alongside literal strings; Rust dereferences handles strictly inside `backend.execute(EngineCommand::Fill/Select)` after checking `allow_egress_origins` against both tab origin and enclosing `frame_origin`.
-  - Bulk cross-portal loops (`repeat_bounded` over `$rows`) support deterministic `where`-clause row partitioning (for conditional form variants) and enforce a **mandatory 1-row canary** with post-submit readback assertion before streaming rows `2..N`, writing per-row JSONL receipts and redacted `{row_idx, pc, settled_diff}` dead-letters on traps.
-- **Bidirectional Exact-Value Echo Redaction & `surgical_peek` Tainting:**
-  - Any tab that received a vaulted handle registers every dereferenced value AND its generated formatter derivatives (e.g., `4155551234`, `(415) 555-1234`, `415-555-1234`) into a tab-scoped `RedactionSet`.
-  - Before emitting any subsequent `SemanticFrame`, `SemanticDiff`, or `shorthand` string on that tab, Rust scrubs exact matches of `RedactionSet` back to `{{$h_<id>}}`.
-  - `surgical_peek` rejects or masks any PNG crop whose bounding box intersects a tainted input/node unless the caller explicitly sets `allow_tainted_peek: true`.
-  - **Known Residual Limitation (Documented Upfront):** Server-originated PII that was *never* captured into a handle (e.g., pre-existing medical notes or account balances rendered by Portal B) is not in `RedactionSet` and is not scrubbed by best-effort regexes.
+- `secret` parameters are read from the environment by name. The value is never returned to the agent or written to a flow file.
+- Exact echoes of values with 6 or more characters are masked in page output. Shorter values are not masked, because replacing "CA" or "1" corrupts unrelated text.
+- **Limit:** masking does nothing for personal data the server sends that was never a secret parameter, and it misses partial echoes such as "ending 4567".
+- The full vault is deferred until 3 named users bring a real cross-portal transfer.
 
 ---
 
@@ -375,51 +208,90 @@ Slice 3 plugs directly into `crates/reconciler` and `crates/flow-runtime` to ser
 
 | Cut Candidate | Why It Is Explicitly Excluded From v0.2 |
 | :--- | :--- |
-| **Active cookie-cloned shadow probing (`swe-tomograph` active half)** | Cloning live authenticated SPAs into shadow contexts breaks on modal-only forms and POST GraphQL/RPC reads; zero-click `DOMSnapshot`/AX extraction inside `converge` captures static constraints at zero risk. |
+| **Active cookie-cloned shadow probing (`swe-tomograph` active half)** | Cloning live authenticated SPAs into shadow contexts breaks on modal-only forms and POST GraphQL/RPC reads; zero-click `DOMSnapshot`/AX extraction reads static constraints without touching the page. |
 | **Zero-Chrome JS-less `.swetwin` / `swe-sim` / `swe-distill`** | Real React/Vue/Next.js widgets (`fill`/`select`/`check`/comboboxes) do not commute without JS execution; cutting Chrome saves ~1–2s against 30–60s LLM latency while causing off-policy false failures. `swe`'s warm Docker Chromium + HAR/staging fixtures remain the sound CI path. |
 | **Vanilla `reqwest` HTTP pagination JIT** | `unbrowse-ai/unbrowse` already ships local Rust + Chrome-shaped BoringSSL API capture/replay; vanilla `reqwest` trips WAF JA3/JA4 checks and cannot teleport a frozen Chromium cursor tab mid-loop. |
-| **SIMT 50-tab live stall clustering (`swe-simt`)** | 50 concurrent authenticated tabs on one origin hit 429/WAF bans, over-merged diff hashes risk destructive broadcasts, and Slice 3's **1-row canary + durable `harden=true` lockfile** strictly dominates parking 50 crashed tabs. |
+| **SIMT 50-tab live stall clustering (`swe-simt`)** | 50 concurrent authenticated tabs on one origin hit 429/WAF bans, over-merged diff hashes risk destructive broadcasts, and fixing the saved flow once covers every later run. |
 | **Embedded SQLite `$t1` table silo (`swe-pipe` SQLite variant)** | Trapping scraped tables inside the browser daemon blocks joining against REST APIs/Postgres/CSV; `context-mode` / local CSV/JSONL export strictly beat a siloed query engine. |
-| **Day-100 standalone YAML linter / IDE LSP (`swe-check`, `swe-lsp`)** | Cold-start trap on an unowned format; Playwright's `toMatchAriaSnapshot` + `click({ trial: true })` already covers Page-1 static assertions, while `swe-yield` catches drift live at execution time. |
+| **Day-100 standalone YAML linter / IDE LSP (`swe-check`, `swe-lsp`)** | Cold-start trap on an unowned format; Playwright's `toMatchAriaSnapshot` + `click({ trial: true })` already covers Page-1 static assertions, while `run` reports drift at execution time. |
 | **`if`/`then` MCP tool `inputSchema` synthesis (`swe-mold`)** | Rejected with HTTP 400 by OpenAI and ignored by Gemini tool-calling APIs. |
+| **`crates/atlas`, `page_warp`, `atlas_seed`** | URL templates and per-site route memory already ship in `unbrowse` and `faster-browser-agent`. The "varies across ≥2 values" rule turns `/settings/profile` and `/settings/billing` into `/settings/{x}`, and account or tenant may live in a cookie that prefix pinning cannot see. Revive only if ≥30% of steps in 50 real recordings are navigation a template would skip. |
+| **`crates/handle-vault`, `handle_capture`, `$row` loops** | Deferred, see §6. |
+| **`crates/reconciler`, `crates/flow-runtime` as crates** | The work fits in `action-policy` and `daemon`. |
+| **`trap_id` registry, `detour` and `harden` modes** | Replaced by one `last_run` record per tab and an optional `patch` (§4.2). |
+| **`repeat_bounded`, `--expose-locks`, `--auto-capture`** | Loops belong in the caller. Changing `tools/list` mid-session confuses clients. Saving after the fact needs no capture mode. |
+| **0.85/0.20 fuzzy label match** | A near match is a wrong match on a page with two similar buttons. Exactly one match, or stop. |
+| **`halt_on_autosave: true` by default** | Stopping on any unlisted `POST` conflicts with constraint 3. Report the request instead. |
 
 ---
 
-## 8. Phased Delivery Plan & Empirical Kill-Criteria
+## 8. Gates and Plan
 
-Each slice is gated by a concrete empirical benchmark **before** moving to the next slice. If a gate fails, we reshape or cut rather than accumulating speculative code.
+### 8.1 Spike (48 hours, before any Rust)
 
-### Slice 1 — Core Wedge (`reconciler` + `flow-runtime`, Target: Weeks 1–2)
-- **Deliverables:**
-  1. Additive constraint/combobox fields in `semantic-ir`, `backend-trait`, `backend-chromium/src/snapshot.rs` + observational `NetworkActivitySummary` + dynamic document-redirect domain jail.
-  2. `crates/reconciler` (`page_converge` + `/tabs/{id}/converge`) with 3-pass fixed-point loop, format-tolerant readback, interactive ARIA comboboxes, abstain-on-ambiguity, and passive auto-save halt.
-  3. `crates/flow-runtime` (`flow_capture_start`, `flow_capture_freeze`, `flow_run`, `flow_resume` + REST equivalents) with `swe.lock.json` v1, paused-tab `TrapRegistry`, `detour` vs `harden` resume, and `/takeover/{token}` integration.
-  4. Four new deterministic real-JS eval apps in `evals/apps/`:
-     - `conditional_billing.html` (country → state reset + plan → tax-ID reveal + formatted currency/phone readback + ARIA combobox)
-     - `modal_drift.html` (random promo banner occlusion + renamed CTA button + dynamic row table for `detour` vs `harden` testing)
-     - `autosave_settings.html` (inline PATCH auto-save vs. baseline GraphQL POST read hydration)
-     - `paginated_records.html` (bounded `repeat_bounded` loop with cycle detection & duplicate-row guard)
-- **Go / No-Go Gate (Must Pass Before Slice 2):**
-  - **Gate 1A (`converge`):** Across 10–15 real-world conditional SaaS billing/filter forms + `conditional_billing.html`, `converge` resolves **≥60%** of target fields in 1 call with **0 silent mis-fills** and **0 false clobber-retry loops**. *(If abstention exceeds 40% due to custom non-ARIA widgets, demote `converge` to explicit-hint batch mode and focus Slice 1 strictly on `swe.lock.json` + `yield`/`resume`.)*
-  - **Gate 1B (`yield`/`resume`):** Across 20 repeat runs on 3 real live portals (plus injected banner and renamed-button drift), locked flows achieve **≥60% zero-token full completion**, **100% clean `detour` recovery** without lockfile corruption, and **100% zero-token Run N+1** after `harden=true`. *(If live SaaS noise triggers interrupts on >40% of runs despite parameterized row locators and detours, tighten landmark/row matching before shipping.)*
+Python over the existing HTTP daemon. Code: [`evals/resume_spike/`](../evals/resume_spike/).
 
-### Slice 2 — Navigation Memory (`atlas`, Target: Week 3)
-- **Deliverables:** `crates/atlas`, `.sweatlas.json`, `page_warp`, `atlas_seed` (`<nav>` + `/takeover` seeding), strict `mode_prefix` pinning, `warp` opcode inside `swe.lock.json`.
-- **Go / No-Go Gate:** Across 5 real authenticated dashboards, ≥80% top-1 or top-3 recall with **0 cross-environment (`/test/` vs live) or slug-collision misjumps**.
+- **Cases:** 4 local flows × 6 page changes (renamed button, banner, reordered rows, 3 s delay, duplicate label below the fold, click sent but result slow), 3 runs each.
+- **Live:** 3 logged-in portals, 10 unchanged runs each.
+- **Left out:** `confirm()` and whole-cell rows, which need Rust.
+- **Compared with:** `agent-browser batch --bail`, Playwright MCP and relaywright, on the same model.
 
-### Slice 3 — Blind Data Plane (`handle-vault`, Target: Week 4)
-- **Deliverables:** `crates/handle-vault`, `handle_capture`, formatter pipeline, `allow_egress_origins` enforcement, 1-row canary loop in `flow-runtime`, `RedactionSet` echo scrubbing on `SemanticFrame`/`SemanticDiff`/`shorthand`, and `surgical_peek` bounding-box tainting.
-- **Go / No-Go Gate:** On `cross_tab_invoice.html` + 2 real multi-step portal transfers, 0 raw vaulted bytes or format derivatives appear in returned `SWE1` frames/diffs or untainted peeks, and 1-row canary catches schema mismatches before row 2 executes.
+| Measure | Pass | If it fails |
+| :--- | :--- | :--- |
+| Wrong clicks, wrong values, repeated side effects | 0 | Stop and redesign |
+| Changed-page cases finished with ≤2 agent calls after the stop | ≥20 of 24 | Fix matching and rerun once |
+| Unchanged live runs with no model calls | ≥27 of 30 | Do not build `run` |
+| Model output tokens per repair vs `batch --bail` | ≤50% | Ship label-addressed `page_act` only |
+| Next 5 replays after a fix | 5 of 5 | Do not save patches |
+| Cases finished vs relaywright | ≥4 more, or fewer repeats | Contribute there instead |
+
+Zero errors in 24 distinct cases bounds the error rate at about 12%. It is a stop signal, not proof.
+
+**Result, 2026-12-21** ([details](../evals/resume_spike/README.md)):
+
+| Measure | Result | |
+| :--- | :--- | :--- |
+| Wrong clicks, wrong values, repeated side effects | 0 in the 24 cases. When a table redrew within 150 ms of typing, the first write went to the wrong record in 22 of 200 runs | Fail |
+| Changed-page cases finished with ≤2 agent calls | 24 of 24, of which 8 never stopped | Pass |
+| Unchanged live runs | Not run | Open |
+| Model output tokens per repair | 69% of `batch --bail` (95% range 45–95%, 10 cases) | Fail |
+| Next 5 replays after a fix | Renamed and duplicate buttons 8 of 8 cases; banner and slow result 0 of 8 | Fail |
+| Cases finished vs relaywright | Not run | Open |
+
+- The same redraw makes agent-browser (31 of 200) and Playwright (54 of 200) write to the wrong record too.
+- With Playwright, the same model finished all 16 stopped tasks with no wrong write, and every file it repaired then ran without help. `run` finished 16 as well, but only 8 of its files did.
+- By the table above, what remains is label-addressed `page_act` (§4.1) with find, check and click in one engine request. It is built. On 2026-12-22, with six tabs at once as in the runs above, its first write went to the wrong record in 17 of 1,800 runs (0.9%), and 48 stopped without a write. With one tab at a time: 0 of 900, and 1 stopped.
+
+### 8.2 Slice 1 (14 days solo)
+
+Written before the spike. Days 6–7 are done, and the exact `select` of days 3–5. Days 8–10 (`run`) do not start on its result.
+
+| Days | Work |
+| :--- | :--- |
+| 1–2 | Finish the release and publish to npm |
+| 3–5 | §3.1 fixes |
+| 6–7 | §4.1 label ops, row rule, typed schema |
+| 8–10 | §4.2 `run` |
+| 11 | §4.3 approval out of MCP, approve button |
+| 12 | Port the spike's cases into `evals/`, demo page |
+| 13–14 | Unassigned |
+
+**Gate:** on 3 logged-in portals over 5 separate days, 0 repeated side effects, 0 wrong targets, and ≥85% of unchanged runs finish without a model.
+
+### 8.3 `fill_form` (weeks 3–4)
+
+**Gate:** 0 wrong values and ≥85% of native controls set correctly across 12 real forms. Otherwise drop it.
+
+### 8.4 Demand
+
+5 outside developers bring their own task. If fewer than 2 rerun it unprompted a week later, stop investing in flows.
 
 ---
 
-## 9. Open Risks & Pressure Points (For Adversarial Review)
+## 9. Open Risks
 
-The following six unresolved tensions are intentionally surfaced here for critical review prior to writing Slice 1 code:
-
-1. **The "30-Line Script" Substitution Threat:** When a developer uses Claude Code or Cursor over MCP, why will they freeze a `swe.lock.json` coroutine instead of asking Claude Code to explore once via `swe` and write a plain 30-line Python/Playwright script with real conditionals, error handling, and git review? Where specifically does `swe.lock.json` + paused-tab `yield`/`resume` decisively win—and where does it lose?
-2. **Real-World `converge` Widget Ceiling:** Modern SaaS billing and ERP forms heavily use React-Select, Radix/MUI portaled comboboxes, Stripe cross-origin payment iframes, masked date inputs, and custom `div` toggle groups. Will strict abstain-on-ambiguity keep `converge` useful (>60% field convergence), or will it abstain so often that agents fall back to turn-by-turn clicks?
-3. **MCP Tool-Surface Discipline & Ruff/uv Entry Ergonomics:** `swe mcp` already exposes 15 tools; adding `page_converge`, `flow_capture_start`, `flow_capture_freeze`, `flow_run`, `flow_resume`, `page_warp`, `atlas_seed`, and `handle_capture` pushes it to ~23 tools (plus optional auto-exposed locked skills). Can this surface be collapsed further without sacrificing clarity, so a new user gets an immediate 60-second "aha" moment?
-4. **Live-Tab Statefulness vs. Stateless MCP Clients:** `flow_resume(trap_id, ...)` assumes the live tab stays parked in `TabManager` across turns. How should it degrade under serverless/multi-worker deployments, client restarts, session timeouts, or an LLM calling `page_act` manually on a yielded tab instead of `flow_resume`?
-5. **Dynamic Row & Entity Drift in `swe.lock.json`:** Lifting Run 1's trace into `guarded_row_click` (`contains: "{{invoice_id}}"`) and `pre_commit_readback` must handle asynchronous search debouncing, sorted/paginated tables where row 1 changes, and partial matches (`INV-10` matching `INV-100`). Is exact substring + word-boundary matching enough, or is there a cleaner structural predicate?
-6. **Slice Ordering & Scope Creep:** Is building both `reconciler` (`converge`) AND `flow-runtime` (`swe.lock.json` + `yield`/`resume`) together in Slice 1 still too much surface for a 2-week solo milestone—or are they genuinely load-bearing for each other?
+1. **The 30-line script.** `run` loses to a script for sites with an API (including Stripe refunds), CI on your own app, branching on row data, bulk exports, and one-offs. It should win when an earlier step cannot be repeated, when approval or MFA interrupts, or when several agents share a fix.
+2. **Copying.** agent-browser changes its flow code weekly, and an open pull request there adds automatic recording. Adding resume looks like a few hundred lines for them (estimate).
+3. **Custom widgets.** Until §3.1 lands, flows through Radix, MUI, AntD or react-select popups cannot be recorded.
+4. **Repeated labels.** `under` depends on headings. Pages without them will stop more often.
+5. **Not tested yet:** logged-in portals, real payment frames, and approvals by a person on the takeover page.

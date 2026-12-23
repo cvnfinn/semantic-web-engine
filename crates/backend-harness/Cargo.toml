@@ -20,3 +20,4 @@ extractor.workspace = true
 shorthand.workspace = true
 diff-engine.workspace = true
 action-policy.workspace = true
+serde_json.workspace = true

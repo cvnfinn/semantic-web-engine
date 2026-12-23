@@ -206,6 +206,16 @@ impl CdpConnection {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, BackendError> {
+        self.start(session_id, method, params)?.wait(timeout)
+    }
+
+    /// Sends a command without waiting for its reply, so that several can be under way at once.
+    pub fn start(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<PendingReply, BackendError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut obj = serde_json::Map::new();
         obj.insert("id".into(), json!(id));
@@ -224,17 +234,22 @@ impl CdpConnection {
                 reply: reply_tx,
             })
             .map_err(|_| BackendError::Unavailable("CDP connection closed".into()))?;
+        Ok(PendingReply {
+            method: method.to_string(),
+            reply: reply_rx,
+        })
+    }
 
-        match reply_rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(std_mpsc::RecvTimeoutError::Timeout) => Err(BackendError::Unavailable(format!(
-                "CDP command `{method}` timed out after {}ms",
-                timeout.as_millis()
-            ))),
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Unavailable(
-                format!("CDP connection dropped while waiting for `{method}`"),
-            )),
-        }
+    /// The id that commands changing a node need instead of its backend id.
+    pub fn node_id(&self, session_id: &str, backend_node_id: i64) -> Result<i64, BackendError> {
+        let ask = |method: &str, params: Value| {
+            self.send(Some(session_id), method, params, Duration::from_secs(3))
+        };
+        // Without it, Chrome does not know any such id yet.
+        let _ = ask("DOM.getDocument", json!({ "depth": 0 }));
+        let nodes = json!({ "backendNodeIds": [backend_node_id] });
+        let pushed = ask("DOM.pushNodesByBackendIdsToFrontend", nodes)?;
+        Ok(pushed["nodeIds"][0].as_i64().unwrap_or(0))
     }
 
     pub fn send_fire_and_forget(
@@ -256,6 +271,27 @@ impl CdpConnection {
                 payload: Value::Object(obj).to_string(),
             })
             .map_err(|_| BackendError::Unavailable("CDP connection closed".into()))
+    }
+}
+
+pub struct PendingReply {
+    method: String,
+    reply: std_mpsc::Receiver<Result<Value, BackendError>>,
+}
+
+impl PendingReply {
+    pub fn wait(self, timeout: Duration) -> Result<Value, BackendError> {
+        let method = self.method;
+        match self.reply.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(std_mpsc::RecvTimeoutError::Timeout) => Err(BackendError::Unavailable(format!(
+                "CDP command `{method}` timed out after {}ms",
+                timeout.as_millis()
+            ))),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Unavailable(
+                format!("CDP connection dropped while waiting for `{method}`"),
+            )),
+        }
     }
 }
 
@@ -338,7 +374,7 @@ async fn cdp_io_loop(
                     Message::Close(_) => break,
                     _ => continue,
                 };
-                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                let Ok(mut val) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
 
@@ -354,7 +390,7 @@ async fn cdp_io_loop(
                                 "CDP error {code}: {msg}"
                             ))));
                         } else {
-                            let result = val.get("result").cloned().unwrap_or(Value::Null);
+                            let result = val["result"].take();
                             let _ = tx.send(Ok(result));
                         }
                     }

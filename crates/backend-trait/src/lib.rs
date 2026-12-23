@@ -392,6 +392,11 @@ pub enum EngineCommand {
     Focus {
         target: RawNodeKey,
     },
+    /// Brings an area into view. Its position is relative to `target`.
+    ScrollIntoView {
+        target: RawNodeKey,
+        area: Rect,
+    },
     SetViewport {
         width_px: f32,
         height_px: f32,
@@ -524,6 +529,18 @@ pub trait EngineBackend: Send {
 
     /// Execute an engine-level DOM/input command.
     fn execute(&mut self, cmd: EngineCommand) -> Result<(), BackendError>;
+
+    /// Text and accessible names inside each of `boxes`, read from the page as it is now.
+    fn live_texts(&mut self, boxes: &[RawNodeKey]) -> Result<Vec<String>, BackendError>;
+
+    /// Runs `cmd` if `boxes` still read as `texts` and, for a click, if it would land on its
+    /// target. Checks as late as possible. Returns whether it ran.
+    fn execute_if_same(
+        &mut self,
+        cmd: EngineCommand,
+        boxes: &[RawNodeKey],
+        texts: &[String],
+    ) -> Result<bool, BackendError>;
 
     /// Lazily fetch (if skipped) and rasterize only the cropped bounding box of `target`.
     fn surgical_peek(

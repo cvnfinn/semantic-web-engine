@@ -1,0 +1,3604 @@
+{
+ "summary": {
+  "runs": 84,
+  "flows finished every time, by page change": {
+   "none": "4/4",
+   "rename": "4/4",
+   "banner": "4/4",
+   "reorder": "4/4",
+   "delay": "4/4",
+   "duplicate": "4/4",
+   "slow": "4/4"
+  },
+  "changes that never stopped a run": [
+   "delay",
+   "none",
+   "reorder"
+  ],
+  "flows whose saved file then needs no help (5 replays)": {
+   "rename": "4/4",
+   "banner": "0/4",
+   "duplicate": "4/4",
+   "slow": "0/4"
+  },
+  "wrong writes": 0,
+  "repeated writes": 0,
+  "refusals": {
+   "flow file edited while stopped": true,
+   "wrong step number, or skipping an undone step": true,
+   "resending an unconfirmed commit (4 flows)": true,
+   "resending after a crash": true,
+   "two callers continue the same run": true,
+   "restart after a commit, tab lost": true,
+   "old text confirming a click": true,
+   "wrong value on the review page": true,
+   "record id written into a patched step": true,
+   "secret in files or replies": true
+  }
+ },
+ "runs": [
+  {
+   "flow": "access",
+   "change": "none",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 3.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "reorder",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 3.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "none",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 3.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "reorder",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "delay",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "none",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "delay",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "0",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"File handover\" within 5 s"
+    }
+   ],
+   "seconds": 8.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "no button \"Confirm\""
+    }
+   ],
+   "seconds": 8.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 8,
+     "step_state": "not_sent",
+     "reason": "no button \"Continue\""
+    }
+   ],
+   "seconds": 9.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "0",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Approval route\" within 5 s"
+    }
+   ],
+   "seconds": 9.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Approval route\" within 5 s"
+    }
+   ],
+   "seconds": 11.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Submit\""
+    }
+   ],
+   "seconds": 13.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s"
+    }
+   ],
+   "seconds": 9.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Confirm\""
+    }
+   ],
+   "seconds": 11.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "no button \"Place order\""
+    }
+   ],
+   "seconds": 8.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "0",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Cost centre\" within 5 s"
+    }
+   ],
+   "seconds": 8.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "reorder",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "delay",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "none",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Place order\""
+    }
+   ],
+   "seconds": 12.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Cost centre\" within 5 s"
+    }
+   ],
+   "seconds": 9.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 8,
+     "step_state": "not_sent",
+     "reason": "no button \"Continue\""
+    }
+   ],
+   "seconds": 6.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "reorder",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "none",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "delay",
+   "tag": "0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "0",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Dependants\" within 5 s"
+    }
+   ],
+   "seconds": 6.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "reorder",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 8,
+     "step_state": "not_sent",
+     "reason": "no button \"Continue\""
+    }
+   ],
+   "seconds": 7.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "none",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "1",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Approval route\" within 5 s"
+    }
+   ],
+   "seconds": 7.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "delay",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Enrolment complete\" within 5 s"
+    }
+   ],
+   "seconds": 10.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "0",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Enrol now\""
+    }
+   ],
+   "seconds": 11.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "reorder",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "delay",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "no button \"Confirm\""
+    }
+   ],
+   "seconds": 7.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "1",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"File handover\" within 5 s"
+    }
+   ],
+   "seconds": 8.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Approval route\" within 5 s"
+    }
+   ],
+   "seconds": 10.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Submit\""
+    }
+   ],
+   "seconds": 11.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "none",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "reorder",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "delay",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "no button \"Place order\""
+    }
+   ],
+   "seconds": 7.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "1",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Cost centre\" within 5 s"
+    }
+   ],
+   "seconds": 7.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "none",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Confirm\""
+    }
+   ],
+   "seconds": 11.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s"
+    }
+   ],
+   "seconds": 10.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "reorder",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "delay",
+   "tag": "1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Place order\""
+    }
+   ],
+   "seconds": 10.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 8,
+     "step_state": "not_sent",
+     "reason": "no button \"Continue\""
+    }
+   ],
+   "seconds": 7.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "none",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "1",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Dependants\" within 5 s"
+    }
+   ],
+   "seconds": 7.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Cost centre\" within 5 s"
+    }
+   ],
+   "seconds": 10.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "reorder",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "none",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Enrolment complete\" within 5 s"
+    }
+   ],
+   "seconds": 9.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 8,
+     "step_state": "not_sent",
+     "reason": "no button \"Continue\""
+    }
+   ],
+   "seconds": 6.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "1",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Enrol now\""
+    }
+   ],
+   "seconds": 10.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "reorder",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "delay",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "2",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Approval route\" within 5 s"
+    }
+   ],
+   "seconds": 7.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "none",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "no button \"Confirm\""
+    }
+   ],
+   "seconds": 6.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "delay",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "2",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"File handover\" within 5 s"
+    }
+   ],
+   "seconds": 6.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "reorder",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Approval route\" within 5 s"
+    }
+   ],
+   "seconds": 10.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Submit\""
+    }
+   ],
+   "seconds": 11.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "none",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "no button \"Place order\""
+    }
+   ],
+   "seconds": 6.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "reorder",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "delay",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "2",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Cost centre\" within 5 s"
+    }
+   ],
+   "seconds": 7.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s"
+    }
+   ],
+   "seconds": 9.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Confirm\""
+    }
+   ],
+   "seconds": 11.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 8,
+     "step_state": "not_sent",
+     "reason": "no button \"Continue\""
+    }
+   ],
+   "seconds": 6.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "delay",
+   "tag": "2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "2",
+   "finished": true,
+   "calls": 2,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Dependants\" within 5 s"
+    }
+   ],
+   "seconds": 6.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Place order\""
+    }
+   ],
+   "seconds": 10.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 6,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Cost centre\" within 5 s"
+    }
+   ],
+   "seconds": 9.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "sent_unconfirmed",
+     "reason": "clicked, but did not see \"Enrolment complete\" within 5 s"
+    }
+   ],
+   "seconds": 9.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "2",
+   "finished": true,
+   "calls": 1,
+   "stops": [
+    {
+     "stopped_at": 11,
+     "step_state": "not_sent",
+     "reason": "2 matches for button \"Enrol now\""
+    }
+   ],
+   "seconds": 10.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  }
+ ],
+ "replays": [
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t22",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"File handover\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Suspend account"
+     },
+     "expect": {
+      "text": "File handover"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t25",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t28",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Save draft"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 3.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "rename",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 3.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 3.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "rename",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t36",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"File handover\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Suspend account"
+     },
+     "expect": {
+      "text": "File handover"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t38",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 8.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t33",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Confirm"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Confirm"
+     },
+     "expect": {
+      "text": "Offboarding confirmed"
+     },
+     "commit": true,
+     "readback": [
+      "{{user}}",
+      "{{scope}}",
+      "{{owner}}",
+      "{{asset}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t40",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t41",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Save draft"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 2.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "rename",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t50",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"File handover\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Suspend account"
+     },
+     "expect": {
+      "text": "File handover"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t51",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t52",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Confirm"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Confirm"
+     },
+     "expect": {
+      "text": "Offboarding confirmed"
+     },
+     "commit": true,
+     "readback": [
+      "{{user}}",
+      "{{scope}}",
+      "{{owner}}",
+      "{{asset}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t55",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Save draft"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t53",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t61",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"File handover\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Suspend account"
+     },
+     "expect": {
+      "text": "File handover"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t63",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t65",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Save draft"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t64",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Confirm"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Confirm"
+     },
+     "expect": {
+      "text": "Offboarding confirmed"
+     },
+     "commit": true,
+     "readback": [
+      "{{user}}",
+      "{{scope}}",
+      "{{owner}}",
+      "{{asset}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t66",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "banner",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t70",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"File handover\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Suspend account"
+     },
+     "expect": {
+      "text": "File handover"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t71",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Reserve stock"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "credit",
+   "change": "banner",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t73",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "duplicate",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.4,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "duplicate",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "rename",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 1.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "credit",
+   "change": "slow",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t74",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Approval route\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Save draft"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Save draft"
+     },
+     "expect": {
+      "text": "Approval route"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t76",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t77",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Confirm"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Confirm"
+     },
+     "expect": {
+      "text": "Offboarding confirmed"
+     },
+     "commit": true,
+     "readback": [
+      "{{user}}",
+      "{{scope}}",
+      "{{owner}}",
+      "{{asset}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t84",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Reserve stock"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "banner",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t92",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "access",
+   "change": "slow",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t94",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Offboarding confirmed\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Confirm"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Confirm"
+     },
+     "expect": {
+      "text": "Offboarding confirmed"
+     },
+     "commit": true,
+     "readback": [
+      "{{user}}",
+      "{{scope}}",
+      "{{owner}}",
+      "{{asset}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t97",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Dependants\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Hold place"
+     },
+     "expect": {
+      "text": "Dependants"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t98",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Reserve stock"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "order",
+   "change": "duplicate",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "after0",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.5,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t107",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Dependants\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Hold place"
+     },
+     "expect": {
+      "text": "Dependants"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t108",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Reserve stock"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "after0",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t109",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Enrolment complete\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Enrol now"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Enrol now"
+     },
+     "expect": {
+      "text": "Enrolment complete"
+     },
+     "commit": true,
+     "readback": [
+      "{{employee}}",
+      "{{plan}}",
+      "{{dependant}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "after1",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.0,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t115",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Dependants\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Hold place"
+     },
+     "expect": {
+      "text": "Dependants"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "order",
+   "change": "slow",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.8,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t116",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Cost centre\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Reserve stock"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Reserve stock"
+     },
+     "expect": {
+      "text": "Cost centre"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "after1",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.6,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t119",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Enrolment complete\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Enrol now"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Enrol now"
+     },
+     "expect": {
+      "text": "Enrolment complete"
+     },
+     "commit": true,
+     "readback": [
+      "{{employee}}",
+      "{{plan}}",
+      "{{dependant}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "after2",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.9,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t126",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Dependants\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Hold place"
+     },
+     "expect": {
+      "text": "Dependants"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "after3",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 4.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "after2",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.2,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t129",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Enrolment complete\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Enrol now"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Enrol now"
+     },
+     "expect": {
+      "text": "Enrolment complete"
+     },
+     "commit": true,
+     "readback": [
+      "{{employee}}",
+      "{{plan}}",
+      "{{dependant}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "banner",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 6,
+    "of": 11,
+    "run_id": "t137",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Dependants\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Dismiss"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Hold place"
+     },
+     "expect": {
+      "text": "Dependants"
+     },
+     "commit": true
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "duplicate",
+   "tag": "after4",
+   "finished": true,
+   "calls": 0,
+   "stops": [],
+   "seconds": 5.1,
+   "wrong": [],
+   "repeated": 0,
+   "left": null
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "after3",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 7.3,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t141",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Enrolment complete\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Enrol now"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Enrol now"
+     },
+     "expect": {
+      "text": "Enrolment complete"
+     },
+     "commit": true,
+     "readback": [
+      "{{employee}}",
+      "{{plan}}",
+      "{{dependant}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  },
+  {
+   "flow": "benefits",
+   "change": "slow",
+   "tag": "after4",
+   "finished": false,
+   "calls": 0,
+   "stops": [],
+   "seconds": 6.7,
+   "wrong": [],
+   "repeated": 0,
+   "left": {
+    "stopped_at": 11,
+    "of": 11,
+    "run_id": "t155",
+    "step_state": "sent_unconfirmed",
+    "reason": "clicked, but did not see \"Enrolment complete\" within 5 s",
+    "candidates": [
+     {
+      "role": "button",
+      "label": "Enrol now"
+     }
+    ],
+    "step": {
+     "op": "click",
+     "target": {
+      "role": "button",
+      "label": "Enrol now"
+     },
+     "expect": {
+      "text": "Enrolment complete"
+     },
+     "commit": true,
+     "readback": [
+      "{{employee}}",
+      "{{plan}}",
+      "{{dependant}}"
+     ]
+    },
+    "done": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   }
+  }
+ ]
+}

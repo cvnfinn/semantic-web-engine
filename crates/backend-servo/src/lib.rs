@@ -119,6 +119,21 @@ impl EngineBackend for ServoBackend {
         ))
     }
 
+    fn live_texts(&mut self, _boxes: &[RawNodeKey]) -> Result<Vec<String>, BackendError> {
+        Err(BackendError::Unavailable(
+            "servo-native layout_2020 bridge not linked".into(),
+        ))
+    }
+
+    fn execute_if_same(
+        &mut self,
+        cmd: EngineCommand,
+        _boxes: &[RawNodeKey],
+        _texts: &[String],
+    ) -> Result<bool, BackendError> {
+        self.execute(cmd).map(|()| true)
+    }
+
     fn execute(&mut self, _cmd: EngineCommand) -> Result<(), BackendError> {
         Err(BackendError::Unavailable(
             "servo-native script thread bridge not linked".into(),

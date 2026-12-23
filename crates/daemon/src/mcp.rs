@@ -1,5 +1,5 @@
 use crate::tab_manager::TabManager;
-use action_policy::{ActionOp, SafetyPolicy};
+use action_policy::{ActionOp, BatchHalt, SafetyPolicy};
 use base64::Engine;
 use semantic_ir::{
     wire::{encode_frame, WireMessage},
@@ -299,11 +299,22 @@ impl McpServer {
     fn tool_page_act(&self, args: &Value) -> Result<Value, String> {
         let tab_id = req_str(args, "tab_id")?;
         let approval_token = args.get("approval_token").and_then(|v| v.as_str());
-        let ops: Vec<ActionOp> = if let Some(batch_val) = args.get("batch").filter(|v| !v.is_null())
-        {
-            serde_json::from_value(batch_val.clone())
-                .map_err(|e| format!("invalid `batch` array: {e}"))?
-        } else if let Some(action_val) = args.get("action").filter(|v| !v.is_null()) {
+        let given = |name: &str| args.get(name).filter(|v| !v.is_null());
+        if given("action").is_some() && given("batch").is_some() {
+            return Err("give `action` or `batch`, not both".into());
+        }
+        let ops: Vec<ActionOp> = if let Some(batch_val) = given("batch") {
+            let steps = batch_val.as_array().ok_or("`batch` must be an array")?;
+            let read = |(i, step): (usize, &Value)| {
+                serde_json::from_value(step.clone())
+                    .map_err(|e| format!("invalid `batch[{i}]`: {e}"))
+            };
+            steps
+                .iter()
+                .enumerate()
+                .map(read)
+                .collect::<Result<_, _>>()?
+        } else if let Some(action_val) = given("action") {
             vec![serde_json::from_value(action_val.clone())
                 .map_err(|e| format!("invalid `action`: {e}"))?]
         } else {
@@ -347,6 +358,39 @@ impl McpServer {
         } else {
             res.snapshot_shorthand
         };
+        let more = match &res.halt {
+            Some(BatchHalt::TargetNotUnique {
+                matches,
+                candidates,
+                ..
+            }) => {
+                let mut more = String::new();
+                if !candidates.is_empty() {
+                    more +=
+                        "\n\npossible targets (if two are equal, use the `id` from page_snapshot):";
+                }
+                // One JSON object per line.
+                more.extend(candidates.iter().map(|c| format!("\n{}", json!(c))));
+                if *matches == 0 {
+                    more +=
+                        "\n\nRows that a long list has not drawn yet are not searched. Scroll or \
+                             filter it first.";
+                }
+                more
+            }
+            Some(BatchHalt::ApprovalRequired { pending }) => format!(
+                "\n\nneeds approval: {}\nOnce a person has approved it, repeat the step with \
+                 approval_token {}. If what is named here has changed by then, that needs a new \
+                 approval.",
+                pending.action_summary, pending.token
+            ),
+            // The first line of the reply only has room for 80 letters.
+            Some(BatchHalt::BackendError { message }) if message.len() > 60 => {
+                format!("\n\nreason: {}", shorthand::escape_quoted(message, 400))
+            }
+            _ => String::new(),
+        };
+        let text = text + &more;
         Ok(json!({
             "content": [{ "type": "text", "text": text }]
         }))
@@ -526,6 +570,35 @@ fn err_resp(id: Value, code: i32, message: String) -> JsonRpcResponse {
 }
 
 fn tool_definitions() -> Value {
+    let op = json!({
+        "type": "object",
+        "required": ["op"],
+        "description": "click, fill, select and check need `id` or `target`; key_press and scroll can have one.",
+        "properties": {
+            "op": { "type": "string", "enum": ["click", "click_at", "fill", "select", "check", "key_press", "scroll", "navigate"] },
+            "id": { "type": "integer", "description": "Node #id from the latest snapshot or diff" },
+            "target": {
+                "type": "object",
+                "description": "Names the control instead of `id`. Searches the whole page, also what is out of view, scrolls to it, and stops without acting unless exactly one control fits. Rows that a long list has not drawn yet are not searched or counted, so scroll or filter it first. Prefer this for a control in a table row.",
+                "required": ["role", "label"],
+                "additionalProperties": false,
+                "properties": {
+                    "role": { "type": "string", "enum": ["button", "link", "input", "select", "tab", "menu_item", "switch"], "description": "input is also a checkbox, radio button or text area. select is also a combobox or list box" },
+                    "label": { "type": "string", "description": "The whole label. Case and spaces do not matter" },
+                    "row": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Column header to whole cell text, e.g. {\"Invoice\": \"INV-10\"}. Case matters in the cell text. An empty cell is \"\". A column without a header is \"1\", \"2\", ... For a control outside of table rows: {}" },
+                    "under": { "type": "string", "description": "Text of the last heading before the control, or of the next one if the control comes before the title of its own card, or \"\" if there is none" }
+                }
+            },
+            "value": { "type": "string", "description": "fill: the text. select: the whole text of the option, or its value" },
+            "checked": { "type": "boolean", "description": "check: the wanted state" },
+            "key": { "type": "string", "description": "key_press: one character, or Enter, Tab, Escape, Backspace, Delete, Insert, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, F1 to F12. No combinations" },
+            "url": { "type": "string", "description": "navigate" },
+            "x_pct": { "type": "number", "description": "click_at: 0-100 across the viewport" },
+            "y_pct": { "type": "number", "description": "click_at: 0-100 down the viewport" },
+            "dx_px": { "type": "number", "description": "scroll" },
+            "dy_px": { "type": "number", "description": "scroll" }
+        }
+    });
     json!([
         {
             "name": "tab_open",
@@ -557,7 +630,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tab_hibernate",
-            "description": "Hibernate a tab (retaining URL, title, profile, and live DOM snapshot while dropping layout/DOM memory and releasing its live tab slot; lazily rehydrates on next snapshot/act/navigate).",
+            "description": "Hibernate a tab (retaining URL, title, profile, and live DOM snapshot while dropping layout/DOM memory and releasing its live tab slot; lazily rehydrates on next snapshot/act/navigate). A page from a server is loaded again, so take a new page_snapshot: its old #ids are gone.",
             "inputSchema": {
                 "type": "object",
                 "required": ["tab_id"],
@@ -603,14 +676,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "page_act",
-            "description": "Execute a single semantic action or safe multi-step batch by node #id (with automatic halt on popup occlusion, layout shift, or policy gate) and return a minimal settled diff.",
+            "description": "Execute a single semantic action or safe multi-step batch, each step on a node #id or on a control named by role and label (with automatic halt on popup occlusion, layout shift, or policy gate) and return a minimal settled diff.",
             "inputSchema": {
                 "type": "object",
                 "required": ["tab_id"],
                 "properties": {
                     "tab_id": { "type": "string" },
-                    "action": { "type": "object", "description": "Single ActionOp ({op: click|fill|select|check|click_at|scroll|key_press|navigate, ...})" },
-                    "batch": { "type": "array", "items": { "type": "object" }, "description": "Multi-step sequence of ActionOps executed transactionally" },
+                    "action": op,
+                    "batch": { "type": "array", "items": op, "description": "Steps run in order; the first one that cannot run stops the rest" },
                     "approval_token": { "type": "string", "description": "Human-approved token for a previously gated risky action" }
                 }
             }

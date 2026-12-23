@@ -117,6 +117,7 @@ def main() -> None:
                 raise AssertionError("expected file:// open_tab to be rejected")
             except urllib.error.HTTPError as e:
                 assert e.code == 400
+                assert "file" in str(e) and b"file" in e.read(), e
 
             client.close_tab(tab_id)
             assert client.list_tabs() == []

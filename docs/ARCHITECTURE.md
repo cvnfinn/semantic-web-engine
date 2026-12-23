@@ -9,7 +9,7 @@ EngineBackend (backend-harness | backend-chromium | backend-servo)
   -> extractor (hygiene + exact 2D occlusion culling + wrapper collapse + spatial row grouping)
   -> diff-engine (jitter/oscillation suppression + settle coalescing + urgent alerts)
   -> shorthand (compact 0–100 viewport grid DSL + anti-spoofing escaping)
-  -> action-policy (pre-step visibility/occlusion/layout-shift checks + cross-origin & approval guardrails)
+  -> action-policy (controls by `#id` or by name, pre-step visibility/occlusion/layout-shift checks + cross-origin & approval guardrails)
   -> daemon (1–100 tabs, profiles, hibernation, HTTP/WS/Unix IPC, MCP stdio, interactive /takeover/{token}/ws)
 ```
 
