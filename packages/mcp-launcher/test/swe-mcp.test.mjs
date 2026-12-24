@@ -71,7 +71,7 @@ test("rejects non-HTTPS non-loopback release base URL", async () => {
       ...process.env,
       PATH: "",
       SWE_BIN: "",
-      SWE_MCP_CACHE_DIR: cache,
+      SWE_CACHE_DIR: cache,
       SWE_RELEASE_BASE_URL: "http://evil.example/releases",
     });
     assert.notEqual(res.status, 0);
@@ -110,7 +110,7 @@ test("fails closed when SHA256SUMS.txt is missing or mismatched and accepts vali
       ...process.env,
       PATH: "/usr/bin:/bin",
       SWE_BIN: "",
-      SWE_MCP_CACHE_DIR: cache,
+      SWE_CACHE_DIR: cache,
       SWE_RELEASE_BASE_URL: srv1.baseUrl,
     });
     assert.notEqual(r1.status, 0);
@@ -135,7 +135,7 @@ test("fails closed when SHA256SUMS.txt is missing or mismatched and accepts vali
       ...process.env,
       PATH: "/usr/bin:/bin",
       SWE_BIN: "",
-      SWE_MCP_CACHE_DIR: cache,
+      SWE_CACHE_DIR: cache,
       SWE_RELEASE_BASE_URL: srv2.baseUrl,
     });
     assert.notEqual(r2.status, 0);
@@ -161,13 +161,83 @@ test("fails closed when SHA256SUMS.txt is missing or mismatched and accepts vali
       ...process.env,
       PATH: "/usr/bin:/bin",
       SWE_BIN: "",
-      SWE_MCP_CACHE_DIR: cache,
+      SWE_CACHE_DIR: cache,
       SWE_RELEASE_BASE_URL: srv3.baseUrl,
     });
     assert.equal(r3.status, 0, `expected exit 0, stderr: ${r3.stderr}`);
     assert.match(r3.stdout, /stub-ran:mcp/);
   } finally {
     srv3.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("honors explicit SWE_VERSION over PATH, supports colons in SWE_CACHE_DIR, and caps SHA256SUMS size", async () => {
+  const { dir, launcher } = stageIsolatedLauncher();
+  const work = path.join(dir, "work");
+  const fakePathDir = path.join(dir, "pathbin");
+  const cacheWithColon = path.join(dir, "cache:dir");
+  mkdirSync(work, { recursive: true });
+  mkdirSync(fakePathDir, { recursive: true });
+
+  // Put a different `swe` on PATH that should be bypassed when SWE_VERSION is explicitly set.
+  writeFileSync(path.join(fakePathDir, "swe"), "#!/bin/sh\necho from-path\n", { mode: 0o755 });
+
+  writeFileSync(path.join(work, "swe"), "#!/bin/sh\necho from-explicit-version:$*\n", { mode: 0o755 });
+  const archive = path.join(work, "swe.tar.gz");
+  execFileSync("tar", ["-czf", archive, "-C", work, "swe"]);
+  const archiveBytes = readFileSync(archive);
+  const goodHash = createHash("sha256").update(archiveBytes).digest("hex");
+  const archMap = { arm64: "aarch64", x64: "x86_64" };
+  const platMap = { darwin: "apple-darwin", linux: "unknown-linux-gnu" };
+  const triple = `${archMap[process.arch]}-${platMap[process.platform]}`;
+  const asset = `swe-v9.9.9-${triple}.tar.gz`;
+
+  const srvOk = await startFixtureServer({
+    [`/${asset}`]: (_req, res) => {
+      res.statusCode = 200;
+      res.end(archiveBytes);
+    },
+    "/SHA256SUMS.txt": (_req, res) => {
+      res.statusCode = 200;
+      res.end(`${goodHash}  ${asset}\n`);
+    },
+  });
+  const srvHugeSums = await startFixtureServer({
+    [`/${asset}`]: (_req, res) => {
+      res.statusCode = 200;
+      res.end(archiveBytes);
+    },
+    "/SHA256SUMS.txt": (_req, res) => {
+      res.statusCode = 200;
+      res.end("a".repeat(80 * 1024));
+    },
+  });
+  try {
+    const rOk = await runLauncher(launcher, [], {
+      ...process.env,
+      PATH: `${fakePathDir}:/usr/bin:/bin`,
+      SWE_BIN: "",
+      SWE_VERSION: "v9.9.9",
+      SWE_CACHE_DIR: cacheWithColon,
+      SWE_RELEASE_BASE_URL: srvOk.baseUrl,
+    });
+    assert.equal(rOk.status, 0, `expected exit 0, stderr: ${rOk.stderr}`);
+    assert.match(rOk.stdout, /from-explicit-version:mcp/);
+
+    const rHuge = await runLauncher(launcher, [], {
+      ...process.env,
+      PATH: "/usr/bin:/bin",
+      SWE_BIN: "",
+      SWE_VERSION: "9.9.9",
+      SWE_CACHE_DIR: path.join(dir, "cache-huge"),
+      SWE_RELEASE_BASE_URL: srvHugeSums.baseUrl,
+    });
+    assert.notEqual(rHuge.status, 0);
+    assert.match(rHuge.stderr, /-byte limit/);
+  } finally {
+    srvOk.server.close();
+    srvHugeSums.server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

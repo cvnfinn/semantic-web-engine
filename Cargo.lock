@@ -170,6 +170,7 @@ dependencies = [
  "futures-util",
  "png",
  "reqwest",
+ "ring",
  "semantic-ir",
  "serde",
  "serde_json",

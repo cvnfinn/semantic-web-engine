@@ -1,8 +1,8 @@
 mod bench;
 
 use backend_chromium::{
-    discover_browser, discovery::default_browsers_dir, install_chrome_for_testing, BackendMode,
-    Config as ChromiumConfig, Pool as ChromiumPool, RouterBackend, SetupVariant,
+    discover_browser, discovery::default_browsers_dir, install_chrome_for_testing_with_sha256,
+    BackendMode, Config as ChromiumConfig, Pool as ChromiumPool, RouterBackend, SetupVariant,
 };
 use backend_harness::{fixtures, HarnessBackend};
 use backend_trait::{EngineBackend, LeanLoaderPolicy};
@@ -62,9 +62,9 @@ impl From<BackendChoice> for BackendMode {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Detect local Chrome/Chromium/Brave or install pinned Chrome-for-Testing for servers/CI.
+    /// Detect local Chrome/Chromium/Brave or install the latest Stable Chrome-for-Testing for servers/CI.
     Setup {
-        /// Download pinned Chrome-for-Testing even if a local system browser is already installed.
+        /// Download latest Stable Chrome-for-Testing even if a local system browser is already installed.
         #[arg(long)]
         force: bool,
         /// Only detect and print browser availability without downloading anything.
@@ -73,6 +73,9 @@ enum Commands {
         /// Chrome-for-Testing variant (`chrome-headless-shell` or `chrome`).
         #[arg(long, default_value = "chrome-headless-shell")]
         variant: String,
+        /// Optional expected hex SHA-256 digest of the downloaded Chrome-for-Testing zip archive (falls back to SWE_SETUP_SHA256).
+        #[arg(long)]
+        sha256: Option<String>,
         /// Optional custom data directory for managed browser installs (`<data_dir>/browsers`).
         /// Omit to install into the user cache directory so all `swe` invocations find it automatically.
         #[arg(long)]
@@ -302,13 +305,16 @@ fn build_chromium_config(
         viewport_height: height.max(240),
         ..Default::default()
     };
-    if cdp_url.is_some() {
-        cfg.cdp_url = cdp_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+    if let Some(raw) = cdp_url {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            cfg.cdp_url = Some(trimmed.to_string());
+        }
     }
-    if chrome_path.is_some() {
-        cfg.chrome_path = chrome_path;
+    if let Some(p) = chrome_path {
+        if !p.as_os_str().is_empty() {
+            cfg.chrome_path = Some(p);
+        }
     }
     cfg
 }
@@ -331,10 +337,22 @@ async fn main() {
             force,
             check_only,
             variant,
+            sha256,
             data_dir,
         } => {
             let data_dir = data_dir.map(expand_tilde);
-            if !force {
+            let expected_sha256 = match sha256.or_else(|| std::env::var("SWE_SETUP_SHA256").ok()) {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        eprintln!("error: --sha256 / SWE_SETUP_SHA256 must not be empty");
+                        std::process::exit(2);
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+            if check_only || !force {
                 if let Some(detected) = discover_browser(None, data_dir.as_deref()) {
                     println!(
                         "Detected Chromium browser ({:?}): {}",
@@ -349,7 +367,7 @@ async fn main() {
                         return;
                     }
                     println!(
-                        "Already ready for live browsing! Pass `--force` to download pinned Chrome-for-Testing anyway."
+                        "Already ready for live browsing! Pass `--force` to download latest Stable Chrome-for-Testing anyway."
                     );
                     return;
                 }
@@ -357,7 +375,7 @@ async fn main() {
 
             if check_only {
                 eprintln!(
-                    "No local Chrome/Chromium/Brave detected. Run `swe setup` to install pinned Chrome-for-Testing."
+                    "No local Chrome/Chromium/Brave detected. Run `swe setup` to install latest Stable Chrome-for-Testing."
                 );
                 std::process::exit(1);
             }
@@ -374,11 +392,18 @@ async fn main() {
             };
             let browsers_dir = default_browsers_dir(data_dir.as_deref());
             eprintln!(
-                "Installing pinned Chrome-for-Testing ({}) into {}...",
+                "Installing latest Stable Chrome-for-Testing ({}) into {}...",
                 parsed_variant.as_str(),
                 browsers_dir.display()
             );
-            match install_chrome_for_testing(&browsers_dir, parsed_variant, force).await {
+            match install_chrome_for_testing_with_sha256(
+                &browsers_dir,
+                parsed_variant,
+                force,
+                expected_sha256.as_deref(),
+            )
+            .await
+            {
                 Ok(res) => {
                     println!(
                         "{}: {} {} ({})",
@@ -391,6 +416,9 @@ async fn main() {
                         res.version,
                         res.platform
                     );
+                    if let Some(digest) = res.sha256 {
+                        println!("SHA-256: {digest}");
+                    }
                     println!("Executable: {}", res.executable_path.display());
                 }
                 Err(e) => {
@@ -586,26 +614,48 @@ async fn main() {
             policy,
             flows_dir,
         } => {
-            if let Some(ref raw) = auth_token {
-                if raw.trim().is_empty() {
-                    eprintln!("error: --auth-token must not be empty");
-                    std::process::exit(2);
+            let resolved_token = match auth_token {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        eprintln!("error: --auth-token must not be empty");
+                        std::process::exit(2);
+                    }
+                    Some(trimmed)
                 }
-            }
-            if let Some(ref raw) = admin_token {
-                if raw.trim().is_empty() {
-                    eprintln!("error: --admin-token must not be empty");
-                    std::process::exit(2);
+                None => match std::env::var("SWE_AUTH_TOKEN") {
+                    Ok(raw) => {
+                        let trimmed = raw.trim().to_string();
+                        if trimmed.is_empty() {
+                            eprintln!("error: SWE_AUTH_TOKEN is set but empty; unset it or provide a non-empty token");
+                            std::process::exit(2);
+                        }
+                        Some(trimmed)
+                    }
+                    Err(_) => None,
+                },
+            };
+            let resolved_admin_token = match admin_token {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        eprintln!("error: --admin-token must not be empty");
+                        std::process::exit(2);
+                    }
+                    Some(trimmed)
                 }
-            }
-            let resolved_token = auth_token
-                .or_else(|| std::env::var("SWE_AUTH_TOKEN").ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let resolved_admin_token = admin_token
-                .or_else(|| std::env::var("SWE_ADMIN_TOKEN").ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                None => match std::env::var("SWE_ADMIN_TOKEN") {
+                    Ok(raw) => {
+                        let trimmed = raw.trim().to_string();
+                        if trimmed.is_empty() {
+                            eprintln!("error: SWE_ADMIN_TOKEN is set but empty; unset it or provide a non-empty token");
+                            std::process::exit(2);
+                        }
+                        Some(trimmed)
+                    }
+                    Err(_) => None,
+                },
+            };
             if !is_loopback_host(&host) && resolved_token.is_none() && !allow_unauthenticated {
                 eprintln!(
                     "error: refusing to bind non-loopback host `{host}` without --auth-token (or SWE_AUTH_TOKEN). Pass --auth-token <token> or explicitly opt in with --allow-unauthenticated."

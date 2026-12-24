@@ -2,11 +2,37 @@ use crate::discovery::{is_executable_file, read_managed_manifest, ManagedBrowser
 use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const CFT_API_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap on remote archive download
 const MAX_EXTRACT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB decompression cap against zip bombs
+const MAX_EXTRACT_ENTRIES: usize = 10_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const TRUSTED_CFT_HOSTS: &[&str] = &["storage.googleapis.com", "edgedl.me.gvt1.com"];
+
+fn normalize_sha256_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(trimmed)
+    } else {
+        Err(format!(
+            "invalid SHA-256 digest `{raw}`: expected 64 hexadecimal characters"
+        ))
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 fn validate_cft_version(version: &str) -> Result<(), String> {
     let valid = !version.is_empty()
@@ -66,6 +92,7 @@ pub struct SetupResult {
     pub platform: String,
     pub executable_path: PathBuf,
     pub already_installed: bool,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,13 +138,30 @@ pub fn current_cft_platform() -> Result<&'static str, String> {
     }
 }
 
-/// Downloads and installs a pinned Chrome-for-Testing binary into `browsers_dir`.
+/// Downloads and installs the latest Stable Chrome-for-Testing binary into `browsers_dir`.
 pub async fn install_chrome_for_testing(
     browsers_dir: &Path,
     variant: SetupVariant,
     force: bool,
 ) -> Result<SetupResult, String> {
-    if !force {
+    install_chrome_for_testing_with_sha256(browsers_dir, variant, force, None).await
+}
+
+/// Downloads and installs the latest Stable Chrome-for-Testing binary into `browsers_dir`,
+/// optionally verifying the downloaded archive against an expected hex SHA-256 digest before
+/// extraction and promoting into place atomically.
+pub async fn install_chrome_for_testing_with_sha256(
+    browsers_dir: &Path,
+    variant: SetupVariant,
+    force: bool,
+    expected_sha256: Option<&str>,
+) -> Result<SetupResult, String> {
+    let expected_digest = match expected_sha256 {
+        Some(raw) => Some(normalize_sha256_hex(raw)?),
+        None => None,
+    };
+
+    if !force && expected_digest.is_none() {
         if let Some(existing) = read_managed_manifest(browsers_dir) {
             if existing.variant == variant.as_str() && is_executable_file(&existing.executable_path)
             {
@@ -127,6 +171,7 @@ pub async fn install_chrome_for_testing(
                     platform: existing.platform,
                     executable_path: existing.executable_path,
                     already_installed: true,
+                    sha256: None,
                 });
             }
         }
@@ -135,12 +180,14 @@ pub async fn install_chrome_for_testing(
     let platform = current_cft_platform()?;
     let client = reqwest::Client::builder()
         .https_only(true)
+        .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(concat!("semantic-web-engine/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
     let meta: CftResponse = client
         .get(CFT_API_URL)
+        .timeout(MANIFEST_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("failed to fetch Chrome-for-Testing manifest: {e}"))?
@@ -177,65 +224,122 @@ pub async fn install_chrome_for_testing(
         let _ = std::fs::set_permissions(browsers_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let install_root = browsers_dir.join(format!("{}-{}-{}", variant.as_str(), version, platform));
-    if install_root.exists() {
-        let _ = std::fs::remove_dir_all(&install_root);
-    }
-    std::fs::create_dir_all(&install_root)
-        .map_err(|e| format!("failed to create {}: {e}", install_root.display()))?;
-
     let mut resp = client
         .get(&download_url)
+        .timeout(DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("failed to download {download_url}: {e}"))?
         .error_for_status()
         .map_err(|e| format!("download HTTP error for {download_url}: {e}"))?;
-
-    let tmp_zip = browsers_dir.join(format!(".download-{}.zip", std::process::id()));
-    let write_res: Result<(), String> = async {
-        let mut f = std::fs::File::create(&tmp_zip)
-            .map_err(|e| format!("failed to create temp zip: {e}"))?;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("failed to stream download chunk: {e}"))?
-        {
-            f.write_all(&chunk)
-                .map_err(|e| format!("failed to write temp zip: {e}"))?;
+    // Re-validate final URL after any redirects.
+    validate_cft_download_url(resp.url().as_str())?;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_DOWNLOAD_BYTES {
+            return Err(format!(
+                "Chrome-for-Testing archive content-length {len} exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+            ));
         }
-        f.flush()
-            .map_err(|e| format!("failed to flush temp zip: {e}"))?;
-        Ok(())
-    }
-    .await;
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_zip);
-        return Err(e);
     }
 
-    let extract_res = extract_zip_safely(&tmp_zip, &install_root);
-    let _ = std::fs::remove_file(&tmp_zip);
-    extract_res?;
+    let mut tmp_zip = tempfile::Builder::new()
+        .prefix(".download-")
+        .suffix(".zip")
+        .tempfile_in(browsers_dir)
+        .map_err(|e| format!("failed to create temp zip: {e}"))?;
+    let mut sha_ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut downloaded: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to stream download chunk: {e}"))?
+    {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_DOWNLOAD_BYTES {
+            return Err(format!(
+                "Chrome-for-Testing download exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+            ));
+        }
+        sha_ctx.update(&chunk);
+        tmp_zip
+            .as_file_mut()
+            .write_all(&chunk)
+            .map_err(|e| format!("failed to write temp zip: {e}"))?;
+    }
+    tmp_zip
+        .as_file_mut()
+        .flush()
+        .map_err(|e| format!("failed to flush temp zip: {e}"))?;
 
-    let executable_path = find_installed_binary(&install_root, variant).ok_or_else(|| {
+    let actual_sha256 = hex_encode(sha_ctx.finish().as_ref());
+    if let Some(ref want) = expected_digest {
+        if &actual_sha256 != want {
+            return Err(format!(
+                "Chrome-for-Testing SHA-256 mismatch: expected {want}, got {actual_sha256}"
+            ));
+        }
+    }
+
+    // Extract into a private staging directory so any existing working install remains intact
+    // until download, SHA-256 verification, extraction, and binary discovery all succeed.
+    let staging_dir = tempfile::Builder::new()
+        .prefix(".stage-")
+        .tempdir_in(browsers_dir)
+        .map_err(|e| format!("failed to create staging dir: {e}"))?;
+    extract_zip_safely(tmp_zip.path(), staging_dir.path())?;
+    drop(tmp_zip);
+
+    let staged_binary = find_installed_binary(staging_dir.path(), variant).ok_or_else(|| {
         format!(
             "extracted archive to {}, but could not locate executable for {}",
-            install_root.display(),
+            staging_dir.path().display(),
             variant.as_str()
         )
     })?;
+    let rel_binary = staged_binary
+        .strip_prefix(staging_dir.path())
+        .map_err(|_| "failed to compute relative executable path".to_string())?
+        .to_path_buf();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&executable_path) {
+        if let Ok(meta) = std::fs::metadata(&staged_binary) {
             let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o755);
-            let _ = std::fs::set_permissions(&executable_path, perms);
+            perms.set_mode((perms.mode() | 0o700) & !0o022);
+            let _ = std::fs::set_permissions(&staged_binary, perms);
         }
     }
 
+    let install_root = browsers_dir.join(format!("{}-{}-{}", variant.as_str(), version, platform));
+    let backup_root = if install_root.exists() {
+        let bak = browsers_dir.join(format!(".backup-{}-{}", version, std::process::id()));
+        if bak.exists() {
+            let _ = std::fs::remove_dir_all(&bak);
+        }
+        std::fs::rename(&install_root, &bak)
+            .map_err(|e| format!("failed to stage backup of {}: {e}", install_root.display()))?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    let staged_path = staging_dir.keep();
+    if let Err(e) = std::fs::rename(&staged_path, &install_root) {
+        let _ = std::fs::remove_dir_all(&staged_path);
+        if let Some(bak) = backup_root {
+            let _ = std::fs::rename(&bak, &install_root);
+        }
+        return Err(format!(
+            "failed to promote staged browser into {}: {e}",
+            install_root.display()
+        ));
+    }
+    if let Some(bak) = backup_root {
+        let _ = std::fs::remove_dir_all(&bak);
+    }
+
+    let executable_path = install_root.join(rel_binary);
     let manifest = ManagedBrowserManifest {
         variant: variant.as_str().to_string(),
         version: version.clone(),
@@ -244,8 +348,25 @@ pub async fn install_chrome_for_testing(
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("failed to serialize browser manifest: {e}"))?;
-    std::fs::write(browsers_dir.join("current.json"), manifest_json)
-        .map_err(|e| format!("failed to write current.json: {e}"))?;
+    let mut manifest_tmp = tempfile::Builder::new()
+        .prefix(".current-")
+        .suffix(".json.tmp")
+        .tempfile_in(browsers_dir)
+        .map_err(|e| format!("failed to create temp manifest: {e}"))?;
+    manifest_tmp
+        .as_file_mut()
+        .write_all(manifest_json.as_bytes())
+        .and_then(|_| manifest_tmp.as_file_mut().sync_all())
+        .map_err(|e| format!("failed to write temp manifest: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            std::fs::set_permissions(manifest_tmp.path(), std::fs::Permissions::from_mode(0o600));
+    }
+    manifest_tmp
+        .persist(browsers_dir.join("current.json"))
+        .map_err(|e| format!("failed to atomically replace current.json: {}", e.error))?;
 
     Ok(SetupResult {
         variant: variant.as_str().to_string(),
@@ -253,6 +374,7 @@ pub async fn install_chrome_for_testing(
         platform: platform.to_string(),
         executable_path,
         already_installed: false,
+        sha256: Some(actual_sha256),
     })
 }
 
@@ -321,6 +443,12 @@ pub(crate) fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), Str
     let file = std::fs::File::open(zip_path).map_err(|e| format!("open zip error: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("invalid zip archive: {e}"))?;
+    if archive.len() > MAX_EXTRACT_ENTRIES {
+        return Err(format!(
+            "zip archive contains {} entries, exceeding maximum allowed ({MAX_EXTRACT_ENTRIES})",
+            archive.len()
+        ));
+    }
     let canon_dest = std::fs::canonicalize(dest)
         .map_err(|e| format!("canonicalize {} failed: {e}", dest.display()))?;
 
@@ -596,5 +724,12 @@ mod tests {
         )
         .is_err());
         assert!(validate_cft_download_url("https://evil.example/chrome.zip").is_err());
+
+        assert_eq!(
+            normalize_sha256_hex(&"A".repeat(64)).unwrap(),
+            "a".repeat(64)
+        );
+        assert!(normalize_sha256_hex("not-a-hash").is_err());
+        assert!(normalize_sha256_hex(&"g".repeat(64)).is_err());
     }
 }

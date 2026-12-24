@@ -936,6 +936,13 @@ def main() -> None:
             )
             print(f"\nWrote Markdown report to {args.out_md}")
             print(f"Wrote JSON results to {args.out_json}")
+            failed = [r for r in results if (not r.swe_pass) or r.swe_leaked_canaries > 0]
+            if failed:
+                summary = ", ".join(
+                    f"{r.task_id}(pass={r.swe_pass},leaked={r.swe_leaked_canaries})"
+                    for r in failed
+                )
+                raise SystemExit(f"SWE eval gate failed: {summary}")
         finally:
             daemon_proc.terminate()
             try:

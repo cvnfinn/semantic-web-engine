@@ -29,7 +29,9 @@ use takeover::ChromiumTakeoverBridge;
 pub use discovery::{discover_browser, BrowserSource, DetectedBrowser};
 pub use input::is_same;
 pub use launcher::{ChromiumConfig as Config, ChromiumPool as Pool};
-pub use setup::{install_chrome_for_testing, SetupResult, SetupVariant};
+pub use setup::{
+    install_chrome_for_testing, install_chrome_for_testing_with_sha256, SetupResult, SetupVariant,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendMode {
@@ -602,6 +604,12 @@ impl ChromiumBackend {
 
 impl Drop for ChromiumBackend {
     fn drop(&mut self) {
+        self.event_state
+            .takeover_active
+            .store(false, Ordering::SeqCst);
+        if let Ok(mut latest) = self.event_state.latest_frame.lock() {
+            *latest = None;
+        }
         if self.takeover_active {
             let _ = self.browser.cdp.send_fire_and_forget(
                 Some(&self.session_id),

@@ -21,7 +21,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex, RwLock,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -31,6 +31,7 @@ pub use run::RunRequest;
 
 pub const DEFAULT_MAX_TABS: usize = 100;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const TAKEOVER_TOKEN_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub enum TabEventKind {
@@ -205,6 +206,7 @@ pub(crate) struct TakeoverTokenEntry {
     /// upgrade `/takeover/{token}/ws` so an agent holding only the URL cannot hijack the stream.
     pub(crate) ws_key: String,
     pub(crate) bridge: Option<Arc<dyn TakeoverBridge>>,
+    pub(crate) expires_at: Instant,
 }
 
 /// Constant-time byte slice comparison (never short-circuits on length mismatch).
@@ -232,36 +234,48 @@ pub(crate) struct DaemonSharedState {
 
 impl DaemonSharedState {
     pub(crate) fn is_takeover_token_valid(&self, token: &str) -> bool {
+        let now = Instant::now();
         self.takeover_tokens
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(token)
+            .get(token)
+            .is_some_and(|e| e.expires_at > now)
     }
 
     pub(crate) fn takeover_bridge_for_token(
         &self,
         token: &str,
     ) -> Result<(String, Option<Arc<dyn TakeoverBridge>>), DaemonError> {
+        let now = Instant::now();
         let map = self
             .takeover_tokens
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let entry = map
             .get(token)
+            .filter(|e| e.expires_at > now)
             .ok_or_else(|| DaemonError::InvalidTakeoverToken(token.to_string()))?;
         Ok((entry.tab_id.clone(), entry.bridge.clone()))
     }
 
     fn form_key(&self, token: &str) -> Option<String> {
+        let now = Instant::now();
         let tokens = self.takeover_tokens.read();
         let tokens = tokens.unwrap_or_else(|e| e.into_inner());
-        tokens.get(token).map(|entry| entry.form_key.clone())
+        tokens
+            .get(token)
+            .filter(|e| e.expires_at > now)
+            .map(|entry| entry.form_key.clone())
     }
 
     pub(crate) fn ws_key(&self, token: &str) -> Option<String> {
+        let now = Instant::now();
         let tokens = self.takeover_tokens.read();
         let tokens = tokens.unwrap_or_else(|e| e.into_inner());
-        tokens.get(token).map(|entry| entry.ws_key.clone())
+        tokens
+            .get(token)
+            .filter(|e| e.expires_at > now)
+            .map(|entry| entry.ws_key.clone())
     }
 
     pub(crate) fn check_form_key(&self, token: &str, key: &str) -> Result<(), DaemonError> {
@@ -283,11 +297,13 @@ impl DaemonSharedState {
     }
 
     pub(crate) fn tab_id_for_takeover_token(&self, token: &str) -> Result<String, DaemonError> {
+        let now = Instant::now();
         let map = self
             .takeover_tokens
             .read()
             .unwrap_or_else(|e| e.into_inner());
         map.get(token)
+            .filter(|e| e.expires_at > now)
             .map(|e| e.tab_id.clone())
             .ok_or_else(|| DaemonError::InvalidTakeoverToken(token.to_string()))
     }
@@ -780,6 +796,14 @@ impl TabManager {
 
         if !for_navigation {
             if let Some(ref h) = saved {
+                if !h.url.is_empty() {
+                    if let Err(reason) = tab.policy.check_url(&h.url) {
+                        return Err(DaemonError::Backend(BackendError::NavigationFailed {
+                            url: h.url.clone(),
+                            reason,
+                        }));
+                    }
+                }
                 if let Some(ref html) = h.saved_html {
                     backend.load_html(&h.url, html)?;
                 } else if !h.url.is_empty() && h.url != "about:blank" {
@@ -948,9 +972,7 @@ impl TabManager {
         let mut extractor = SemanticExtractor::default();
         let mut diff_engine = SettleDiffEngine::default();
         let raw = backend.layout_frame()?;
-        let is_default_inline =
-            html.is_some() && url.is_none() && raw.url == "https://inline.local/";
-        if !is_default_inline && !raw.url.is_empty() {
+        if !raw.url.is_empty() {
             if let Err(reason) = safety_policy.check_url(&raw.url) {
                 return Err(DaemonError::Backend(BackendError::NavigationFailed {
                     url: raw.url,
@@ -1030,7 +1052,8 @@ impl TabManager {
         }
         safety_policy = self.policy.clone().unwrap_or(safety_policy);
 
-        if let Some(u) = url {
+        let effective_open_url = url.or_else(|| html.map(|_| "https://inline.local/"));
+        if let Some(u) = effective_open_url {
             if let Err(reason) = safety_policy.check_url(u) {
                 return Err(DaemonError::Backend(BackendError::NavigationFailed {
                     url: u.to_string(),
@@ -1117,7 +1140,8 @@ impl TabManager {
                     lean_policy.default_mode = m;
                 }
                 safety_policy = mgr.policy.clone().unwrap_or(safety_policy);
-                if let Some(u) = url {
+                let effective_open_url = url.or_else(|| html.map(|_| "https://inline.local/"));
+                if let Some(u) = effective_open_url {
                     if let Err(reason) = safety_policy.check_url(u) {
                         return Err(DaemonError::Backend(BackendError::NavigationFailed {
                             url: u.to_string(),
@@ -2256,18 +2280,21 @@ impl TabManager {
         backend.set_takeover_active(true);
         let bridge = backend.takeover_bridge();
         tab.takeover_token = Some(token.clone());
-        takeover_tokens
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        let now_inst = Instant::now();
+        {
+            let mut map = takeover_tokens.write().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, e| e.expires_at > now_inst);
+            map.insert(
                 token.clone(),
                 TakeoverTokenEntry {
                     tab_id: tab.tab_id.clone(),
                     form_key: Uuid::new_v4().simple().to_string(),
                     ws_key: Uuid::new_v4().simple().to_string(),
                     bridge,
+                    expires_at: now_inst + TAKEOVER_TOKEN_TTL,
                 },
             );
+        }
         Self::sync_entry_meta(entry, tab);
 
         let base = server_base_url.trim_end_matches('/');
@@ -2775,7 +2802,7 @@ impl TabManager {
   </div>
   {asks}
   <div class="grid">
-    <iframe sandbox="allow-forms" srcdoc="{escaped_doc}"></iframe>
+    <iframe sandbox="" srcdoc="{escaped_doc}"></iframe>
     <div>
       <h3>Live Semantic View (v{ver})</h3>
       <pre>{escaped_shorthand}</pre>

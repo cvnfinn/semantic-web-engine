@@ -4,9 +4,10 @@
  *
  * Resolution order for the native `swe` binary:
  *   1. `--swe-bin <path>` flag or `SWE_BIN` environment variable
- *   2. Workspace build (`../../target/release/swe` or `../../target/debug/swe`)
- *   3. `swe` on `$PATH`
- *   4. Cached auto-downloaded release binary (with SHA-256 verification)
+ *   2. If `SWE_VERSION` is explicitly set, download/use that exact release version
+ *   3. Workspace build (`../../../target/release/swe` or `../../../target/debug/swe`)
+ *   4. `swe` on `$PATH`
+ *   5. Cached auto-downloaded release binary (with SHA-256 verification)
  *
  * All diagnostic logs go strictly to stderr so stdout remains 100% pure MCP JSON-RPC.
  */
@@ -20,12 +21,15 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+const EXPLICIT_VERSION = Boolean((process.env.SWE_VERSION || "").trim());
 const RAW_VERSION = (process.env.SWE_VERSION || pkg.version || "").trim().replace(/^v/, "");
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 if (!SEMVER_RE.test(RAW_VERSION)) {
   throw new Error(`Invalid SWE_VERSION "${RAW_VERSION}": expected semver (e.g. 0.2.0)`);
 }
 const VERSION = RAW_VERSION;
+const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024; // 100 MiB cap for downloaded release tarballs
+const MAX_SUMS_BYTES = 64 * 1024; // 64 KiB cap for SHA256SUMS.txt
 const DEFAULT_RELEASE_BASE = (
   process.env.SWE_RELEASE_BASE_URL ||
   `https://github.com/cvnfinn/semantic-web-engine/releases/download/v${VERSION}`
@@ -83,7 +87,39 @@ function assertAllowedDownloadUrl(rawUrl) {
   }
 }
 
-async function fetchBuffer(url, timeoutMs = 120_000) {
+async function readResponseWithLimit(res, maxBytes, url) {
+  const contentLength = Number(res.headers.get("content-length") || "0");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error(`Response from ${url} (${contentLength} bytes) exceeds ${maxBytes}-byte limit`);
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`Response from ${url} exceeds ${maxBytes}-byte limit`);
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Response from ${url} exceeds ${maxBytes}-byte limit`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function fetchBuffer(url, timeoutMs = 120_000, maxBytes = MAX_ARCHIVE_BYTES) {
   assertAllowedDownloadUrl(url);
   const maxAttempts = 3;
   let lastErr;
@@ -96,14 +132,19 @@ async function fetchBuffer(url, timeoutMs = 120_000) {
       });
       if (res.url) assertAllowedDownloadUrl(res.url);
       if (res.ok) {
-        return Buffer.from(await res.arrayBuffer());
+        return await readResponseWithLimit(res, maxBytes, url);
       }
       const err = new Error(`HTTP ${res.status} downloading ${url}`);
       if (res.status < 500 && res.status !== 429) throw err;
       lastErr = err;
     } catch (err) {
       lastErr = err;
-      if (err instanceof Error && err.message.startsWith("Refusing non-HTTPS")) throw err;
+      if (
+        err instanceof Error &&
+        (err.message.startsWith("Refusing non-HTTPS") || err.message.includes("-byte limit"))
+      ) {
+        throw err;
+      }
     }
     if (attempt < maxAttempts) {
       await new Promise((r) => setTimeout(r, 400 * 2 ** (attempt - 1)));
@@ -119,7 +160,7 @@ async function verifySha256(assetName, buf) {
   }
   let sumsBuf;
   try {
-    sumsBuf = await fetchBuffer(`${DEFAULT_RELEASE_BASE}/SHA256SUMS.txt`, 30_000);
+    sumsBuf = await fetchBuffer(`${DEFAULT_RELEASE_BASE}/SHA256SUMS.txt`, 30_000, MAX_SUMS_BYTES);
   } catch (err) {
     throw new Error(
       `Failed to fetch SHA256SUMS.txt (${err.message}); refusing to execute unverified binary (set SWE_SKIP_SHA256=1 to override)`,
@@ -156,16 +197,20 @@ async function downloadBinary() {
   const url = `${DEFAULT_RELEASE_BASE}/${assetName}`;
   log(`Downloading ${assetName} from ${url}...`);
 
-  const archiveBuf = await fetchBuffer(url, 120_000);
+  const archiveBuf = await fetchBuffer(url, 120_000, MAX_ARCHIVE_BYTES);
   await verifySha256(assetName, archiveBuf);
 
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stagingDir = fs.mkdtempSync(path.join(dir, ".stage-"));
-  const tmpArchive = path.join(stagingDir, assetName);
-  fs.writeFileSync(tmpArchive, archiveBuf, { mode: 0o600 });
 
   try {
-    const listRes = spawnSync("tar", ["-tzf", tmpArchive], { encoding: "utf8" });
+    // Stream the verified archive over stdin (`-f -`) so GNU tar never interprets colons (`:`)
+    // in `SWE_CACHE_DIR` as remote `host:file` paths and no unextracted archive lands on disk.
+    const listRes = spawnSync("tar", ["-tzf", "-"], {
+      input: archiveBuf,
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024,
+    });
     if (listRes.error) throw new Error(`tar failed: ${listRes.error.message}`);
     if (listRes.status !== 0) throw new Error(`tar -tzf exited with status ${listRes.status}`);
     const entries = listRes.stdout
@@ -184,8 +229,8 @@ async function downloadBinary() {
 
     const res = spawnSync(
       "tar",
-      ["-xzf", tmpArchive, "--no-same-owner", "-C", stagingDir, entries[0]],
-      { stdio: ["ignore", "pipe", "inherit"] },
+      ["-xzf", "-", "--no-same-owner", "-C", stagingDir, "--", entries[0]],
+      { input: archiveBuf, stdio: ["pipe", "pipe", "inherit"] },
     );
     if (res.error) throw new Error(`tar failed: ${res.error.message}`);
     if (res.stdout && res.stdout.length > 0) process.stderr.write(res.stdout);
@@ -214,6 +259,10 @@ async function resolveSweBinary(explicitBin) {
       throw new Error(`Specified --swe-bin / SWE_BIN is not executable: ${explicitBin}`);
     }
     return path.resolve(explicitBin);
+  }
+
+  if (EXPLICIT_VERSION) {
+    return downloadBinary();
   }
 
   // Check local repo checkout build outputs only when running inside the monorepo checkout.

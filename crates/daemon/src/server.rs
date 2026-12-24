@@ -28,10 +28,11 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 
 static NEXT_WS_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_UNIX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UNIX_CONNECTIONS: usize = 64;
 const TAKEOVER_WS_COOKIE: &str = "swe_tk_ws";
 const TAKEOVER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -749,6 +750,9 @@ async fn answer_approval(
     }
     let page = format!("/takeover/{token}");
     let approve = form.answer == "approve";
+    if !approve && form.answer != "deny" {
+        return Err(ApiError(DaemonError::InvalidArgument("bad answer".into())));
+    }
     if let Err(err) = st.shared.check_form_key(&token, &form.key) {
         return match err {
             DaemonError::Refused(msg) => Ok((
@@ -1710,7 +1714,8 @@ pub async fn serve_unix_socket(
     serve_unix_listener(listener, tabs, None).await
 }
 
-/// Serves an already-bound `UnixListener`, enforcing optional `auth_token` and a 2 MiB line cap.
+/// Serves an already-bound `UnixListener`, enforcing optional `auth_token`, a connection cap,
+/// and a 2 MiB line cap.
 pub async fn serve_unix_listener(
     listener: UnixListener,
     tabs: Arc<Mutex<TabManager>>,
@@ -1720,11 +1725,25 @@ pub async fn serve_unix_listener(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .map(Arc::new);
+    let conn_limit = Arc::new(Semaphore::new(MAX_UNIX_CONNECTIONS));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let permit = match Arc::clone(&conn_limit).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return Ok(()),
+        };
+        let (stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(err) => {
+                drop(permit);
+                tracing::warn!("unix socket accept error (retrying): {err}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let tabs_clone = Arc::clone(&tabs);
         let token_clone = expected_token.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let (reader, mut writer) = stream.into_split();
             let mut reader = BufReader::new(reader);
             let mut buf = Vec::new();
@@ -1859,9 +1878,25 @@ pub async fn serve_unix_listener(
                         }
                     }
                     "peek" => {
-                        let handle = v.get("handle").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
-                        let max_dim =
-                            v.get("max_dim").and_then(|n| n.as_u64()).unwrap_or(192) as u32;
+                        let handle_raw = v.get("handle").and_then(|n| n.as_u64());
+                        let Some(handle) = handle_raw.and_then(|n| u32::try_from(n).ok()) else {
+                            let _ = writer
+                                .write_all(b"{\"error\":\"invalid u32 handle\"}\n")
+                                .await;
+                            continue;
+                        };
+                        let max_dim = match v.get("max_dim") {
+                            Some(val) => match val.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                                Some(d) => d,
+                                None => {
+                                    let _ = writer
+                                        .write_all(b"{\"error\":\"invalid u32 max_dim\"}\n")
+                                        .await;
+                                    continue;
+                                }
+                            },
+                            None => 192,
+                        };
                         let tabs_c = Arc::clone(&tabs_clone);
                         let tid = tab_id.to_string();
                         let res = run_blocking(move || {

@@ -3,7 +3,7 @@
 Zero-compile Node MCP launcher for [**Semantic Web Engine**](https://github.com/cvnfinn/semantic-web-engine).
 
 - Auto-detects locally installed Chrome / Brave / Chromium / Edge (zero 150 MB browser download on developer laptops, isolated profiles that never touch personal tabs).
-- Resolves a local `swe` build (`target/release/swe`), `$PATH`, or downloads the matching signed GitHub Release binary from `https://github.com/cvnfinn/semantic-web-engine/releases` with SHA-256 verification.
+- Resolves a local `swe` build (`target/release/swe`), `$PATH`, or downloads the matching GitHub Release binary from `https://github.com/cvnfinn/semantic-web-engine/releases` with fail-closed SHA-256 verification.
 - Runs on macOS and Linux (x64 and arm64), and on Windows inside WSL.
 - Offers the MCP tools `tab_open`, `tab_close`, `page_snapshot`, `page_act`, `run` and `takeover_start` over stdio, or all 14 with `--tools all`, and automatically binds a loopback server for interactive Live Human Takeover (`/takeover/{token}`).
 
@@ -41,4 +41,4 @@ Zero-compile Node MCP launcher for [**Semantic Web Engine**](https://github.com/
 - `--policy policy.json` — which steps need the approval of a person
 - `--flows-dir .swe/flows` — where `run` keeps saved tasks
 - `--backend auto|chromium|harness` — select backend routing mode (default: `auto`)
-- `--setup` — run `swe setup` to install pinned Chrome-for-Testing on headless servers/CI
+- `--setup` — run `swe setup` to install latest Stable Chrome-for-Testing on headless servers/CI

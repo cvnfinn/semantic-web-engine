@@ -630,14 +630,12 @@ impl SemanticExtractor {
             }
         }
         for (key, sr_text) in sr_label_for {
-            if !label_for_map.contains_key(&key) {
-                if let Some(&target_idx) = id_to_box.get(&key) {
-                    if matches!(
-                        raw.boxes[target_idx].tag.as_str(),
-                        "input" | "select" | "textarea"
-                    ) {
-                        label_for_map.insert(key, sr_text);
-                    }
+            if let Some(&target_idx) = id_to_box.get(&key) {
+                if matches!(
+                    raw.boxes[target_idx].tag.as_str(),
+                    "input" | "select" | "textarea"
+                ) {
+                    label_for_map.entry(key).or_insert(sr_text);
                 }
             }
         }

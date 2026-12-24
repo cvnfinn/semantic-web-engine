@@ -829,7 +829,12 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
             let mut x = raw[p].interactivity.scrollable_x || frame;
             let y = raw[p].interactivity.scrollable_y || frame;
             let (own, around) = (raw[i].rect, raw[p].rect);
-            if !(x || y || scrolled)
+            let is_sr_label = raw[p].tag == "label"
+                && raw[p].for_attr.is_some()
+                && (raw[p].style.clipped_zero
+                    || (raw[p].style.overflow_hidden
+                        && (raw[p].rect.w <= 1.5 || raw[p].rect.h <= 1.5)));
+            if !(x || y || scrolled || is_sr_label)
                 && raw[p].style.overflow_hidden
                 && around.intersect(&own).is_none()
             {

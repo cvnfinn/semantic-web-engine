@@ -2628,3 +2628,102 @@ fn security_hardening_password_redacted_and_load_html_invalidates_approvals() {
         res2.halt
     );
 }
+
+#[tokio::test]
+async fn wave1_inline_html_under_allowed_domains_hibernation_policy_recheck_and_takeover_hardening()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let mut mgr = TabManager::new(tmp.path(), 10);
+
+    // 1. Inline HTML with omitted url MUST be blocked when allowed_domains is active (C5).
+    let strict = action_policy::SafetyPolicy {
+        allowed_domains: vec!["bank.example".into()],
+        ..Default::default()
+    };
+    mgr.set_policy(strict);
+    let err = mgr
+        .open_tab(None, Some("<h1>Injected</h1>"), None, None, false)
+        .expect_err("inline HTML must not bypass allowed_domains");
+    assert!(
+        err.to_string().contains("allowed_domains"),
+        "expected allowed_domains refusal, got: {err}"
+    );
+
+    // 2. Hibernated tab wake MUST re-check updated tab policy before navigating/loading (M9).
+    let mut mgr2 = TabManager::new(tmp.path(), 10);
+    let snap = mgr2
+        .open_tab(
+            Some("https://old.example/page"),
+            Some("<h1>Old</h1>"),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    mgr2.hibernate_tab(&snap.tab_id).unwrap();
+    let tighter = action_policy::SafetyPolicy {
+        blocked_domains: vec!["old.example".into()],
+        ..Default::default()
+    };
+    mgr2.configure_policy(&snap.tab_id, tighter).unwrap();
+    let wake_err = mgr2
+        .snapshot(&snap.tab_id)
+        .expect_err("hibernated tab must re-check blocked_domains on wake");
+    assert!(
+        wake_err.to_string().contains("blocked"),
+        "expected blocked policy error on wake, got: {wake_err}"
+    );
+
+    // 3. Non-Chromium takeover fallback uses strict `sandbox=""` (not allow-forms), and invalid
+    //    `answer_approval` values return 400 Bad Request (M2).
+    let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 10)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(DaemonState::new(
+        Arc::clone(&tabs),
+        format!("http://{addr}"),
+    ));
+    let server = tokio::spawn(serve_http(listener, app));
+
+    let opened = tabs
+        .lock()
+        .unwrap()
+        .open_tab(
+            Some("https://app.example/pay"),
+            Some("<button>Delete Account</button>"),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    let tk = tabs
+        .lock()
+        .unwrap()
+        .start_takeover(&opened.tab_id, &format!("http://{addr}"))
+        .unwrap();
+    let page = raw_http_request(addr, "GET", &format!("/takeover/{}", tk.token), None, None).await;
+    assert!(
+        page.contains(r#"<iframe sandbox="" srcdoc="#),
+        "fallback takeover iframe must use empty sandbox attribute"
+    );
+    assert!(
+        !page.contains(r#"sandbox="allow-forms""#),
+        "fallback takeover iframe must not enable allow-forms"
+    );
+    let form_key = extract_form_key(&page);
+    let body = format!("key={form_key}&answer=maybe");
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /takeover/{}/approvals/apr_dummy HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        tk.token,
+        body.len()
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    tcp.read_to_string(&mut resp).await.unwrap();
+    assert!(
+        resp.contains("400 Bad Request"),
+        "invalid answer_approval value must return 400, got: {resp}"
+    );
+    server.abort();
+}
