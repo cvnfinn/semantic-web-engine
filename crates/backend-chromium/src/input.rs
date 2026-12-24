@@ -51,9 +51,11 @@ fn find_spot<'a>(
     let middle = |[a, _, c, _]: &[(f64, f64); 4]| ((a.0 + c.0) / 2.0, (a.1 + c.1) / 2.0);
     let own = ask(info, "DOM.getBoxModel").and_then(|b| corners(&b["model"]["border"]));
     let away = |quad: &[(f64, f64); 4]| {
-        let ((x, y), [a, _, c, _]) = (middle(quad), quad);
+        let ((x, y), [a, b, _, d]) = (middle(quad), *quad);
         let own = own.as_ref().map_or((x, y), middle);
-        let empty = a.0 == c.0 || a.1 == c.1;
+        // Use cross-product quad area so 45-degree rotated controls are not falsely rejected as empty.
+        let area = ((b.0 - a.0) * (d.1 - a.1) - (b.1 - a.1) * (d.0 - a.0)).abs();
+        let empty = !area.is_finite() || area < 0.25;
         (empty, (x - own.0).hypot(y - own.1))
     };
     let mut quads = quads["quads"].as_array()?.iter().filter_map(corners);
@@ -176,10 +178,15 @@ pub fn resolve_target_center(
 }
 
 fn scroll_to(cdp: &CdpConnection, info: &NodeTargetInfo, viewport_w: f32, viewport_h: f32) {
-    let already_in_view = info.rect_vp.x >= 0.0
-        && info.rect_vp.y >= 4.0
-        && info.rect_vp.right() <= viewport_w
-        && info.rect_vp.bottom() <= viewport_h - 4.0;
+    let already_in_view = if let Some(spots) = find_spot(cdp, info, Place::Middle) {
+        let (x, y) = in_tab(&spots);
+        x >= 0.0 && y >= 4.0 && x <= viewport_w && y <= viewport_h - 4.0
+    } else {
+        info.rect_vp.x >= 0.0
+            && info.rect_vp.y >= 4.0
+            && info.rect_vp.right() <= viewport_w
+            && info.rect_vp.bottom() <= viewport_h - 4.0
+    };
     if !already_in_view {
         let _ = cdp.send(
             Some(&info.session_id),
@@ -229,7 +236,7 @@ pub fn dispatch_click_target(
     expected: Option<&Expected>,
 ) -> Result<bool, BackendError> {
     if let Some(expected) = expected {
-        return expected.click(cdp, session_id);
+        return expected.click(cdp, session_id, viewport_w, viewport_h);
     }
     let (x, y) = resolve_target_center(cdp, info, viewport_w, viewport_h);
     dispatch_mouse(cdp, session_id, "mouseMoved", x, y)?.wait(INPUT_TIMEOUT)?;
@@ -338,19 +345,27 @@ fn focused_field(
     // has them with `:not(p)`.
     let query = json!({ "query": "input:focus:not(p), textarea:focus:not(p)" });
     let search = ask("DOM.performSearch", query)?;
-    if search["resultCount"] == 0 {
-        return Ok(None);
+    let search_id = search["searchId"].as_str().map(String::from);
+    let result = if search["resultCount"] == 0 {
+        Ok(None)
+    } else {
+        let first = json!({ "searchId": search["searchId"], "fromIndex": 0, "toIndex": 1 });
+        ask("DOM.getSearchResults", first).and_then(|res| {
+            let found = &res["nodeIds"][0];
+            let field = &ask("DOM.describeNode", json!({ "nodeId": found }))?["node"];
+            let id = field["backendNodeId"].as_i64();
+            Ok(id.map(|backend_node_id| NodeTargetInfo {
+                backend_node_id,
+                tag: "input".into(),
+                input_type: attribute(field, "type").map(Into::into),
+                ..info.clone()
+            }))
+        })
+    };
+    if let Some(sid) = search_id {
+        let _ = ask("DOM.discardSearchResults", json!({ "searchId": sid }));
     }
-    let first = json!({ "searchId": search["searchId"], "fromIndex": 0, "toIndex": 1 });
-    let found = &ask("DOM.getSearchResults", first)?["nodeIds"][0];
-    let field = &ask("DOM.describeNode", json!({ "nodeId": found }))?["node"];
-    let id = field["backendNodeId"].as_i64();
-    Ok(id.map(|backend_node_id| NodeTargetInfo {
-        backend_node_id,
-        tag: "input".into(),
-        input_type: attribute(field, "type").map(Into::into),
-        ..info.clone()
-    }))
+    result
 }
 
 /// Fills an `<input>`, `<textarea>`, or contenteditable element natively with ZERO JS:
@@ -380,8 +395,11 @@ pub fn dispatch_fill_target(
     };
     let was_list = is_list()?;
     // Click inside too so custom inputs / focus listeners activate reliably. A field with something
-    // drawn over it is not clicked, but it has the focus already.
-    let _ = dispatch_click_target(cdp, session_id, info, viewport_w, viewport_h, expected);
+    // drawn over it is not clicked, but it has the focus already; propagate transport/fatal errors.
+    match dispatch_click_target(cdp, session_id, info, viewport_w, viewport_h, expected) {
+        Ok(_) | Err(BackendError::InvalidAction { .. }) | Err(BackendError::NodeNotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
     // The click on a list can open a field to search in it, like that of Select2, which can take a
     // moment to get the focus.
     for _ in 0..10 {
@@ -450,9 +468,16 @@ pub fn dispatch_fill_target(
         (true, Some(was)) => has_digit(&was) && !has_digit(&text),
         (true, None) => false,
         // An emptied editor can show a hint, and one for long texts only draws the lines around the
-        // cursor, which is at the end.
-        (false, Some(was)) => !solid(&was).contains(&solid(&text)),
-        (false, None) => !text.trim().is_empty() && solid(value).ends_with(&solid(&text)),
+        // cursor, which is at the end (require a substantial trailing match, never a 1-char suffix).
+        (false, Some(was)) => {
+            let st = solid(&text);
+            st.is_empty() || (!solid(&was).is_empty() && !solid(&was).contains(&st))
+        }
+        (false, None) => {
+            let st = solid(&text);
+            let sv = solid(value);
+            !st.is_empty() && sv.ends_with(&st) && st.chars().count() >= sv.chars().count().min(10)
+        }
     };
     if is_rest || is_same(&text, value) {
         return Ok(true);
@@ -462,11 +487,17 @@ pub fn dispatch_fill_target(
 }
 
 /// Whether a field that shows `text` holds `value`. A field can add signs, zeros and a unit, but
-/// `12.50` is not `1250`.
+/// `12.50` is not `1250`, `1,000` is not `1`, and `aliceexamplecom` is not `alice@example.com`.
 pub fn is_same(text: &str, value: &str) -> bool {
     let letters = |s: &str| {
         let s = s.chars().filter(|c| c.is_alphabetic());
         s.flat_map(char::to_lowercase).collect::<String>()
+    };
+    let text_sig = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphabetic() || matches!(c, '@' | '.' | '/' | ':' | '_' | '+'))
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
     };
     let runs = |s: &str| -> Vec<String> {
         let runs = s.split(|c: char| !c.is_numeric()).filter(|r| !r.is_empty());
@@ -482,7 +513,15 @@ pub fn is_same(text: &str, value: &str) -> bool {
     if word.is_empty() && asked.is_empty() || !word.is_empty() && word != letters(text) {
         return false;
     }
-    if let ([number, ..], can_be @ [_, ..]) = (&numbers(value)[..], &numbers(text)[..]) {
+    // For non-numeric text (emails, URLs, paths, identifiers), preserve structural punctuation.
+    if asked.is_empty() && shown.is_empty() && text_sig(value) != text_sig(text) {
+        return false;
+    }
+    let allow_ambiguous_decimal = value.contains('.') || value.contains(',');
+    if let ([number, ..], can_be @ [_, ..]) = (
+        &numbers(value, true)[..],
+        &numbers(text, allow_ambiguous_decimal)[..],
+    ) {
         return can_be.iter().any(|shown| padded(shown, number));
     }
     let mut pairs = shown.iter().zip(&asked);
@@ -498,7 +537,7 @@ pub fn is_same(text: &str, value: &str) -> bool {
 
 /// The numbers that `s` can be, without zeros at the end: first as in English, then with `,` as the
 /// point. None if there is something else between the digits.
-fn numbers(s: &str) -> Vec<String> {
+fn numbers(s: &str, allow_ambiguous_3digit_decimal: bool) -> Vec<String> {
     let is_digit = |c: char| c.is_ascii_digit();
     let (Some(mut start), Some(end)) = (s.find(is_digit), s.rfind(is_digit)) else {
         return Vec::new();
@@ -516,6 +555,7 @@ fn numbers(s: &str) -> Vec<String> {
     digits.retain(|c| !c.is_whitespace() && !"'’".contains(c));
     let read = |group: char, point: char| {
         let (whole, rest) = digits.split_once(point).unwrap_or((&digits, ""));
+        let had_group = whole.contains(group);
         // `0,125` and `1234,567` have no groups. In India, those before the last have two digits.
         let groups_fit = match whole.split(group).collect::<Vec<_>>()[..] {
             [first, ref middle @ .., last] => {
@@ -528,12 +568,38 @@ fn numbers(s: &str) -> Vec<String> {
         };
         let whole = whole.replace(group, "");
         let is_number = groups_fit && whole.chars().chain(rest.chars()).all(is_digit);
-        is_number.then(|| format!("{sign}{whole}.{}", rest.trim_end_matches('0')))
+        is_number.then(|| {
+            (
+                format!("{sign}{whole}.{}", rest.trim_end_matches('0')),
+                had_group,
+                rest.len(),
+            )
+        })
     };
-    [read(',', '.'), read('.', ',')]
-        .into_iter()
-        .flatten()
-        .collect()
+    let us = read(',', '.');
+    let eu = read('.', ',');
+    let mut out = Vec::new();
+    if let Some((val, _, rest_len)) = us.as_ref() {
+        // When `1.000` is a valid EU thousands group and the asked value had no separator (e.g. `1`),
+        // do not let the 3-digit decimal reading match bare `1` (1000x mismatch).
+        let skip = !allow_ambiguous_3digit_decimal
+            && *rest_len == 3
+            && eu.as_ref().is_some_and(|(_, had_g, _)| *had_g);
+        if !skip {
+            out.push(val.clone());
+        }
+    }
+    if let Some((val, _, rest_len)) = eu.as_ref() {
+        // When `1,000` is a valid US thousands group and the asked value had no separator (e.g. `1`),
+        // do not let the EU 3-digit decimal reading `1.` match bare `1` (1000x mismatch).
+        let skip = !allow_ambiguous_3digit_decimal
+            && *rest_len == 3
+            && us.as_ref().is_some_and(|(_, had_g, _)| *had_g);
+        if !skip {
+            out.push(val.clone());
+        }
+    }
+    out
 }
 
 /// The text in a field. `None` if the control is gone or not a field itself.
@@ -640,12 +706,29 @@ pub fn dispatch_select_target(
         let nodes = ax_nodes(cdp, &option)?;
         Ok(own(&nodes, &option).map(|n| ax_property(n, "selected") == true))
     };
-    // A list of several can have others selected as well.
+    // A list of several can have others selected as well (check live AX tree rather than stale snapshot).
     let is_other = |o: &SelectOptionInfo| o.backend_node_id != option.backend_node_id;
-    let others = info
-        .select_options
-        .iter()
-        .any(|o| o.selected && is_other(o));
+    let is_multiple = cdp
+        .send(
+            Some(&info.session_id),
+            "DOM.describeNode",
+            json!({ "backendNodeId": info.backend_node_id }),
+            INPUT_TIMEOUT,
+        )
+        .ok()
+        .is_some_and(|res| attribute(&res["node"], "multiple").is_some());
+    let others = if is_multiple {
+        ax_nodes(cdp, info).ok().is_some_and(|nodes| {
+            nodes.iter().any(|n| {
+                n["backendDOMNodeId"].as_i64() != Some(option.backend_node_id)
+                    && ax_property(n, "selected") == true
+            })
+        })
+    } else {
+        info.select_options
+            .iter()
+            .any(|o| o.selected && is_other(o))
+    };
     if !others && is_selected()? == Some(true) {
         return expected.map_or(Ok(true), |e| e.holds(cdp));
     }
@@ -758,11 +841,17 @@ pub fn dispatch_check_target(
     viewport_h: f32,
     expected: Option<&Expected>,
 ) -> Result<bool, BackendError> {
-    // `None` if the control is gone or has no such state. A box can also be `mixed`.
+    // `None` only when the control itself is gone from the DOM; if present without the desired
+    // `checked` state (including mixed/missing), report `Some(false)` so `comes_true` never falsely succeeds.
     let is_right = || -> Result<Option<bool>, BackendError> {
         let nodes = ax_nodes(cdp, info)?;
-        let checked = own(&nodes, info).and_then(|n| ax_property(n, "checked").as_str());
-        Ok(checked.map(|now| now == desired.to_string()))
+        let Some(me) = own(&nodes, info) else {
+            return Ok(None);
+        };
+        let checked = ax_property(me, "checked").as_str();
+        Ok(Some(
+            checked == Some(if desired { "true" } else { "false" }),
+        ))
     };
     if is_right()? == Some(true) {
         return expected.map_or(Ok(true), |e| e.holds(cdp));
@@ -889,18 +978,37 @@ pub fn map_key_spec(key: &str) -> (String, String, u32, Option<String>) {
         "PageUp" => ("PageUp".into(), "PageUp".into(), 33, None),
         "PageDown" => ("PageDown".into(), "PageDown".into(), 34, None),
         "Space" | " " => (" ".into(), "Space".into(), 32, Some(" ".into())),
+        "Shift" | "ShiftLeft" => ("Shift".into(), "ShiftLeft".into(), 16, None),
+        "ShiftRight" => ("Shift".into(), "ShiftRight".into(), 16, None),
+        "Control" | "ControlLeft" => ("Control".into(), "ControlLeft".into(), 17, None),
+        "ControlRight" => ("Control".into(), "ControlRight".into(), 17, None),
+        "Alt" | "AltLeft" => ("Alt".into(), "AltLeft".into(), 18, None),
+        "AltRight" => ("Alt".into(), "AltRight".into(), 18, None),
+        "Meta" | "MetaLeft" => ("Meta".into(), "MetaLeft".into(), 91, None),
+        "MetaRight" => ("Meta".into(), "MetaRight".into(), 92, None),
+        "CapsLock" => ("CapsLock".into(), "CapsLock".into(), 20, None),
+        "Pause" => ("Pause".into(), "Pause".into(), 19, None),
+        "PrintScreen" => ("PrintScreen".into(), "PrintScreen".into(), 44, None),
+        "ContextMenu" => ("ContextMenu".into(), "ContextMenu".into(), 93, None),
+        "NumLock" => ("NumLock".into(), "NumLock".into(), 144, None),
+        "ScrollLock" => ("ScrollLock".into(), "ScrollLock".into(), 145, None),
         other => {
             let mut chars = other.chars();
             let first = chars.next();
             let is_single_printable =
                 first.is_some_and(|c| !c.is_control()) && chars.next().is_none();
-            let function = other.strip_prefix('F').and_then(|n| n.parse::<u8>().ok());
+            let function = other
+                .strip_prefix('F')
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|&n| (1..=24).contains(&n));
             let vk = match function {
                 Some(n) => 111 + u32::from(n),
-                // As a number, `.` would be Delete and `'` the right arrow.
-                None => first
+                // Only compute alphanumeric VK for single printable characters so named keys
+                // never alias letter keys (e.g. `Control` -> `VK_C`).
+                None if is_single_printable => first
                     .filter(char::is_ascii_alphanumeric)
                     .map_or(0, |c| c.to_ascii_uppercase() as u32),
+                None => 0,
             };
             let code = if let Some(c) = first.filter(|_| is_single_printable) {
                 if c.is_ascii_alphabetic() {
@@ -1141,7 +1249,7 @@ fn same_text(now: &str, was: &str) -> bool {
 }
 
 fn all_same(now: &[String], was: &[String]) -> bool {
-    now.iter().zip(was).all(|(now, was)| same_text(now, was))
+    now.len() == was.len() && now.iter().zip(was).all(|(now, was)| same_text(now, was))
 }
 
 /// Whether all that was said still is. As the mouse goes down, a menu or a message can come to it,
@@ -1169,10 +1277,19 @@ impl Expected<'_> {
 
     /// Clicks the control if, with the mouse there, the click goes to it and all of it still says
     /// the same.
-    fn click(&self, cdp: &CdpConnection, session_id: &str) -> Result<bool, BackendError> {
+    fn click(
+        &self,
+        cdp: &CdpConnection,
+        session_id: &str,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Result<bool, BackendError> {
         // The box behind a drawn one cannot be clicked, but its label can. Of a link that is cut
         // off with `…`, only one end is in sight.
-        let control = &self.boxes[0];
+        let Some(control) = self.boxes.first() else {
+            return Ok(false);
+        };
+        scroll_to(cdp, control, viewport_w, viewport_h);
         let labels = self.boxes[1..].iter().filter(|b| b.tag == "label");
         let places = [(control, Place::Middle)]
             .into_iter()
@@ -1183,12 +1300,19 @@ impl Expected<'_> {
             let Some(spots) = find_spot(cdp, at, place) else {
                 continue;
             };
+            let Some(first_spot) = spots.first() else {
+                continue;
+            };
             let (x, y) = in_tab(&spots);
+            if x < 0.0 || y < 0.0 || x > viewport_w || y > viewport_h {
+                continue;
+            }
             dispatch_mouse(cdp, session_id, "mouseMoved", x, y)?.wait(INPUT_TIMEOUT)?;
             // What is still coming in from the side has moved on by now.
             let near = |(a, b): (&Spot, &Spot)| (a.x - b.x).hypot(a.y - b.y) < 4.0;
             let now = find_spot(cdp, at, place);
-            if !now.is_some_and(|now| now.iter().zip(&spots).all(near)) {
+            if !now.is_some_and(|now| now.len() == spots.len() && now.iter().zip(&spots).all(near))
+            {
                 return Ok(false);
             }
             let Some(hit) = node_hit(start_hits(cdp, &spots)?, &spots) else {
@@ -1196,7 +1320,7 @@ impl Expected<'_> {
             };
             // Chrome takes this id away from a node that the page takes out, also if it puts it in
             // again.
-            let mut id = cdp.node_id(spots[0].session, hit)?;
+            let mut id = cdp.node_id(first_spot.session, hit)?;
             // The texts are read last, because they are what a redraw changes.
             let Some(now) = read_live(cdp, self.boxes)? else {
                 return Ok(false);
@@ -1207,9 +1331,11 @@ impl Expected<'_> {
             if let Some((places, nodes)) = now.inner.iter().find(|(_, nodes)| nodes.contains(&hit))
             {
                 // It is no other control if it is all there is to click.
-                in_front.push(nodes[0]);
-                lands = in_front.iter().filter(|n| **n == nodes[0]).count() == *places;
-            } else if !lands && shows_text_of(cdp, spots[0].session, hit, &now.control)? {
+                if let Some(&first_inner) = nodes.first() {
+                    in_front.push(first_inner);
+                    lands = in_front.iter().filter(|n| **n == first_inner).count() == *places;
+                }
+            } else if !lands && shows_text_of(cdp, first_spot.session, hit, &now.control)? {
                 // That took a moment, so the texts are read again.
                 same = self.holds(cdp)?;
                 lands = true;
@@ -1223,53 +1349,74 @@ impl Expected<'_> {
             // A click on a `::before`, which can go away while the button is pressed, is one on the
             // element that has it.
             if let Some((_, element)) = now.drawn.iter().find(|(drawn, _)| *drawn == hit) {
-                id = cdp.node_id(spots[0].session, *element)?;
+                id = cdp.node_id(first_spot.session, *element)?;
             }
 
             dispatch_mouse(cdp, session_id, "mousePressed", x, y)?.wait(INPUT_TIMEOUT)?;
-            // By that a field can lose the focus and show a message, which moves the control. Or the
-            // control is gone, because its list closes.
-            let now = find_spot(cdp, at, place);
-            let live = match now {
-                Some(_) => read_live(cdp, self.boxes)?,
-                None => None,
-            };
-            // A cell that was empty and now has a text still says all that it said.
-            let same = now.is_none()
-                || live.as_ref().is_some_and(|live| {
-                    let mut both = live.texts.iter().zip(self.texts).enumerate();
-                    both.all(|(i, (now, was))| {
-                        still_says(now, was) && (i == 0 || !was.is_empty() || now.is_empty())
-                    })
-                });
-            // Some lists open or close as the mouse goes down, and some tabs are chosen. More than
-            // that is not to be done.
-            let done = live.as_ref().is_some_and(|live| live.states != states);
-            // It can be out of the window or under a footer now. If it did not move, what is in front
-            // of it is a list that it opened.
-            let lost = match &now {
-                Some(to) if same && !done && !to.iter().zip(&spots).all(near) => {
-                    let own = live.map(|live| live.control).unwrap_or_default();
-                    let at = node_hit(start_hits(cdp, to)?, to);
-                    !at.is_some_and(|at| at == hit || own.contains(&at))
+
+            // Once `mousePressed` is sent, guarantee `mouseReleased` always runs (releasing off-page
+            // at (-1, -1) on any error or vanished control so the left button is never stuck depressed
+            // and never releases onto a replacement button).
+            let post_press: Result<_, BackendError> = (|| {
+                let now = find_spot(cdp, at, place);
+                let live = match now {
+                    Some(_) => read_live(cdp, self.boxes)?,
+                    None => None,
+                };
+                // A cell that was empty and now has a text still says all that it said.
+                let same = now.is_none()
+                    || live.as_ref().is_some_and(|live| {
+                        live.texts.len() == self.texts.len()
+                            && live.texts.iter().zip(self.texts).enumerate().all(
+                                |(i, (now, was))| {
+                                    still_says(now, was)
+                                        && (i == 0 || !was.is_empty() || now.is_empty())
+                                },
+                            )
+                    });
+                // Some lists open or close as the mouse goes down, and some tabs are chosen. More than
+                // that is not to be done.
+                let done = live.as_ref().is_some_and(|live| live.states != states);
+                // It can be out of the window or under a footer now. If it did not move, what is in front
+                // of it is a list that it opened.
+                let lost = match &now {
+                    Some(to)
+                        if same
+                            && !done
+                            && !(to.len() == spots.len() && to.iter().zip(&spots).all(near)) =>
+                    {
+                        let own = live.map(|live| live.control).unwrap_or_default();
+                        let at = node_hit(start_hits(cdp, to)?, to);
+                        !at.is_some_and(|at| at == hit || own.contains(&at))
+                    }
+                    _ => false,
+                };
+                // Chrome sends no click if the page took out what the mouse went down on.
+                let node = json!({ "nodeId": id });
+                let node = cdp.send(
+                    Some(first_spot.session),
+                    "DOM.describeNode",
+                    node,
+                    INPUT_TIMEOUT,
+                );
+                let taken_out = id != 0 && node.is_err_and(|e| is_gone(&e));
+                Ok((now, same, done, lost, taken_out))
+            })();
+
+            let (now, same, done, lost, taken_out) = match post_press {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = dispatch_mouse(cdp, session_id, "mouseReleased", -1.0, -1.0)
+                        .and_then(|r| r.wait(INPUT_TIMEOUT));
+                    return Err(err);
                 }
-                _ => false,
             };
-            // Chrome sends no click if the page took out what the mouse went down on.
-            let node = json!({ "nodeId": id });
-            let node = cdp.send(
-                Some(spots[0].session),
-                "DOM.describeNode",
-                node,
-                INPUT_TIMEOUT,
-            );
-            let taken_out = id != 0 && node.is_err_and(|e| is_gone(&e));
-            let (x, y) = match &now {
+
+            let (rx, ry) = match &now {
                 Some(spots) if same && !lost => in_tab(spots),
-                Some(_) => (-1.0, -1.0),
-                None => (x, y),
+                Some(_) | None => (-1.0, -1.0),
             };
-            dispatch_mouse(cdp, session_id, "mouseReleased", x, y)?.wait(INPUT_TIMEOUT)?;
+            dispatch_mouse(cdp, session_id, "mouseReleased", rx, ry)?.wait(INPUT_TIMEOUT)?;
             if now.is_none() || same && !done && taken_out {
                 return Err(BackendError::NodeNotFound(control.key));
             }
@@ -1341,8 +1488,30 @@ mod tests {
             ("1234567", "1234,567"),
             ("0.250", "250"),
             ("0,012 kg", "12"),
+            ("1,000", "1"),
+            ("10,000", "10"),
+            ("1.000", "1"),
+            ("aliceexamplecom", "alice@example.com"),
+            ("https://evilcom", "https://evil.com"),
         ] {
             assert!(!is_same(shown, asked), "{shown} is not {asked}");
         }
+    }
+
+    #[test]
+    fn map_key_spec_handles_modifiers_and_function_key_bounds() {
+        use super::map_key_spec;
+        assert_eq!(map_key_spec("Control").2, 17);
+        assert_eq!(map_key_spec("Alt").2, 18);
+        assert_eq!(map_key_spec("Shift").2, 16);
+        assert_eq!(map_key_spec("Meta").2, 91);
+        assert_eq!(map_key_spec("CapsLock").2, 20);
+        assert_eq!(map_key_spec("Control").3, None);
+        assert_eq!(map_key_spec("F1").2, 112);
+        assert_eq!(map_key_spec("F12").2, 123);
+        assert_eq!(map_key_spec("F24").2, 135);
+        assert_eq!(map_key_spec("F0").2, 0);
+        assert_eq!(map_key_spec("F25").2, 0);
+        assert_eq!(map_key_spec("UnknownKey").2, 0);
     }
 }

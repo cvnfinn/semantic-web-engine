@@ -584,6 +584,7 @@ pub fn compute_layout_frame(
             title_attr: node.attrs.get("title").cloned(),
             select_options: node.select_options.clone(),
             select_option_values: node.select_option_values.clone(),
+            select_option_disabled: node.select_option_disabled.clone(),
             rect: emitted_rect,
             clip_rect: raw_clips[idx],
             style: ComputedStyleSummary {

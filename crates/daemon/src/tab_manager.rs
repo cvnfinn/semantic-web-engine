@@ -2235,6 +2235,10 @@ impl TabManager {
         let open = policy.pending_approvals.values();
         let open = open.filter(|p| !policy.approved_tokens.contains(&p.token));
         let form = |p: &PendingApproval| {
+            let mut masked_summary = p.action_summary.clone();
+            let mut masked_url = p.url.clone();
+            tab.extractor.mask(&mut masked_summary);
+            tab.extractor.mask(&mut masked_url);
             format!(
                 "<form class=\"ask\" method=\"POST\" action=\"/takeover/{}/approvals/{}\">{key}\
                  The agent asks to <strong>{}</strong> on {} \
@@ -2242,8 +2246,8 @@ impl TabManager {
                  <button name=\"answer\" value=\"deny\">Deny</button></form>",
                 html_escape(token),
                 html_escape(&p.token),
-                html_escape(&p.action_summary),
-                html_escape(&p.url)
+                html_escape(&masked_summary),
+                html_escape(&masked_url)
             )
         };
         let mut asks: String = open.map(form).collect();

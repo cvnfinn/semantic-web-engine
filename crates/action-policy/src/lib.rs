@@ -1,6 +1,6 @@
 use backend_trait::{BackendError, EngineBackend, EngineCommand, RawLayoutFrame, RawNodeKey};
 use diff_engine::SettleDiffEngine;
-use extractor::{page_texts, row_text, same, SemanticExtractor, MAX_CANDIDATES};
+use extractor::{page_texts, row_text, SemanticExtractor, MAX_CANDIDATES};
 pub use extractor::{Target, TargetRole};
 use semantic_ir::{
     BatchSummary, InputKind, Rect, SemanticDiff, SemanticFrame, SemanticNode, SemanticRole,
@@ -500,12 +500,33 @@ impl SafetyPolicy {
             if let Some(pending) = same {
                 return PolicyDecision::RequireApproval(pending.clone());
             }
-            // Cap unapproved pending token accumulation to prevent unbounded memory growth.
+            // Cap both unapproved and approved token accumulation to prevent unbounded memory growth.
             if self.pending_approvals.len() >= 1024 {
                 self.pending_approvals
                     .retain(|k, _| self.approved_tokens.contains(k));
                 self.pending_created
                     .retain(|k, _| self.pending_approvals.contains_key(k));
+            }
+            if self.approved_tokens.len() >= 256 {
+                let mut by_age: Vec<(String, Instant)> = self
+                    .approved_tokens
+                    .iter()
+                    .map(|k| {
+                        let ts = self
+                            .pending_created
+                            .get(k)
+                            .copied()
+                            .unwrap_or_else(Instant::now);
+                        (k.clone(), ts)
+                    })
+                    .collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let drop_n = by_age.len().saturating_sub(255);
+                for (old_k, _) in by_age.into_iter().take(drop_n) {
+                    self.approved_tokens.remove(&old_k);
+                    self.pending_approvals.remove(&old_k);
+                    self.pending_created.remove(&old_k);
+                }
             }
             let token = format!("apr_{}", Uuid::new_v4().simple());
             let pending = PendingApproval {
@@ -1235,19 +1256,82 @@ fn pressed(
     }
 }
 
-/// The steps that fill in a form. Fails unless each field is one control that can hold its value.
+/// Validates that a `<select>` option string uniquely matches an enabled option (mirroring
+/// `backend-chromium`'s `find_option` rules) before `fill_form` mutates any field.
+fn validate_select_option(
+    boxed: &backend_trait::RawLayoutBox,
+    desired: &str,
+) -> Result<(), String> {
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (exact, folded) = (words(desired), words(desired).to_lowercase());
+    let start = exact.strip_suffix('…').filter(|s| s.chars().count() > 38);
+    let mut enabled: Vec<(String, String)> = Vec::new();
+    for (i, opt_text) in boxed.select_options.iter().enumerate() {
+        if boxed
+            .select_option_disabled
+            .get(i)
+            .copied()
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let val = boxed
+            .select_option_values
+            .get(i)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| opt_text.clone());
+        enabled.push((words(opt_text), words(&val)));
+    }
+    type OptPred<'a> = &'a dyn Fn(&(String, String)) -> bool;
+    let tests: [OptPred<'_>; 5] = [
+        &|(t, _)| *t == exact,
+        &|(t, _)| t.to_lowercase() == folded,
+        &|(_, v)| *v == exact,
+        &|(_, v)| v.to_lowercase() == folded,
+        &|(t, _)| start.is_some_and(|p| t.starts_with(p)),
+    ];
+    let found = tests
+        .into_iter()
+        .map(|test| enabled.iter().filter(|o| test(o)).collect::<Vec<_>>())
+        .find(|f| !f.is_empty())
+        .unwrap_or_default();
+    let is_alike = |a: &&(String, String), b: &&(String, String)| {
+        a.1 == b.1 && !matches!(a.1.as_str(), "" | "[object Object]")
+    };
+    match found[..] {
+        [_] => Ok(()),
+        [first, ..] if found.iter().all(|o| is_alike(o, &first)) => Ok(()),
+        [] => Err(format!("it has no enabled option {desired:?}")),
+        _ => {
+            let values: Vec<String> = found.iter().map(|(_, v)| format!("`{v}`")).collect();
+            Err(format!(
+                "{} options say `{desired}`, give one of their values: {}",
+                values.len(),
+                values.join(", ")
+            ))
+        }
+    }
+}
+
+/// The steps that fill in a form. Fails unless each field is one control that can hold its value,
+/// is unobstructed when in view, and passes policy checks so partial fills never occur.
 fn form_steps(
     extractor: &SemanticExtractor,
     raw: &RawLayoutFrame,
     fields: &[FormField],
     under: Option<&str>,
+    policy: &mut SafetyPolicy,
+    approval_token: Option<&str>,
 ) -> Result<Vec<ActionOp>, BatchHalt> {
     let page = extractor.whole_page(raw);
+    let vp_rect = raw.viewport.viewport_rect();
     let refuse = |field: &FormField, why: &str| BatchHalt::BackendError {
         message: format!("{:?}: {why}, so nothing was filled in", field.label),
     };
     let mut used = HashSet::new();
     let mut steps = Vec::new();
+    let mut dry_policy = policy.clone();
     for field in fields {
         let roles = [TargetRole::Input, TargetRole::Select, TargetRole::Switch];
         let target = |role| Target {
@@ -1300,6 +1384,17 @@ fn form_steps(
                 ),
             });
         }
+        // Pre-check occlusion for in-viewport controls so a later occluded field does not cause
+        // earlier fields to be partially written before halting.
+        let (cx, cy) = boxed.rect.center();
+        if vp_rect.contains_point(cx, cy) {
+            if let Some(occluder) = extractor.check_target_occlusion(raw, key) {
+                return Err(BatchHalt::OccludedBy {
+                    id: node.handle.unwrap_or(0),
+                    occluder,
+                });
+            }
+        }
         let ticks = node.state.checked.is_some()
             || matches!(
                 node.role,
@@ -1311,6 +1406,9 @@ fn form_steps(
             _ if node.state.disabled || node.state.readonly => "it is disabled or readonly".into(),
             (Some(_), _) if ticks => "it needs `checked`".into(),
             (None, _) if !ticks => "it needs `value`".into(),
+            (None, SemanticRole::Input(InputKind::Radio)) if field.checked != Some(true) => {
+                "a radio button cannot be unchecked directly".into()
+            }
             (None, _) => String::new(),
             (_, SemanticRole::Input(InputKind::Date)) => {
                 "a date or time takes one `key_press` for each digit".into()
@@ -1321,18 +1419,8 @@ fn form_steps(
             (_, SemanticRole::Select) if options.is_empty() => {
                 "it is a list of the page's own, open it and click the option".into()
             }
-            (Some(v), SemanticRole::Select)
-                if !options.iter().any(|o| same(o, v))
-                    && !boxed.select_option_values.iter().any(|o| same(o, v))
-                    && !v
-                        .trim()
-                        .strip_suffix('…')
-                        .filter(|s| s.chars().count() > 38)
-                        .is_some_and(|prefix| {
-                            options.iter().any(|o| o.trim().starts_with(prefix))
-                        }) =>
-            {
-                format!("it has no option {v:?}")
+            (Some(v), SemanticRole::Select) => {
+                validate_select_option(boxed, v).err().unwrap_or_default()
             }
             _ => String::new(),
         };
@@ -1353,10 +1441,27 @@ fn form_steps(
                 checked: checked == Some(true),
             },
         };
-        steps.push(ActionOp::At {
+        let step_op = ActionOp::At {
             target: target(role),
             op: Box::new(op),
-        });
+        };
+        // Pre-check safety policy (e.g., login approval gate on a later password field) before any
+        // field in the form is mutated.
+        match dry_policy.evaluate_action(&step_op, Some(node), &raw.url, approval_token) {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny(message) => {
+                return Err(BatchHalt::PolicyDenied { message });
+            }
+            PolicyDecision::RequireApproval(_) => {
+                // Record the pending approval on the real policy so the human can approve it.
+                if let PolicyDecision::RequireApproval(pending) =
+                    policy.evaluate_action(&step_op, Some(node), &raw.url, approval_token)
+                {
+                    return Err(BatchHalt::ApprovalRequired { pending });
+                }
+            }
+        }
+        steps.push(step_op);
     }
     Ok(steps)
 }
@@ -1433,13 +1538,23 @@ pub fn execute_batch(
         }
         let mut raw = backend.layout_frame()?;
         if let ActionOp::FillForm { fields, under } = step {
-            match form_steps(extractor, &raw, fields, under.as_deref()) {
+            let form_approval = if had_mutation { None } else { approval_token };
+            match form_steps(
+                extractor,
+                &raw,
+                fields,
+                under.as_deref(),
+                policy,
+                form_approval,
+            ) {
                 Ok(steps) => {
-                    dialogs.splice(
-                        idx..=idx,
-                        steps.iter().map(|_| dialogs[idx]).collect::<Vec<_>>(),
-                    );
+                    let first_dialog = dialogs[idx];
+                    let spliced_dialogs: Vec<Option<&str>> = (0..steps.len())
+                        .map(|i| if i == 0 { first_dialog } else { None })
+                        .collect();
+                    dialogs.splice(idx..=idx, spliced_dialogs);
                     ops.splice(idx..=idx, steps.into_iter().map(Cow::Owned));
+                    tries = 0;
                 }
                 Err(reason) => halt = Some(reason),
             }
@@ -1775,11 +1890,30 @@ pub fn execute_batch(
             ActionOp::At { target, .. } if target.row.iter().flatten().next().is_some() => false,
             ActionOp::At { target, .. } => backend.layout_frame().is_ok_and(|now| {
                 let left = extractor.find_target(&now, target, false).matches;
-                left.iter().all(was_there)
+                if left.is_empty() {
+                    // Dropdown/menu options (and standalone option buttons when no earlier step in
+                    // the batch could have triggered an `onblur` removal) legitimately remove
+                    // themselves on mousedown; links and post-fill buttons vanishing must halt.
+                    target.role == TargetRole::MenuItem
+                        || (target.role == TargetRole::Button && completed == 0)
+                } else {
+                    left.iter().all(was_there)
+                }
             }),
             _ => false,
         };
-        let undone = matches!(ran, Ok(false) | Err(BackendError::InvalidAction { .. }));
+        // Only treat an execution failure as `undone` (not sent to the page) when the action was
+        // aborted before taking effect (e.g. `mouseReleased(-1, -1)` on mousedown shift). Post-
+        // `insertText` readback and post-click check/select failures MUST keep `sent = true` and
+        // MUST NOT restore consumed approvals.
+        let undone = matches!(ran, Ok(false))
+            || matches!(
+                &ran,
+                Err(BackendError::InvalidAction { reason, .. })
+                    if !reason.contains("holds `")
+                        && !reason.contains("was clicked, but is still")
+                        && !reason.contains("was clicked, but is not selected")
+            );
         if let Some(before) = before.filter(|_| undone) {
             // An approval used up above was for an op that did not run.
             *policy = before;
@@ -2215,5 +2349,42 @@ mod tests {
             ),
             PolicyDecision::RequireApproval(_)
         ));
+    }
+
+    #[test]
+    fn wave2_validate_select_option_rejects_disabled_and_ambiguous_options() {
+        let boxed = backend_trait::RawLayoutBox {
+            select_options: vec![
+                "Free Plan".into(),
+                "Pro  Plan".into(),
+                "Enterprise".into(),
+                "Enterprise".into(),
+            ],
+            select_option_values: vec![
+                "free".into(),
+                "pro".into(),
+                "ent_us".into(),
+                "ent_eu".into(),
+            ],
+            select_option_disabled: vec![true, false, false, false],
+            ..Default::default()
+        };
+
+        assert!(
+            validate_select_option(&boxed, "Free Plan").is_err(),
+            "disabled option must be rejected before fill_form mutates earlier fields"
+        );
+        assert!(
+            validate_select_option(&boxed, "Pro Plan").is_ok(),
+            "whitespace-normalized enabled option must match"
+        );
+        assert!(
+            validate_select_option(&boxed, "Enterprise").is_err(),
+            "ambiguous duplicate option labels with distinct values must be rejected"
+        );
+        assert!(
+            validate_select_option(&boxed, "ent_eu").is_ok(),
+            "disambiguating by option value must succeed"
+        );
     }
 }

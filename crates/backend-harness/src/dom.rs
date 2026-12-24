@@ -30,6 +30,7 @@ pub struct DomNode {
     pub is_skipped_asset: bool,
     pub select_options: Vec<String>,
     pub select_option_values: Vec<String>,
+    pub select_option_disabled: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +112,7 @@ impl DomDocument {
                     is_skipped_asset: false,
                     select_options: Vec::new(),
                     select_option_values: Vec::new(),
+                    select_option_disabled: Vec::new(),
                 });
             }
             NodeData::Text { contents } => {
@@ -132,6 +134,7 @@ impl DomDocument {
                     is_skipped_asset: false,
                     select_options: Vec::new(),
                     select_option_values: Vec::new(),
+                    select_option_disabled: Vec::new(),
                 });
                 return idx;
             }
@@ -232,6 +235,7 @@ impl DomDocument {
                     is_skipped_asset,
                     select_options: Vec::new(),
                     select_option_values: Vec::new(),
+                    select_option_disabled: Vec::new(),
                 });
 
                 // Collect <title> and <style> inner text directly.
@@ -264,6 +268,7 @@ impl DomDocument {
                     is_skipped_asset: false,
                     select_options: Vec::new(),
                     select_option_values: Vec::new(),
+                    select_option_disabled: Vec::new(),
                 });
                 return idx;
             }
@@ -293,12 +298,14 @@ impl DomDocument {
             if self.nodes[i].tag == "select" {
                 let mut opts = Vec::new();
                 let mut opt_values = Vec::new();
+                let mut opt_disabled = Vec::new();
                 let mut selected_val = None;
                 let kids = self.nodes[i].children.clone();
                 for &c in &kids {
                     if self.nodes[c].tag == "option" {
                         let txt = self.collect_subtree_text(c);
                         let attr_val = self.nodes[c].attrs.get("value").cloned();
+                        let is_disabled = self.nodes[c].attrs.contains_key("disabled");
                         let label = if txt.is_empty() {
                             attr_val.clone().unwrap_or_default()
                         } else {
@@ -312,6 +319,7 @@ impl DomDocument {
                         } else {
                             opt_values.push(label.clone());
                         }
+                        opt_disabled.push(is_disabled);
                         opts.push(label);
                     }
                 }
@@ -320,6 +328,7 @@ impl DomDocument {
                 }
                 self.nodes[i].select_options = opts;
                 self.nodes[i].select_option_values = opt_values;
+                self.nodes[i].select_option_disabled = opt_disabled;
                 if self.nodes[i].runtime_value.is_none() {
                     self.nodes[i].runtime_value = selected_val;
                 }
@@ -396,6 +405,7 @@ impl DomDocument {
             is_skipped_asset: false,
             select_options: Vec::new(),
             select_option_values: Vec::new(),
+            select_option_disabled: Vec::new(),
         });
         self.nodes[idx].children = vec![text_idx];
     }

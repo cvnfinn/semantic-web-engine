@@ -132,6 +132,8 @@ pub struct RawLayoutBox {
     pub title_attr: Option<String>,
     pub select_options: Vec<String>,
     pub select_option_values: Vec<String>,
+    #[serde(default)]
+    pub select_option_disabled: Vec<bool>,
     /// Exact CSS pixel box in viewport coordinates (`y` already offset by `scroll_y_px`).
     pub rect: Rect,
     /// Effective clipping rectangle inherited from `overflow: hidden/scroll/clip` ancestors.
@@ -173,6 +175,7 @@ impl Default for RawLayoutBox {
             title_attr: None,
             select_options: Vec::new(),
             select_option_values: Vec::new(),
+            select_option_disabled: Vec::new(),
             rect: Rect::default(),
             clip_rect: None,
             style: ComputedStyleSummary::default(),

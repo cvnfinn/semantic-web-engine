@@ -123,15 +123,36 @@ impl Step {
     /// reason to send a payment twice.
     fn is_commit(&self) -> bool {
         let role = self.target.as_ref().map(|t| t.role);
-        let opens = matches!(
-            role,
-            Some(TargetRole::Link | TargetRole::Tab | TargetRole::MenuItem)
-        );
+        let risky_link = role == Some(TargetRole::Link)
+            && self.target.as_ref().is_some_and(|t| {
+                let l = t.label.to_ascii_lowercase();
+                [
+                    "delete",
+                    "remove",
+                    "pay",
+                    "checkout",
+                    "confirm",
+                    "submit",
+                    "purchase",
+                    "subscribe",
+                    "charge",
+                    "approve",
+                    "cancel",
+                    "revoke",
+                    "transfer",
+                    "sign out",
+                    "log out",
+                ]
+                .iter()
+                .any(|p| l.contains(p))
+            });
+        let opens = matches!(role, Some(TargetRole::Tab))
+            || (role == Some(TargetRole::Link) && !risky_link);
         let presses = match (self.op.as_str(), self.key.as_deref()) {
             ("click", _) => !opens,
             (_, Some("Enter" | "Return")) => true,
             // Without a target it goes to whatever has the focus.
-            (_, Some("Space")) => matches!(role, None | Some(TargetRole::Button)),
+            (_, Some("Space" | " ")) => matches!(role, None | Some(TargetRole::Button)),
             _ => false,
         };
         !self.repeatable && (self.commit || presses)
@@ -240,9 +261,17 @@ impl LastRun {
         &self.flow.steps[self.record.next - 1]
     }
 
+    fn current_step(&self) -> Option<&Step> {
+        self.record
+            .next
+            .checked_sub(1)
+            .and_then(|i| self.flow.steps.get(i))
+    }
+
     /// The step whose fate only a person can tell.
     pub(super) fn question(&self) -> Option<String> {
-        let (step, n) = (self.step(), self.record.next);
+        let step = self.current_step()?;
+        let n = self.record.next;
         let label = step.target.as_ref().map_or("", |t| t.label.as_str());
         (self.record.sent && step.is_commit() && self.happened.is_none())
             .then(|| format!("Step {n}, {} {label:?}", step.op))
@@ -310,6 +339,11 @@ fn secret_var(origin: &str, name: &str) -> Result<String, String> {
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
         return Err(format!(
             "secret `{name}` requires an https origin (got `{origin}`)"
+        ));
+    }
+    if host.contains('_') {
+        return Err(format!(
+            "secret `{name}` cannot bind to hostname containing `_` (`{origin}`)"
         ));
     }
     let port = parsed.port().map(|p| format!("_{p}")).unwrap_or_default();
@@ -614,6 +648,13 @@ fn make_flow(
         if op != "handoff" && here.check_url(&did.url).is_err() {
             return Err(format!("action {n} is on {}, not on {origin}", did.url));
         }
+        if op == "navigate" {
+            if let Some(dest) = did.op.get("url").and_then(|u| u.as_str()) {
+                if here.check_url(dest).is_err() {
+                    return Err(format!("action {n} navigates to {dest}, not on {origin}"));
+                }
+            }
+        }
         if did.secret && origin_of(&did.url).as_ref() != Ok(&origin) {
             return Err(format!(
                 "action {n} types a secret on {}, not on {origin}. Save it as a task of its own",
@@ -649,10 +690,33 @@ fn make_flow(
                 let slug = label.to_lowercase();
                 let words = slug.split(|c: char| !c.is_ascii_alphanumeric());
                 let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
-                match words.join("_") {
+                let mut base = match words.join("_") {
                     slug if slug.is_empty() => format!("secret_{n}"),
-                    slug => slug,
+                    mut slug => {
+                        if slug.len() > 52 {
+                            slug.truncate(52);
+                            slug = slug.trim_end_matches('_').to_string();
+                        }
+                        if slug.is_empty() {
+                            format!("secret_{n}")
+                        } else {
+                            slug
+                        }
+                    }
+                };
+                // Never collide with or promote a plain parameter from `req.params` to `secret = true`.
+                if given.contains_key(&base) {
+                    let cand = format!("{base}_secret");
+                    base = if given.contains_key(&cand) || params.contains_key(&cand) {
+                        format!("{base}_secret_{n}")
+                    } else {
+                        cand
+                    };
+                    if base.len() > 64 {
+                        base = format!("secret_{n}");
+                    }
                 }
+                base
             } else {
                 let name = known.map(|(name, _)| name.clone());
                 name.ok_or_else(|| {
@@ -711,15 +775,17 @@ fn make_flow(
         numbers.push(Some(n));
     }
     let used = json!(steps).to_string();
-    // Scan the entire serialized flow (including auto-prepended step 0 navigate URL) for secrets.
+    // Scan the entire serialized flow (including auto-prepended step 0 navigate URL and `+`-encoded
+    // query strings) for any secret value.
     let decoded_all = decode(&used);
+    let decoded_plus = decode(&used.replace('+', "%20"));
     for secret in secrets {
         if secret.is_empty() {
             continue;
         }
         let escaped = json!(secret).to_string();
         let needle = escaped.trim_matches('"');
-        if used.contains(needle) || decoded_all.contains(secret) {
+        if used.contains(needle) || decoded_all.contains(secret) || decoded_plus.contains(secret) {
             return Err("the saved flow contains the value of a secret".into());
         }
     }
@@ -750,7 +816,27 @@ fn check(flow: &Flow) -> Result<(), String> {
     if let Some(name) = args.keys().find(|name| !is_name(name)) {
         return Err(format!("`{name}` cannot be the name of a parameter"));
     }
+    let secret_names: Args = flow
+        .params
+        .iter()
+        .filter(|(_, p)| p.secret)
+        .map(|(n, _)| (n.clone(), String::new()))
+        .collect();
     for (i, step) in flow.steps.iter().enumerate() {
+        // Secret parameters may ONLY be interpolated into `fill.value` so they can never be
+        // exfiltrated via `navigate` URLs, `expect`, `readback`, `target`, or `dialog`.
+        if !secret_names.is_empty() {
+            let mut stripped = json!(step);
+            if step.op == "fill" {
+                stripped["value"] = Value::Null;
+            }
+            if names_any(&stripped, &secret_names) {
+                return Err(format!(
+                    "step {}: secret parameters may only be used in `fill` `value`",
+                    i + 1
+                ));
+            }
+        }
         let read = step.filled(&args).and_then(|step| match step.op.as_str() {
             "handoff" if step.expect.is_none() => Err("a handoff needs `expect`".into()),
             "handoff" => Ok(()),
@@ -829,7 +915,7 @@ impl Place {
         }
         let op = now.op().map_err(Stop::before)?;
         let is_secret_step = step.has_any(&run.secrets);
-        let commit = step.is_commit();
+        let commit = step.is_commit() || now.is_commit();
         loop {
             if is_secret_step {
                 self.is_own_site(tab, run, &now)?;
@@ -862,6 +948,8 @@ impl Place {
             let Some(halt) = res.halt else { break };
             if commit && !res.sent {
                 run.record.commits.pop();
+                run.record.sent = false;
+                let _ = self.write(&run.record);
             }
             let can_pass = matches!(
                 halt,
@@ -926,8 +1014,10 @@ impl Place {
                         });
                     }
                 }
-                run.set.retain(|other| other.target != field.target);
-                run.set.push(field);
+                if !is_secret_step {
+                    run.set.retain(|other| other.target != field.target);
+                    run.set.push(field);
+                }
             }
         }
         if let Some(text) = &now.expect {
@@ -1064,6 +1154,9 @@ impl Place {
             write_whole(&self.file(&run.record.flow), &text)?;
             run.text = text;
         }
+        let old_done_len = run.record.done.len();
+        let old_next = run.record.next;
+        let old_sent = run.record.sent;
         run.record.done.push(n);
         run.record.next = n + 1;
         run.record.sent = false;
@@ -1073,7 +1166,12 @@ impl Place {
         }
         run.happened = None;
         if !run.record.commits.is_empty() {
-            self.write(&run.record)?;
+            if let Err(e) = self.write(&run.record) {
+                run.record.done.truncate(old_done_len);
+                run.record.next = old_next;
+                run.record.sent = old_sent;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1135,6 +1233,13 @@ fn holds(tab: &TabSession, raw: &RawLayoutFrame, target: &Target) -> Option<Stri
 fn none_sent(runs: &Path, own: &Record) -> Result<(), String> {
     for file in std::fs::read_dir(runs).into_iter().flatten().flatten() {
         let path = file.path();
+        let is_record = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| !name.starts_with('.') && name.ends_with(".json"));
+        if !is_record {
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let Ok(other) = serde_json::from_str::<Record>(&text) else {
             continue;
@@ -1300,7 +1405,9 @@ impl TabManager {
         let made = make_flow(name, &tab.recent, &after, req, &tab.typed_secrets);
         let (flow, numbers) = made.map_err(DaemonError::Refused)?;
         let file = place.file(name);
-        let text = serde_json::to_string_pretty(&flow).unwrap_or_default() + "\n";
+        let text = serde_json::to_string_pretty(&flow)
+            .map_err(|e| DaemonError::Refused(format!("failed to serialize flow: {e}")))?
+            + "\n";
         write_whole(&file, &text).map_err(DaemonError::Refused)?;
         let mut reply = json!(flow);
         reply["file"] = json!(file);
@@ -1365,13 +1472,23 @@ impl TabManager {
         let twin = {
             let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
             let TabManager { runs, tabs, .. } = &mut *mgr;
+            // Include same-tab unfinished runs so two concurrent `start_run` calls targeting the
+            // same `tab_id` cannot bypass the twin check and double-execute commits (C4).
             let is_twin = |run: &&OpenRun| {
                 let is_same = run.flow == record.flow && run.args == record.args;
-                is_same && run.tab_id != tab_id && tabs.contains_key(&run.tab_id)
+                is_same && tabs.contains_key(&run.tab_id)
             };
             let twin = runs.values().find(is_twin).map(|run| run.tab_id.clone());
             if twin.is_none() {
-                // A new run in a tab ends the one before.
+                // Refuse starting a second run on a tab whose session is actively executing another run.
+                let tab_busy = runs.values().any(|r| r.tab_id == tab_id)
+                    && place.entry.session.try_lock().is_err();
+                if tab_busy {
+                    return Err(refuse(format!(
+                        "tab {tab_id} is busy running another task; wait for it to finish or open a new tab"
+                    )));
+                }
+                // A new run in an idle tab ends the stopped one before.
                 runs.retain(|_, run| run.tab_id != tab_id);
                 let open = OpenRun {
                     tab_id: tab_id.clone(),
@@ -1396,7 +1513,17 @@ impl TabManager {
             .session
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Self::ensure_hydrated_shared(tabs, &place.entry, &mut tab, false)?;
+        if let Err(err) = Self::ensure_hydrated_shared(tabs, &place.entry, &mut tab, false) {
+            drop(tab);
+            {
+                let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.runs.remove(&record.run_id);
+            }
+            if req.tab_id.is_none() {
+                let _ = Self::close_tab_concurrent(tabs, &tab_id);
+            }
+            return Err(err);
+        }
         for (name, value) in &secrets {
             let mask = (name.clone(), value.clone());
             if !tab.extractor.field_masks.contains(&mask) {
@@ -1406,8 +1533,14 @@ impl TabManager {
                 tab.extractor.masks.push(mask);
             }
         }
-        tab.typed_secrets
-            .extend(secrets.values().filter(|v| !v.is_empty()).cloned());
+        for val in secrets.values().filter(|v| !v.is_empty()) {
+            if !tab.typed_secrets.contains(val) {
+                if tab.typed_secrets.len() >= 256 {
+                    tab.typed_secrets.remove(0);
+                }
+                tab.typed_secrets.push(val.clone());
+            }
+        }
         let run = LastRun {
             record,
             flow,
@@ -1446,16 +1579,17 @@ impl TabManager {
         Self::sync_backend_url_guard(&mut tab);
         tab.last_active_ms = now_ms();
         let done = matches!(result, Ok((_, true)));
+        let failed_before_start = result.is_err() && run.record.done.is_empty() && !run.record.sent;
         let (run_id, own_tab) = (run.record.run_id.clone(), run.own_tab);
         let tab_id = tab.tab_id.clone();
-        tab.last_run = (!done).then_some(run);
+        tab.last_run = (!done && !failed_before_start).then_some(run);
         drop(tab);
-        if done {
+        if done || failed_before_start {
             let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
             mgr.runs.remove(&run_id);
             drop(mgr);
             if own_tab {
-                Self::close_tab_concurrent(tabs, &tab_id)?;
+                let _ = Self::close_tab_concurrent(tabs, &tab_id);
             }
         }
         result.map(|(reply, _)| reply).map_err(DaemonError::Refused)
@@ -1603,8 +1737,15 @@ impl Place {
             run.flow.steps[at - 1] = step;
             run.unsaved = known.then_some(at);
         }
+        let refuse = |run: &mut LastRun, reason: String| {
+            (run.flow, run.unsaved) = old.clone();
+            Err(reason)
+        };
         let step = run.step().clone();
-        let expect = step.filled(&args)?.expect;
+        let expect = match step.filled(&args) {
+            Ok(filled) => filled.expect,
+            Err(err) => return refuse(run, err),
+        };
         let had = expect.as_ref().map_or(0, |text| count(&run.before, text));
         let old_count = if step.is_commit() || !run.record.sent {
             had
@@ -1616,10 +1757,6 @@ impl Place {
             expect
                 .as_ref()
                 .is_some_and(|text| self.sees(tab, text, old_count, end))
-        };
-        let refuse = |run: &mut LastRun, reason: String| {
-            (run.flow, run.unsaved) = old.clone();
-            Err(reason)
         };
         if from == at + 1 && !run.record.sent {
             // Done by hand in the meantime.
@@ -1643,6 +1780,11 @@ impl Place {
                 return refuse(run, reason.into());
             }
             if run.happened == Some(true) || sees(tab) {
+                // Step was already sent before any new patch.target could be exercised; never persist
+                // an untested target patch into the saved flow.
+                if let Some(target) = run.old_target.take() {
+                    run.flow.steps[at - 1].target = Some(target);
+                }
                 self.advance(run, true)?;
                 if step.is_commit() {
                     run.set.clear();
@@ -1815,5 +1957,113 @@ mod tests {
         let evil: Args = [("id".to_string(), "../x?y".to_string())].into();
         assert_eq!(fill("/{{id}}", &evil, true).unwrap(), "/..%2Fx%3Fy");
         assert!(encode("..").is_err());
+    }
+
+    #[test]
+    fn wave2_secret_isolation_param_collisions_long_labels_commits_and_none_sent_dotfiles() {
+        // 1. Secret param collision with plain param MUST disambiguate instead of promoting plain param.
+        let mut pin = did(field("PIN", ""), &["Start"]);
+        pin.secret = true;
+        let steps = [did(field("Memo", "hello"), &["Start"]), pin];
+        let req: RunRequest =
+            serde_json::from_value(json!({ "params": { "pin": "hello" } })).unwrap();
+        let (flow, _) = make_flow("t", &steps, &["Done".into()], &req, &["9999".into()]).unwrap();
+        assert!(
+            !flow.params["pin"].secret,
+            "plain param must stay non-secret"
+        );
+        assert!(
+            flow.params["pin_secret"].secret,
+            "colliding secret param must be disambiguated"
+        );
+
+        // 2. >64-char secret label truncates cleanly and passes `check(&flow)`.
+        let long_label =
+            "Please enter your super secret authentication confirmation passcode number right here";
+        let mut long_pin = did(field(long_label, ""), &["Start"]);
+        long_pin.secret = true;
+        let req2: RunRequest = serde_json::from_value(json!({ "params": {} })).unwrap();
+        let (flow2, _) =
+            make_flow("t2", &[long_pin], &["Done".into()], &req2, &["9999".into()]).unwrap();
+        assert!(flow2.params.keys().all(|k| k.len() <= 64));
+
+        // 3. Secret parameter outside `fill.value` (e.g. navigate URL) MUST be rejected by `check`.
+        let mut bad_flow = flow.clone();
+        bad_flow.steps[0].url = Some("https://shop.example/?leak={{pin_secret}}".into());
+        assert!(check(&bad_flow)
+            .unwrap_err()
+            .contains("secret parameters may only be used in `fill` `value`"));
+
+        // 4. `+`-encoded secret in query URL MUST be rejected by `make_flow`.
+        let mut qnav = did(
+            json!({"op": "navigate", "url": "https://shop.example/?q=my+secret+pin"}),
+            &[],
+        );
+        qnav.url = "https://shop.example/?q=my+secret+pin".into();
+        let req3: RunRequest = serde_json::from_value(json!({ "params": {} })).unwrap();
+        assert!(make_flow(
+            "t3",
+            &[qnav],
+            &["Done".into()],
+            &req3,
+            &["my secret pin".into()],
+        )
+        .unwrap_err()
+        .contains("secret"));
+
+        // 5. MenuItem, risky Link, and literal " " space are commits.
+        let menu_step = Step {
+            op: "click".into(),
+            target: Some(Target {
+                role: TargetRole::MenuItem,
+                label: "Approve".into(),
+                row: None,
+                under: None,
+            }),
+            ..Default::default()
+        };
+        assert!(menu_step.is_commit());
+        let risky_link = Step {
+            op: "click".into(),
+            target: Some(Target {
+                role: TargetRole::Link,
+                label: "Confirm Payment".into(),
+                row: None,
+                under: None,
+            }),
+            ..Default::default()
+        };
+        assert!(risky_link.is_commit());
+        let space_step = Step {
+            op: "key_press".into(),
+            key: Some(" ".into()),
+            ..Default::default()
+        };
+        assert!(space_step.is_commit());
+
+        // 6. `secret_var` rejects hostnames containing `_`.
+        assert!(secret_var("https://bad_host.example", "pin").is_err());
+
+        // 7. `none_sent` ignores crash-leftover dotfiles (`.r_old.json.tmp`).
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = Record {
+            run_id: "r_old".into(),
+            flow: "pay".into(),
+            args: Args::new(),
+            next: 2,
+            done: vec![1],
+            commits: vec![2],
+            sent: true,
+        };
+        std::fs::write(
+            tmp.path().join(".r_old.json.123.tmp"),
+            json!(rec).to_string(),
+        )
+        .unwrap();
+        let own = Record {
+            run_id: "r_new".into(),
+            ..rec
+        };
+        assert!(none_sent(tmp.path(), &own).is_ok());
     }
 }

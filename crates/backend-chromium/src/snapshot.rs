@@ -945,6 +945,7 @@ fn emit_document(
         let mut select_options_info: Vec<SelectOptionInfo> = Vec::new();
         let mut select_options: Vec<String> = Vec::new();
         let mut select_option_values: Vec<String> = Vec::new();
+        let mut select_option_disabled: Vec<bool> = Vec::new();
         if tag == "select" {
             collect_select_options(
                 u,
@@ -961,11 +962,8 @@ fn emit_document(
             );
             for opt in &select_options_info {
                 select_options.push(opt.text.clone());
-                if !opt.disabled {
-                    if let Some(val) = opt.value.as_deref().filter(|v| !v.is_empty()) {
-                        select_option_values.push(val.to_string());
-                    }
-                }
+                select_option_values.push(opt.value.clone().unwrap_or_else(|| opt.text.clone()));
+                select_option_disabled.push(opt.disabled);
                 if opt.selected {
                     value = Some(opt.text.clone());
                 }
@@ -1126,6 +1124,7 @@ fn emit_document(
             title_attr,
             select_options,
             select_option_values,
+            select_option_disabled,
             rect: rect_vp,
             // What Chrome has not laid out can be hidden for good, so only the search of the whole
             // page may see it.
