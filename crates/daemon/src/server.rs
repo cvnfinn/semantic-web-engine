@@ -1,6 +1,6 @@
 use crate::tab_manager::{
-    html_escape, ActResponse, DaemonError, DaemonSharedState, RunRequest, TabEvent, TabEventKind,
-    TabManager,
+    constant_time_eq, html_escape, ActResponse, DaemonError, DaemonSharedState, RunRequest,
+    TabEvent, TabEventKind, TabManager,
 };
 use action_policy::{ActionOp, SafetyPolicy};
 use axum::{
@@ -8,7 +8,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, Request, State,
     },
-    http::{header, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
@@ -26,11 +26,14 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 
 static NEXT_WS_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_UNIX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const TAKEOVER_WS_COOKIE: &str = "swe_tk_ws";
+const TAKEOVER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct DaemonState {
@@ -38,20 +41,26 @@ pub struct DaemonState {
     pub base_url: String,
     pub events: broadcast::Sender<TabEvent>,
     pub auth_token: Option<String>,
+    pub admin_token: Option<String>,
+    allowed_hosts: Option<Arc<Vec<String>>>,
     shared: DaemonSharedState,
 }
 
 impl DaemonState {
     pub fn new(tabs: Arc<Mutex<TabManager>>, base_url: impl Into<String>) -> Self {
+        let base_url = base_url.into();
         let (events, shared) = {
             let mgr = lock_tabs(&tabs);
             (mgr.event_sender(), mgr.shared_state())
         };
+        let allowed_hosts = allowed_hosts_from_base_url(&base_url).map(Arc::new);
         Self {
             tabs,
-            base_url: base_url.into(),
+            base_url,
             events,
             auth_token: None,
+            admin_token: None,
+            allowed_hosts,
             shared,
         }
     }
@@ -62,6 +71,208 @@ impl DaemonState {
             .filter(|t| !t.is_empty());
         self
     }
+
+    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self
+    }
+}
+
+fn allowed_hosts_from_base_url(base_url: &str) -> Option<Vec<String>> {
+    let parsed = url::Url::parse(base_url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(|h| {
+            h.trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if host == "0.0.0.0" || host == "::" {
+        return None;
+    }
+    let mut allowed = vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "::1".to_string(),
+    ];
+    if !host.is_empty() && !allowed.iter().any(|h| h == &host) {
+        allowed.push(host);
+    }
+    Some(allowed)
+}
+
+fn parse_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let host = addr.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after.strip_prefix(':')?;
+            Some(p.parse::<u16>().ok()?)
+        };
+        return Some((host, port));
+    }
+    if trimmed.matches(':').count() == 1 {
+        let (h, p) = trimmed.split_once(':')?;
+        let host = h.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        return Some((host, Some(p.parse::<u16>().ok()?)));
+    }
+    let host = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some((host, None))
+}
+
+fn origin_matches_host(origin_raw: &str, host_raw: Option<&str>) -> bool {
+    let Ok(origin) = url::Url::parse(origin_raw.trim()) else {
+        return false;
+    };
+    if !matches!(origin.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(origin_host_raw) = origin.host_str() else {
+        return false;
+    };
+    let origin_host = origin_host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let Some(origin_port) = origin.port_or_known_default() else {
+        return false;
+    };
+    let Some(host_raw) = host_raw else {
+        return false;
+    };
+    let Some((req_host, req_port)) = parse_host_and_port(host_raw) else {
+        return false;
+    };
+    if origin_host != req_host {
+        return false;
+    }
+    match req_port {
+        Some(p) => origin_port == p,
+        None => origin_port == 80 || origin_port == 443,
+    }
+}
+
+fn check_same_origin(headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let origin_str = origin_val.to_str().unwrap_or("");
+        let host_str = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        if !origin_matches_host(origin_str, host_str) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "forbidden: cross-origin request rejected"
+                })),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+fn check_same_origin_post(headers: &HeaderMap) -> Result<(), Response> {
+    check_same_origin(headers)?;
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !matches!(sfs, "same-origin" | "none") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "forbidden: cross-site form submission rejected"
+                })),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn require_policy_admin(st: &DaemonState, headers: &HeaderMap) -> Result<(), Response> {
+    let locked = st.shared.policy_locked.load(Ordering::SeqCst);
+    let Some(ref expected) = st.admin_token else {
+        if locked {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "forbidden: policy is locked by operator --policy; configure --admin-token (SWE_ADMIN_TOKEN) or approve actions via the /takeover/{token} UI"
+                })),
+            )
+                .into_response());
+        }
+        return Ok(());
+    };
+    let header_tok = headers
+        .get("x-swe-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let bearer_tok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_bearer_token);
+    let matched = header_tok.is_some_and(|t| constant_time_eq(expected.as_bytes(), t.as_bytes()))
+        || bearer_tok.is_some_and(|t| constant_time_eq(expected.as_bytes(), t.as_bytes()));
+    if matched {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "forbidden: valid X-SWE-Admin-Token required to modify policy or approve tokens"
+            })),
+        )
+            .into_response())
+    }
+}
+
+fn apply_takeover_security_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(TAKEOVER_CSP),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
 }
 
 /// Spawns a background tokio task that periodically auto-throttles idle unsubscribed tabs.
@@ -138,9 +349,58 @@ pub fn build_router(state: DaemonState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,
-        ));
+        ))
+        .layer(middleware::from_fn(reject_cross_origin));
 
-    public_routes.merge(protected_routes).with_state(state)
+    public_routes
+        .merge(protected_routes)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            validate_host_header,
+        ))
+        .with_state(state)
+}
+
+async fn validate_host_header(
+    State(state): State<DaemonState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(host_hdr) = req.headers().get(header::HOST) {
+        let Ok(host_str) = host_hdr.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden: malformed Host header" })),
+            )
+                .into_response();
+        };
+        let Some((host, _)) = parse_host_and_port(host_str) else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden: invalid Host header" })),
+            )
+                .into_response();
+        };
+        if let Some(ref allowed) = state.allowed_hosts {
+            if !allowed.iter().any(|h| h == &host) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "forbidden: Host header not allowed (DNS rebinding protection)"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+async fn reject_cross_origin(req: Request, next: Next) -> Response {
+    if let Err(resp) = check_same_origin(req.headers()) {
+        return resp;
+    }
+    next.run(req).await
 }
 
 async fn require_bearer_auth(
@@ -189,15 +449,6 @@ fn extract_bearer_token(auth_header: &str) -> Option<&str> {
     }
     let token = rest.trim();
     (!token.is_empty()).then_some(token)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u64;
-    for (i, &x) in a.iter().enumerate() {
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= (x ^ y) as u64;
-    }
-    std::hint::black_box(diff) == 0
 }
 
 fn lock_tabs(tabs: &Arc<Mutex<TabManager>>) -> std::sync::MutexGuard<'_, TabManager> {
@@ -375,7 +626,14 @@ async fn peek_tab(
     let tabs = Arc::clone(&st.tabs);
     let peek =
         run_blocking(move || TabManager::peek_concurrent(&tabs, &id, handle, max_dim)).await?;
-    Ok(([(header::CONTENT_TYPE, "image/png")], peek.image_bytes).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        peek.image_bytes,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -399,12 +657,16 @@ async fn set_loading_mode(
 
 async fn configure_policy(
     State(st): State<DaemonState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(policy): Json<SafetyPolicy>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Err(resp) = require_policy_admin(&st, &headers) {
+        return Ok(resp);
+    }
     let tabs = Arc::clone(&st.tabs);
     run_blocking(move || TabManager::configure_policy_concurrent(&tabs, &id, policy)).await?;
-    Ok(StatusCode::OK)
+    Ok(StatusCode::OK.into_response())
 }
 
 #[derive(Deserialize)]
@@ -414,14 +676,18 @@ struct ApproveReq {
 
 async fn approve_policy(
     State(st): State<DaemonState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ApproveReq>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Err(resp) = require_policy_admin(&st, &headers) {
+        return Ok(resp);
+    }
     let tabs = Arc::clone(&st.tabs);
     let approved =
         run_blocking(move || TabManager::approve_policy_token_concurrent(&tabs, &id, &req.token))
             .await?;
-    Ok(Json(serde_json::json!({ "approved": approved })))
+    Ok(Json(serde_json::json!({ "approved": approved })).into_response())
 }
 
 async fn start_takeover(
@@ -438,12 +704,25 @@ async fn start_takeover(
 async fn render_takeover(
     State(st): State<DaemonState>,
     Path(token): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let tabs = Arc::clone(&st.tabs);
-    let html =
+    let tok_for_cookie = token.clone();
+    let (html, ws_key) =
         run_blocking(move || TabManager::render_takeover_view_concurrent(&tabs, &token)).await?;
-    // Otherwise another page could show it and have its buttons clicked.
-    Ok(([("X-Frame-Options", "DENY")], Html(html)))
+    let mut resp = Html(html).into_response();
+    apply_takeover_security_headers(&mut resp);
+    let secure_attr = if st.base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{TAKEOVER_WS_COOKIE}={ws_key}; HttpOnly; SameSite=Strict; Path=/takeover/{tok_for_cookie}{secure_attr}"
+    );
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -453,52 +732,112 @@ struct Answer {
     answer: String,
 }
 
+#[derive(Deserialize)]
+struct HandbackForm {
+    #[serde(default)]
+    key: String,
+}
+
 async fn answer_approval(
     State(st): State<DaemonState>,
+    headers: HeaderMap,
     Path((token, approval)): Path<(String, String)>,
     Form(form): Form<Answer>,
-) -> Result<Redirect, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Err(resp) = check_same_origin_post(&headers) {
+        return Ok(resp);
+    }
     let page = format!("/takeover/{token}");
     let approve = form.answer == "approve";
-    st.shared
-        .check_form_key(&token, &form.key)
-        .map_err(ApiError)?;
+    if let Err(err) = st.shared.check_form_key(&token, &form.key) {
+        return match err {
+            DaemonError::Refused(msg) => Ok((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()),
+            other => Err(ApiError(other)),
+        };
+    }
     run_blocking(move || {
         TabManager::answer_approval_concurrent(&st.tabs, &token, &approval, approve)
     })
     .await?;
-    Ok(Redirect::to(&page))
+    let mut resp = Redirect::to(&page).into_response();
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 /// The answer of a person to whether a step of a run has happened.
 async fn answer_run(
     State(st): State<DaemonState>,
+    headers: HeaderMap,
     Path(token): Path<String>,
     Form(form): Form<Answer>,
-) -> Result<Redirect, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Err(resp) = check_same_origin_post(&headers) {
+        return Ok(resp);
+    }
     let page = format!("/takeover/{token}");
     let happened = form.answer == "happened";
     if !happened && form.answer != "again" {
         return Err(ApiError(DaemonError::InvalidArgument("bad answer".into())));
     }
-    st.shared
-        .check_form_key(&token, &form.key)
-        .map_err(ApiError)?;
+    if let Err(err) = st.shared.check_form_key(&token, &form.key) {
+        return match err {
+            DaemonError::Refused(msg) => Ok((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()),
+            other => Err(ApiError(other)),
+        };
+    }
     run_blocking(move || TabManager::answer_run_concurrent(&st.tabs, &token, happened)).await?;
-    Ok(Redirect::to(&page))
+    let mut resp = Redirect::to(&page).into_response();
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn handback_takeover(
     State(st): State<DaemonState>,
+    headers: HeaderMap,
     Path(token): Path<String>,
-) -> Result<Html<String>, ApiError> {
+    Form(form): Form<HandbackForm>,
+) -> Result<Response, ApiError> {
+    if let Err(resp) = check_same_origin_post(&headers) {
+        return Ok(resp);
+    }
+    if let Err(err) = st.shared.check_form_key(&token, &form.key) {
+        return match err {
+            DaemonError::Refused(msg) => Ok((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()),
+            other => Err(ApiError(other)),
+        };
+    }
     let tabs = Arc::clone(&st.tabs);
     let tab_id =
         run_blocking(move || TabManager::end_takeover_by_token_concurrent(&tabs, &token)).await?;
     let safe_id = html_escape(&tab_id);
-    Ok(Html(format!(
+    let mut resp = Html(format!(
         "<!DOCTYPE html><html><body style='font-family:system-ui;padding:32px;'><h2>Handed back tab <code>{safe_id}</code> to agent</h2><p>Zero-paint lean mode restored. You may close this window.</p></body></html>"
-    )))
+    ))
+    .into_response();
+    apply_takeover_security_headers(&mut resp);
+    Ok(resp)
 }
 
 /// Interactive WebSocket endpoint at `/takeover/{token}/ws` streaming live CDP screencast frames
@@ -506,8 +845,23 @@ async fn handback_takeover(
 async fn takeover_ws_upgrade(
     ws: WebSocketUpgrade,
     State(st): State<DaemonState>,
+    headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
+    if let Err(resp) = check_same_origin(&headers) {
+        return Ok(resp);
+    }
+    let ws_cookie = extract_cookie(&headers, TAKEOVER_WS_COOKIE).unwrap_or("");
+    if let Err(err) = st.shared.check_ws_key(&token, ws_cookie) {
+        return match err {
+            DaemonError::Refused(msg) => Ok((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()),
+            other => Err(ApiError(other)),
+        };
+    }
     let (tab_id, bridge) = st.shared.takeover_bridge_for_token(&token)?;
     Ok(ws.on_upgrade(move |socket| handle_takeover_ws(socket, st, token, tab_id, bridge)))
 }
@@ -666,6 +1020,30 @@ async fn handle_takeover_ws(
                             continue;
                         }
                         if let Ok(input_ev) = serde_json::from_value::<TakeoverInputEvent>(val) {
+                            if let TakeoverInputEvent::Navigate { ref url } = input_ev {
+                                let nav_url = url.clone();
+                                let tok_nav = token.clone();
+                                let tabs_nav = Arc::clone(&state.tabs);
+                                if let Err(err) = run_blocking(move || {
+                                    TabManager::check_takeover_navigate_url_concurrent(
+                                        &tabs_nav, &tok_nav, &nav_url,
+                                    )
+                                })
+                                .await
+                                {
+                                    let _ = sender
+                                        .send(Message::Text(
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "message": err.to_string()
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                    continue;
+                                }
+                            }
                             let send_res = if matches!(input_ev, TakeoverInputEvent::GoBack) {
                                 let b = Arc::clone(&bridge);
                                 tokio::task::spawn_blocking(move || b.send_input(input_ev))
@@ -709,9 +1087,13 @@ struct WsQuery {
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(st): State<DaemonState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<WsQuery>,
 ) -> Response {
+    if let Err(resp) = check_same_origin(&headers) {
+        return resp;
+    }
     ws.on_upgrade(move |socket| handle_ws(socket, st, id, query))
 }
 
@@ -1265,29 +1647,121 @@ async fn handle_ws(socket: WebSocket, state: DaemonState, tab_id: String, query:
     }
 }
 
+/// Safely binds a Unix domain socket at `socket_path`, verifying any existing path is actually
+/// a socket before unlinking it and setting owner-only `0600` permissions on the bound socket.
+pub fn bind_unix_socket(socket_path: &std::path::Path) -> std::io::Result<UnixListener> {
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to unlink non-socket path `{}`",
+                            socket_path.display()
+                        ),
+                    ));
+                }
+            }
+            std::fs::remove_file(socket_path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Ok(Some(true));
+    }
+    Ok(Some(false))
+}
+
 /// Local Unix domain socket IPC server for ultra-low-latency binary (`SWE1`) & text streaming.
 pub async fn serve_unix_socket(
     socket_path: &std::path::Path,
     tabs: Arc<Mutex<TabManager>>,
 ) -> std::io::Result<()> {
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-    let listener = UnixListener::bind(socket_path)?;
+    let listener = bind_unix_socket(socket_path)?;
+    serve_unix_listener(listener, tabs, None).await
+}
+
+/// Serves an already-bound `UnixListener`, enforcing optional `auth_token` and a 2 MiB line cap.
+pub async fn serve_unix_listener(
+    listener: UnixListener,
+    tabs: Arc<Mutex<TabManager>>,
+    auth_token: Option<String>,
+) -> std::io::Result<()> {
+    let expected_token: Option<Arc<String>> = auth_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(Arc::new);
     loop {
         let (stream, _) = listener.accept().await?;
         let tabs_clone = Arc::clone(&tabs);
+        let token_clone = expected_token.clone();
         tokio::spawn(async move {
             let (reader, mut writer) = stream.into_split();
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            while let Ok(Some(oversized)) =
+                read_bounded_line(&mut reader, &mut buf, MAX_UNIX_LINE_BYTES).await
+            {
+                if oversized {
+                    let _ = writer
+                        .write_all(b"{\"error\":\"request line exceeds 2 MiB limit\"}\n")
+                        .await;
+                    break;
+                }
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    let _ = writer.write_all(b"{\"error\":\"invalid utf-8\"}\n").await;
+                    continue;
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                     let _ = writer.write_all(b"{\"error\":\"invalid json\"}\n").await;
                     continue;
                 };
+                if let Some(ref expected) = token_clone {
+                    let provided = v
+                        .get("auth_token")
+                        .and_then(|s| s.as_str())
+                        .or_else(|| v.get("token").and_then(|s| s.as_str()));
+                    let ok = provided
+                        .is_some_and(|p| constant_time_eq(expected.as_bytes(), p.as_bytes()));
+                    if !ok {
+                        let _ = writer
+                            .write_all(b"{\"error\":\"unauthorized: valid auth_token required\"}\n")
+                            .await;
+                        continue;
+                    }
+                }
                 let cmd = v.get("cmd").and_then(|s| s.as_str()).unwrap_or("");
                 let binary = v.get("binary").and_then(|b| b.as_bool()).unwrap_or(false);
                 let tab_id = v.get("tab_id").and_then(|s| s.as_str()).unwrap_or("");

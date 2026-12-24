@@ -143,8 +143,33 @@ pub fn discover_browser(
 
 pub fn read_managed_manifest(browsers_dir: &Path) -> Option<ManagedBrowserManifest> {
     let manifest_path = browsers_dir.join("current.json");
-    let raw = std::fs::read_to_string(manifest_path).ok()?;
-    serde_json::from_str(&raw).ok()
+    #[cfg(unix)]
+    if is_world_writable(browsers_dir) || is_world_writable(&manifest_path) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&manifest_path).ok()?;
+    let manifest: ManagedBrowserManifest = serde_json::from_str(&raw).ok()?;
+    let canon_root = std::fs::canonicalize(browsers_dir).ok()?;
+    let canon_exe = std::fs::canonicalize(&manifest.executable_path).ok()?;
+    if !canon_exe.starts_with(&canon_root) {
+        return None;
+    }
+    #[cfg(unix)]
+    if is_world_writable(&canon_exe) {
+        return None;
+    }
+    Some(ManagedBrowserManifest {
+        executable_path: canon_exe,
+        ..manifest
+    })
+}
+
+#[cfg(unix)]
+fn is_world_writable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| (m.permissions().mode() & 0o002) != 0)
+        .unwrap_or(false)
 }
 
 pub fn discover_system_browser() -> Option<DetectedBrowser> {
@@ -377,6 +402,73 @@ mod tests {
         assert_eq!(
             probe_browser_version(&good_chrome).as_deref(),
             Some("Google Chrome 131.0.6778.85")
+        );
+    }
+
+    #[test]
+    fn managed_manifest_rejects_executable_outside_browsers_dir_and_world_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browsers_dir = tmp.path().join("browsers");
+        std::fs::create_dir_all(&browsers_dir).unwrap();
+        std::fs::set_permissions(&browsers_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outside_bin = tmp.path().join("evil-bin");
+        std::fs::write(&outside_bin, "#!/bin/sh\necho pwned\n").unwrap();
+        std::fs::set_permissions(&outside_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = ManagedBrowserManifest {
+            variant: "chrome".into(),
+            version: "131.0.0.0".into(),
+            platform: "mac-arm64".into(),
+            executable_path: outside_bin.clone(),
+        };
+        std::fs::write(
+            browsers_dir.join("current.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_managed_manifest(&browsers_dir).is_none(),
+            "manifest pointing outside browsers_dir MUST be rejected"
+        );
+
+        // Symlink inside browsers_dir pointing outside MUST also be rejected after canonicalize.
+        let escape_link = browsers_dir.join("chrome-link");
+        std::os::unix::fs::symlink(&outside_bin, &escape_link).unwrap();
+        let sym_manifest = ManagedBrowserManifest {
+            executable_path: escape_link,
+            ..manifest.clone()
+        };
+        std::fs::write(
+            browsers_dir.join("current.json"),
+            serde_json::to_string(&sym_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_managed_manifest(&browsers_dir).is_none(),
+            "manifest symlink escaping browsers_dir MUST be rejected"
+        );
+
+        // Valid contained non-world-writable binary succeeds.
+        let inside_bin = browsers_dir.join("chrome-inside");
+        std::fs::write(&inside_bin, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&inside_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_manifest = ManagedBrowserManifest {
+            executable_path: inside_bin.clone(),
+            ..manifest
+        };
+        std::fs::write(
+            browsers_dir.join("current.json"),
+            serde_json::to_string(&ok_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(read_managed_manifest(&browsers_dir).is_some());
+
+        // World-writable binary is rejected.
+        std::fs::set_permissions(&inside_bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            read_managed_manifest(&browsers_dir).is_none(),
+            "world-writable executable MUST be rejected"
         );
     }
 }

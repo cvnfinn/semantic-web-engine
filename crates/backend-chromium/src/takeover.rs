@@ -1,10 +1,13 @@
 use crate::cdp::{now_ms, CdpConnection, SessionEventState};
 use crate::input::map_key_spec;
-use backend_trait::{BackendError, TakeoverBridge, TakeoverFrame, TakeoverInputEvent};
+use backend_trait::{BackendError, RawNodeKey, TakeoverBridge, TakeoverFrame, TakeoverInputEvent};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
 use tokio::sync::broadcast;
+
+const MAX_TAKEOVER_INSERT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_TAKEOVER_COORD: f32 = 100_000.0;
 
 /// Thread-safe live takeover handle forwarding human mouse/keyboard/scroll/navigation input
 /// directly into a single Chromium tab over CDP while streaming `Page.screencastFrame` frames.
@@ -82,11 +85,18 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
     }
 
     fn send_input(&self, event: TakeoverInputEvent) -> Result<(), BackendError> {
+        if !self.event_state.takeover_active.load(Ordering::SeqCst) {
+            return Err(BackendError::Unavailable(
+                "takeover session is no longer active".into(),
+            ));
+        }
         match event {
             TakeoverInputEvent::MouseMove { x, y } => {
                 if !x.is_finite() || !y.is_finite() {
                     return Ok(());
                 }
+                let x = x.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
+                let y = y.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
                 self.cdp.send_fire_and_forget(
                     Some(&self.session_id),
                     "Input.dispatchMouseEvent",
@@ -108,6 +118,8 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                 if !x.is_finite() || !y.is_finite() {
                     return Ok(());
                 }
+                let x = x.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
+                let y = y.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
                 let btn = normalize_mouse_button(&button);
                 let buttons_mask = mouse_button_mask(btn);
                 self.cdp.send_fire_and_forget(
@@ -119,7 +131,7 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                         "y": y,
                         "button": btn,
                         "buttons": buttons_mask,
-                        "clickCount": click_count.max(1)
+                        "clickCount": click_count.clamp(1, 5)
                     }),
                 )
             }
@@ -132,6 +144,8 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                 if !x.is_finite() || !y.is_finite() {
                     return Ok(());
                 }
+                let x = x.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
+                let y = y.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
                 let btn = normalize_mouse_button(&button);
                 self.cdp.send_fire_and_forget(
                     Some(&self.session_id),
@@ -142,7 +156,7 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                         "y": y,
                         "button": btn,
                         "buttons": 0,
-                        "clickCount": click_count.max(1)
+                        "clickCount": click_count.clamp(1, 5)
                     }),
                 )
             }
@@ -156,6 +170,10 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                 {
                     return Ok(());
                 }
+                let x = x.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
+                let y = y.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
+                let delta_x = delta_x.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
+                let delta_y = delta_y.clamp(-MAX_TAKEOVER_COORD, MAX_TAKEOVER_COORD);
                 self.cdp.send_fire_and_forget(
                     Some(&self.session_id),
                     "Input.dispatchMouseEvent",
@@ -174,6 +192,7 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                 text,
                 modifiers,
             } => {
+                let modifiers = modifiers & 0x0f;
                 let (dom_key, def_code, vk, def_text) = map_key_spec(&key);
                 let final_code = code.unwrap_or(def_code);
                 // CDP modifiers: Alt=1, Ctrl=2, Meta=4, Shift=8. Shift (8) MUST still produce
@@ -215,6 +234,7 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                 code,
                 modifiers,
             } => {
+                let modifiers = modifiers & 0x0f;
                 let (dom_key, def_code, vk, _) = map_key_spec(&key);
                 self.cdp.send_fire_and_forget(
                     Some(&self.session_id),
@@ -229,11 +249,21 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
                     }),
                 )
             }
-            TakeoverInputEvent::InsertText { text } => self.cdp.send_fire_and_forget(
-                Some(&self.session_id),
-                "Input.insertText",
-                json!({ "text": text }),
-            ),
+            TakeoverInputEvent::InsertText { text } => {
+                if text.len() > MAX_TAKEOVER_INSERT_TEXT_BYTES {
+                    return Err(BackendError::InvalidAction {
+                        key: RawNodeKey(0),
+                        reason: format!(
+                            "takeover insert_text exceeds {MAX_TAKEOVER_INSERT_TEXT_BYTES} bytes"
+                        ),
+                    });
+                }
+                self.cdp.send_fire_and_forget(
+                    Some(&self.session_id),
+                    "Input.insertText",
+                    json!({ "text": text }),
+                )
+            }
             TakeoverInputEvent::Navigate { url } => {
                 let parsed = url::Url::parse(&url).map_err(|_| BackendError::NavigationFailed {
                     url: url.clone(),

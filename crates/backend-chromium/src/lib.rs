@@ -299,15 +299,20 @@ impl ChromiumBackend {
             .into_iter()
             .map(|c| c.session_id)
             .collect();
-        if mode == LoadingMode::Lean && !self.takeover_active {
-            let patterns = {
-                let f = self
-                    .event_state
-                    .fetch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                build_fetch_patterns(&f.policy)
-            };
+        let lean_on = mode == LoadingMode::Lean && !self.takeover_active;
+        let (patterns, want_fetch) = {
+            let f = self
+                .event_state
+                .fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let guard_on = f.url_guard.is_some();
+            (
+                build_fetch_patterns(&f.policy, lean_on, guard_on),
+                lean_on || guard_on,
+            )
+        };
+        if want_fetch {
             let res = self.browser.cdp.send(
                 Some(&self.session_id),
                 "Fetch.enable",
@@ -315,12 +320,14 @@ impl ChromiumBackend {
                 Duration::from_secs(5),
             );
             self.fetch_enabled = res.is_ok();
-            for csid in child_sids {
-                let _ = self.browser.cdp.send_fire_and_forget(
-                    Some(&csid),
-                    "Fetch.enable",
-                    json!({ "patterns": patterns }),
-                );
+            if self.fetch_enabled {
+                for csid in child_sids {
+                    let _ = self.browser.cdp.send_fire_and_forget(
+                        Some(&csid),
+                        "Fetch.enable",
+                        json!({ "patterns": patterns }),
+                    );
+                }
             }
         } else if self.fetch_enabled {
             let _ = self.browser.cdp.send(
@@ -634,6 +641,24 @@ impl EngineBackend for ChromiumBackend {
             return self.load_html(canonical, &html);
         }
 
+        // Enforce strict scheme hygiene directly at the backend boundary so `javascript:`,
+        // `file://`, `chrome://`, and `data:` cannot bypass the zero-JS invariant or read local files.
+        let parsed = url::Url::parse(url).map_err(|_| BackendError::NavigationFailed {
+            url: url.to_string(),
+            reason: "invalid navigation URL".into(),
+        })?;
+        let scheme_ok = matches!(parsed.scheme(), "http" | "https")
+            || (parsed.scheme() == "about" && parsed.as_str() == "about:blank");
+        if !scheme_ok {
+            return Err(BackendError::NavigationFailed {
+                url: url.to_string(),
+                reason: format!(
+                    "URL scheme `{}` is not permitted by Chromium backend (only http, https, about:blank)",
+                    parsed.scheme()
+                ),
+            });
+        }
+
         let target_mode = {
             let mut f = self
                 .event_state
@@ -672,6 +697,19 @@ impl EngineBackend for ChromiumBackend {
         }
 
         self.wait_for_navigation_settle(prev_load_seq, Duration::from_secs(12));
+        if let Some((blocked_url, reason)) = self
+            .event_state
+            .fetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_blocked_document
+            .clone()
+        {
+            return Err(BackendError::NavigationFailed {
+                url: blocked_url,
+                reason,
+            });
+        }
         let live_url = self.event_state.current_url();
         self.current_url = if !live_url.is_empty() && live_url != "about:blank" {
             live_url
@@ -778,6 +816,21 @@ impl EngineBackend for ChromiumBackend {
             self.logical_url_override.as_deref(),
             last_mut,
         )?;
+        if snap.actual_url.starts_with("chrome-error://") {
+            if let Some((blocked_url, reason)) = self
+                .event_state
+                .fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_blocked_document
+                .clone()
+            {
+                return Err(BackendError::NavigationFailed {
+                    url: blocked_url,
+                    reason,
+                });
+            }
+        }
         self.targets = snap.targets;
         self.current_url = snap.actual_url.clone();
         self.event_state.set_current_url(&snap.actual_url);
@@ -881,6 +934,9 @@ impl EngineBackend for ChromiumBackend {
             return;
         }
         self.takeover_active = active;
+        self.event_state
+            .takeover_active
+            .store(active, Ordering::SeqCst);
         if active {
             {
                 let mut f = self
@@ -913,11 +969,16 @@ impl EngineBackend for ChromiumBackend {
                 json!({}),
                 Duration::from_secs(5),
             );
+            if let Ok(mut latest) = self.event_state.latest_frame.lock() {
+                *latest = None;
+            }
             // Refresh `self.current_url` from live CDP navigation state (in case the human navigated
             // across hosts during Live Takeover!) so per-site loading overrides apply accurately.
             let live_url = self.event_state.current_url();
-            if !live_url.is_empty() && live_url != "about:blank" {
+            if !live_url.is_empty() && live_url != "about:blank" && live_url != self.current_url {
                 self.current_url = live_url;
+                self.inline_html = None;
+                self.logical_url_override = None;
             }
             let restored = {
                 let mut f = self
@@ -935,6 +996,23 @@ impl EngineBackend for ChromiumBackend {
 
     fn is_takeover_active(&self) -> bool {
         self.takeover_active
+    }
+
+    fn set_url_guard(&mut self, guard: Option<backend_trait::UrlGuard>) {
+        let mode = {
+            let mut f = self
+                .event_state
+                .fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            f.url_guard = guard;
+            f.page_mode
+        };
+        self.sync_fetch_interception(mode);
+    }
+
+    fn is_inline_html(&self) -> bool {
+        self.logical_url_override.is_some()
     }
 
     fn current_html(&self) -> Option<String> {
@@ -965,6 +1043,7 @@ pub struct RouterBackend {
     lean_policy: LeanLoaderPolicy,
     viewport_w: f32,
     viewport_h: f32,
+    url_guard: Option<backend_trait::UrlGuard>,
     active: Box<dyn EngineBackend>,
     active_is_chromium: bool,
 }
@@ -1029,6 +1108,7 @@ impl RouterBackend {
             lean_policy,
             viewport_w: vw,
             viewport_h: vh,
+            url_guard: None,
             active,
             active_is_chromium,
         })
@@ -1056,6 +1136,9 @@ impl RouterBackend {
             if self.active.is_takeover_active() {
                 next.set_takeover_active(true);
             }
+            if let Some(ref g) = self.url_guard {
+                next.set_url_guard(Some(Arc::clone(g)));
+            }
             self.active = Box::new(next);
             self.active_is_chromium = true;
         } else if !want_chromium && self.active_is_chromium && url.starts_with("fixture://") {
@@ -1063,6 +1146,9 @@ impl RouterBackend {
                 HarnessBackend::new(self.viewport_w, self.viewport_h, self.lean_policy.clone());
             if self.active.is_takeover_active() {
                 next.set_takeover_active(true);
+            }
+            if let Some(ref g) = self.url_guard {
+                next.set_url_guard(Some(Arc::clone(g)));
             }
             self.active = Box::new(next);
             self.active_is_chromium = false;
@@ -1164,6 +1250,15 @@ impl EngineBackend for RouterBackend {
 
     fn is_takeover_active(&self) -> bool {
         self.active.is_takeover_active()
+    }
+
+    fn set_url_guard(&mut self, guard: Option<backend_trait::UrlGuard>) {
+        self.url_guard = guard.clone();
+        self.active.set_url_guard(guard);
+    }
+
+    fn is_inline_html(&self) -> bool {
+        self.active.is_inline_html()
     }
 
     fn current_html(&self) -> Option<String> {

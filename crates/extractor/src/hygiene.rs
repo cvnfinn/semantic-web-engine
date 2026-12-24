@@ -43,12 +43,17 @@ pub fn sanitize_invisible_unicode(input: &str) -> (String, u32) {
             0x00AD // soft hyphen
             | 0x034F // combining grapheme joiner
             | 0x061C // arabic letter mark
+            | 0x115F..=0x1160 // hangul choseong/jungseong filler
             | 0x180E // mongolian vowel separator
             | 0x200B..=0x200F // ZWSP, ZWNJ, ZWJ, LRM, RLM
             | 0x202A..=0x202E // BiDi embedding/override
             | 0x2060..=0x206F // word joiner, invisible math ops, BiDi isolates
+            | 0x3164 // hangul filler
+            | 0xFE00..=0xFE0F // variation selectors (Sneaky Bits smuggling)
             | 0xFEFF // BOM / ZWNBSP
+            | 0xFFA0 // halfwidth hangul filler
             | 0xE0000..=0xE007F // Unicode Tags (smuggled invisible ASCII)
+            | 0xE0100..=0xE01EF // variation selectors supplement
         );
         if is_invisible_trap {
             removed += 1;
@@ -81,7 +86,7 @@ pub fn is_box_visually_rendered(
         return false;
     }
 
-    if b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5) {
+    if b.style.clipped_zero || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5)) {
         return false;
     }
     // `<body>` can be scrolled out of a frame while what overflows it is in view.
@@ -129,7 +134,7 @@ pub fn evaluate_box_hygiene(
     }
 
     // Check degenerate `overflow: hidden` 1x1 sr-only trap or zero-area clipped box.
-    if b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5) {
+    if b.style.clipped_zero || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5)) {
         return HygieneVerdict::ClippedOut;
     }
     // `<body>` can be scrolled out of a frame while what overflows it is in view.

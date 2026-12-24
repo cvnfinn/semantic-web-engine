@@ -545,13 +545,15 @@ impl SemanticExtractor {
     /// a number of its own, not the `#id` that the caller knows.
     pub fn whole_page(&self, raw: &RawLayoutFrame) -> SemanticFrame {
         // A separate extractor, so that controls the caller never sees take no `#id`.
-        SemanticExtractor::new(ExtractorConfig {
+        // Keep `whole_page` unmasked because it is strictly internal (used for target matching and
+        // `run` readback); all caller-facing frames, halts, and candidates are masked on output.
+        let mut ex = SemanticExtractor::new(ExtractorConfig {
             hygiene: self.config.hygiene,
             enable_spatial_row_grouping: false,
             whole_page: true,
             ..Default::default()
-        })
-        .extract(&without_scrolling(raw), 0)
+        });
+        ex.extract(&without_scrolling(raw), 0)
     }
 
     /// Counts every rendered control that fits `target`, including those that are scrolled out of
@@ -718,16 +720,24 @@ impl SemanticExtractor {
                 by.extend(cells.filter(|&c| !tables.text(c).is_empty()));
                 by.extend(meant[0].3.map(|heading| heading.0));
             }
-            by.extend(closest(boxes, by[0], |b| b.tag == "label"));
-            let names_it = |b: &RawLayoutBox| {
+            let control_frame = closest(boxes, by[0], |b| b.tag == "iframe");
+            by.extend(
+                closest(boxes, by[0], |b| b.tag == "label")
+                    .filter(|&l| closest(boxes, l, |b| b.tag == "iframe") == control_frame),
+            );
+            let names_it = |i: usize| {
+                let b = &boxes[i];
                 let named_by = control.aria_labelledby.as_deref().unwrap_or_default();
-                b.style.display != DisplayMode::None
+                closest(boxes, i, |b| b.tag == "iframe") == control_frame
+                    && b.style.display != DisplayMode::None
+                    && b.style.visibility == Visibility::Visible
+                    && b.style.opacity >= 0.05
                     && (b.tag == "label" && b.for_attr.is_some() && b.for_attr == control.id_attr
                         || b.id_attr
                             .as_deref()
                             .is_some_and(|id| named_by.split_whitespace().any(|n| n == id)))
             };
-            by.extend((0..boxes.len()).filter(|&i| names_it(&boxes[i])));
+            by.extend((0..boxes.len()).filter(|&i| names_it(i)));
             matched_by = by.iter().map(|&i| boxes[i].key).collect();
         }
         TargetSearch {

@@ -39,7 +39,7 @@ def engine(home: Path, base: str) -> Iterator[SweClient]:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     site_name = re.sub(r"\W", "_", base.split("//")[1])
-    env = os.environ | {f"SWE_SECRET_{site_name}_ENROLMENT_PIN": portal.FLOWS["benefits"]["values"]["pin"]}
+    env = os.environ | {f"SWE_SECRET_{site_name}__ENROLMENT_PIN": portal.FLOWS["benefits"]["values"]["pin"]}
     proc = subprocess.Popen([str(REPO / "target/release/swe"), "daemon", "--backend", "chromium", "--port", str(port),
                              "--data-dir", str(home / "data"), "--flows-dir", str(home / "flows")],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -8,8 +8,8 @@ use backend_harness::{fixtures, HarnessBackend};
 use backend_trait::{EngineBackend, LeanLoaderPolicy};
 use clap::{Parser, Subcommand, ValueEnum};
 use daemon::{
-    build_router, run_mcp_stdio, serve_http, serve_unix_socket, spawn_idle_throttler,
-    spawn_run_sweeper, DaemonState, McpServer, TabManager,
+    bind_unix_socket, build_router, run_mcp_stdio, serve_http, serve_unix_listener,
+    spawn_idle_throttler, spawn_run_sweeper, DaemonState, McpServer, TabManager,
 };
 use diff_engine::{compute_semantic_diff, DiffConfig};
 use extractor::SemanticExtractor;
@@ -93,8 +93,9 @@ enum Commands {
         /// Explicit path to Chrome/Chromium/Brave executable (falls back to SWE_CHROME_PATH).
         #[arg(long)]
         chrome_path: Option<PathBuf>,
-        #[arg(long, default_value = ".swe-data")]
-        data_dir: PathBuf,
+        /// Optional data directory for profiles/managed browser installs (defaults to OS user-private dir).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         /// Load all images/fonts/media (LoadingMode::Full) instead of default Smart Lean Loader.
         #[arg(long)]
         full: bool,
@@ -111,8 +112,9 @@ enum Commands {
         port: u16,
         #[arg(long)]
         unix_socket: Option<PathBuf>,
-        #[arg(long, default_value = ".swe-data")]
-        data_dir: PathBuf,
+        /// Data directory for profiles, run records, and managed browser installs (defaults to OS user-private dir).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 100)]
         max_tabs: usize,
         /// Backend routing mode (`auto` routes fixture:// -> harness, http(s):// -> live Chromium).
@@ -127,9 +129,15 @@ enum Commands {
         /// Launch Chrome with a visible desktop window (useful for local debugging).
         #[arg(long)]
         headed: bool,
-        /// Optional bearer token for remote HTTP/WebSocket auth (falls back to SWE_AUTH_TOKEN env var).
+        /// Optional bearer token for remote HTTP/WebSocket/Unix IPC auth (falls back to SWE_AUTH_TOKEN env var).
         #[arg(long)]
         auth_token: Option<String>,
+        /// Separate operator admin token for `/tabs/{id}/policy` and `/tabs/{id}/policy/approve` when `--policy` is set (falls back to SWE_ADMIN_TOKEN).
+        #[arg(long)]
+        admin_token: Option<String>,
+        /// Explicitly allow binding a non-loopback host without `--auth-token` / `SWE_AUTH_TOKEN`.
+        #[arg(long)]
+        allow_unauthenticated: bool,
         /// Auto-throttle unsubscribed idle background tabs after this many seconds (0 disables).
         #[arg(long, default_value_t = 30)]
         idle_throttle_secs: u64,
@@ -137,14 +145,15 @@ enum Commands {
         #[arg(long)]
         policy: Option<PathBuf>,
 
-        /// Where `run` keeps saved tasks.
-        #[arg(long, default_value = ".swe/flows")]
-        flows_dir: PathBuf,
+        /// Where `run` keeps saved tasks (defaults to `<data_dir>/flows`).
+        #[arg(long)]
+        flows_dir: Option<PathBuf>,
     },
     /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
     Mcp {
-        #[arg(long, default_value = ".swe-data")]
-        data_dir: PathBuf,
+        /// Data directory for profiles, run records, and managed browser installs (defaults to OS user-private dir).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 100)]
         max_tabs: usize,
         /// Backend routing mode (`auto` routes fixture:// -> harness, http(s):// -> live Chromium).
@@ -169,9 +178,9 @@ enum Commands {
         #[arg(long)]
         policy: Option<PathBuf>,
 
-        /// Where `run` keeps saved tasks.
-        #[arg(long, default_value = ".swe/flows")]
-        flows_dir: PathBuf,
+        /// Where `run` keeps saved tasks (defaults to `<data_dir>/flows`).
+        #[arg(long)]
+        flows_dir: Option<PathBuf>,
     },
     /// Run the full BPE token, wire-byte, extraction latency, and 100-tab benchmark suite.
     Bench {
@@ -186,9 +195,88 @@ enum Commands {
     CountTokens,
 }
 
+/// OS user-private default state/data directory so sessions, cookies, and saved flows never
+/// default into a git working tree.
+fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("semantic-web-engine");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("semantic-web-engine");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("semantic-web-engine");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("semantic-web-engine");
+            }
+        }
+    }
+    PathBuf::from(".swe-data")
+}
+
+fn expand_tilde(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    if s == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path
+}
+
+fn resolve_data_dir(arg: Option<PathBuf>) -> PathBuf {
+    arg.map(expand_tilde).unwrap_or_else(default_data_dir)
+}
+
+fn resolve_flows_dir(arg: Option<PathBuf>, data_dir: &std::path::Path) -> PathBuf {
+    arg.map(expand_tilde)
+        .unwrap_or_else(|| data_dir.join("flows"))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" {
+        return true;
+    }
+    clean
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Exits if the file cannot be read, so that no tab opens without the gates it asks for.
 fn load_policy(tabs: &Mutex<TabManager>, file: Option<PathBuf>) {
-    let Some(file) = file else { return };
+    let Some(file) = file.map(expand_tilde) else {
+        return;
+    };
     let read = std::fs::read_to_string(&file).map_err(|e| e.to_string());
     match read.and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string())) {
         Ok(policy) => tabs.lock().unwrap().set_policy(policy),
@@ -245,6 +333,7 @@ async fn main() {
             variant,
             data_dir,
         } => {
+            let data_dir = data_dir.map(expand_tilde);
             if !force {
                 if let Some(detected) = discover_browser(None, data_dir.as_deref()) {
                     println!(
@@ -326,6 +415,8 @@ async fn main() {
             data_dir,
             full,
         } => {
+            let data_dir = resolve_data_dir(data_dir);
+            let chrome_path = chrome_path.map(expand_tilde);
             let mut lean_policy = LeanLoaderPolicy::default();
             if full {
                 lean_policy.default_mode = LoadingMode::Full;
@@ -489,19 +580,46 @@ async fn main() {
             chrome_path,
             headed,
             auth_token,
+            admin_token,
+            allow_unauthenticated,
             idle_throttle_secs,
             policy,
             flows_dir,
         } => {
+            if let Some(ref raw) = auth_token {
+                if raw.trim().is_empty() {
+                    eprintln!("error: --auth-token must not be empty");
+                    std::process::exit(2);
+                }
+            }
+            if let Some(ref raw) = admin_token {
+                if raw.trim().is_empty() {
+                    eprintln!("error: --admin-token must not be empty");
+                    std::process::exit(2);
+                }
+            }
             let resolved_token = auth_token
                 .or_else(|| std::env::var("SWE_AUTH_TOKEN").ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let resolved_admin_token = admin_token
+                .or_else(|| std::env::var("SWE_ADMIN_TOKEN").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if !is_loopback_host(&host) && resolved_token.is_none() && !allow_unauthenticated {
+                eprintln!(
+                    "error: refusing to bind non-loopback host `{host}` without --auth-token (or SWE_AUTH_TOKEN). Pass --auth-token <token> or explicitly opt in with --allow-unauthenticated."
+                );
+                std::process::exit(2);
+            }
             let auth_label = if resolved_token.is_some() {
                 "bearer"
             } else {
                 "none"
             };
+            let data_dir = resolve_data_dir(data_dir);
+            let flows_dir = resolve_flows_dir(flows_dir, &data_dir);
+            let chrome_path = chrome_path.map(expand_tilde);
             let chromium_cfg =
                 build_chromium_config(cdp_url, chrome_path, data_dir.clone(), headed, 1280, 800);
             let tabs = Arc::new(Mutex::new(TabManager::with_router(
@@ -518,8 +636,9 @@ async fn main() {
             } else {
                 format!("http://{host}:{port}")
             };
-            let state =
-                DaemonState::new(Arc::clone(&tabs), &base_url).with_auth_token(resolved_token);
+            let state = DaemonState::new(Arc::clone(&tabs), &base_url)
+                .with_auth_token(resolved_token.clone())
+                .with_admin_token(resolved_admin_token);
             let app = build_router(state);
 
             let _throttler_handle = if idle_throttle_secs > 0 {
@@ -530,11 +649,20 @@ async fn main() {
                 None
             };
 
-            if let Some(sock) = unix_socket {
+            if let Some(sock) = unix_socket.map(expand_tilde) {
+                let unix_listener = match bind_unix_socket(&sock) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("error: failed to bind unix socket {}: {e}", sock.display());
+                        std::process::exit(1);
+                    }
+                };
                 let tabs_unix = Arc::clone(&tabs);
+                let unix_token = resolved_token.clone();
                 let sock_display = sock.display().to_string();
                 tokio::spawn(async move {
-                    if let Err(e) = serve_unix_socket(&sock, tabs_unix).await {
+                    if let Err(e) = serve_unix_listener(unix_listener, tabs_unix, unix_token).await
+                    {
                         eprintln!("unix socket error: {e}");
                     }
                 });
@@ -563,6 +691,9 @@ async fn main() {
             policy,
             flows_dir,
         } => {
+            let data_dir = resolve_data_dir(data_dir);
+            let flows_dir = resolve_flows_dir(flows_dir, &data_dir);
+            let chrome_path = chrome_path.map(expand_tilde);
             let chromium_cfg =
                 build_chromium_config(cdp_url, chrome_path, data_dir.clone(), headed, 1280, 800);
             let tabs = Arc::new(Mutex::new(TabManager::with_router(

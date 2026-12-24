@@ -98,3 +98,35 @@ fn chrome_exits_when_daemon_is_killed() {
     assert!(!profile, "Chrome with a named profile outlived the daemon");
     assert_eq!(ephemeral, 0, "ephemeral Chromes that outlived the daemon");
 }
+
+#[test]
+fn daemon_refuses_empty_auth_token_and_unauthenticated_non_loopback_bind() {
+    let empty_tok = Command::new(env!("CARGO_BIN_EXE_swe"))
+        .args(["daemon", "--auth-token", "   "])
+        .env_remove("SWE_AUTH_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(
+        empty_tok.status.code(),
+        Some(2),
+        "empty --auth-token must exit 2: {:?}",
+        String::from_utf8_lossy(&empty_tok.stderr)
+    );
+
+    let non_loopback = Command::new(env!("CARGO_BIN_EXE_swe"))
+        .args(["daemon", "--host", "0.0.0.0", "--port", "0"])
+        .env_remove("SWE_AUTH_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(
+        non_loopback.status.code(),
+        Some(2),
+        "non-loopback bind without auth token must exit 2: {:?}",
+        String::from_utf8_lossy(&non_loopback.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&non_loopback.stderr).contains("refusing to bind non-loopback"),
+        "expected clear refusal message: {}",
+        String::from_utf8_lossy(&non_loopback.stderr)
+    );
+}

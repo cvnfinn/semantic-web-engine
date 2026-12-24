@@ -10,21 +10,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const COMPUTED_STYLE_PROPS: &[&str] = &[
-    "display",            // 0
-    "visibility",         // 1
-    "opacity",            // 2
-    "color",              // 3
-    "background-color",   // 4
-    "font-size",          // 5
-    "z-index",            // 6
-    "overflow",           // 7
-    "overflow-x",         // 8
-    "overflow-y",         // 9
-    "position",           // 10
-    "cursor",             // 11
-    "pointer-events",     // 12
-    "content-visibility", // 13
-    "background-image",   // 14
+    "display",                 // 0
+    "visibility",              // 1
+    "opacity",                 // 2
+    "color",                   // 3
+    "background-color",        // 4
+    "font-size",               // 5
+    "z-index",                 // 6
+    "overflow",                // 7
+    "overflow-x",              // 8
+    "overflow-y",              // 9
+    "position",                // 10
+    "cursor",                  // 11
+    "pointer-events",          // 12
+    "content-visibility",      // 13
+    "background-image",        // 14
+    "clip-path",               // 15
+    "clip",                    // 16
+    "filter",                  // 17
+    "-webkit-text-fill-color", // 18
 ];
 
 /// Metadata cached from the most recent snapshot so `input.rs` and `peek.rs` can target
@@ -909,12 +913,17 @@ fn emit_document(
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let aria_labelledby = attrs.get("aria-labelledby").cloned();
         let mut role_attr = attrs.get("role").cloned();
-        let mut aria_label = attrs.get("aria-label").cloned();
+        let aria_label = attrs.get("aria-label").cloned();
+        let mut ax_name: Option<String> = None;
 
         let is_checkable =
             tag == "input" && matches!(input_type.as_deref(), Some("checkbox") | Some("radio"));
+        let is_password = tag == "input"
+            && input_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("password"));
 
-        // Live form control state from DOMSnapshot.
+        // Live form control state from DOMSnapshot. Never expose plaintext `<input type="password">` values.
         let mut value = walk
             .input_values
             .get(&u)
@@ -927,6 +936,11 @@ fn emit_document(
                     None
                 }
             });
+        if is_password {
+            value = value
+                .filter(|v| !v.is_empty())
+                .map(|_| "[redacted]".to_string());
+        }
 
         let mut select_options_info: Vec<SelectOptionInfo> = Vec::new();
         let mut select_options: Vec<String> = Vec::new();
@@ -1010,6 +1024,7 @@ fn emit_document(
                 interactivity.checked = checked;
             }
             if value.is_none()
+                && !is_password
                 && (matches!(tag.as_str(), "input" | "textarea" | "select")
                     || role_attr.as_deref() == Some("combobox"))
                 && ax_info.value.is_some()
@@ -1023,29 +1038,18 @@ fn emit_document(
                     }
                 }
             }
-            if aria_label.is_none() && !ax_info.ignored {
-                if let Some(ref ax_name) = ax_info.name {
-                    let trimmed = ax_name.trim();
+            // Store Blink's computed AX name separately as a restricted fallback rather than
+            // overwriting `aria_label`, so `extractor` enforces visual hygiene on `aria-labelledby`
+            // and `<label>` elements before ever consulting AX names.
+            if aria_label.is_none() && aria_labelledby.is_none() && !ax_info.ignored {
+                if let Some(ref raw_ax_name) = ax_info.name {
+                    let trimmed = raw_ax_name.trim();
                     let safe_for_ax_name = matches!(
                         tag.as_str(),
-                        "input"
-                            | "select"
-                            | "textarea"
-                            | "img"
-                            | "canvas"
-                            | "dialog"
-                            | "nav"
-                            | "form"
-                            | "aside"
-                            | "section"
-                            | "main"
-                            | "header"
-                            | "footer"
-                            | "svg"
-                    ) || walk.dom_children[u].is_empty()
-                        || aria_labelledby.is_some();
+                        "input" | "select" | "textarea" | "img" | "canvas" | "dialog" | "svg"
+                    ) || walk.dom_children[u].is_empty();
                     if !trimmed.is_empty() && safe_for_ax_name {
-                        aria_label = Some(trimmed.to_string());
+                        ax_name = Some(trimmed.to_string());
                     }
                 }
             }
@@ -1100,6 +1104,7 @@ fn emit_document(
             tag: tag.clone(),
             role_attr,
             aria_label,
+            ax_name,
             aria_labelledby,
             aria_hidden,
             aria_modal,
@@ -1110,6 +1115,7 @@ fn emit_document(
             id_attr,
             name_attr,
             for_attr,
+            form_attr: attrs.get("form").cloned(),
             classes,
             text: String::new(),
             value,
@@ -1576,14 +1582,23 @@ fn parse_computed_style(
         _ => Visibility::Visible,
     };
 
-    let opacity = get(2)
+    let mut opacity = get(2)
         .parse::<f32>()
         .ok()
         .filter(|v| v.is_finite())
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
 
-    let color = parse_css_color(get(3)).unwrap_or(parent.color);
+    // Track CSS clip-hiding primitives (`clip-path: inset(50%)`/`circle(0px)`, `clip: rect(0px...)`)
+    // separately from `visibility: hidden` so hidden text is stripped as `ClippedOut` while
+    // legitimate `.sr-only` icon labels and visibly-labeled radio/checkbox controls still work.
+    let clipped_zero = is_hiding_clip_path(get(15)) || is_hiding_clip(get(16));
+    if is_zero_opacity_filter(get(17)) {
+        opacity = 0.0;
+    }
+
+    let base_color = parse_css_color(get(3)).unwrap_or(parent.color);
+    let color = parse_css_color(get(18)).unwrap_or(base_color);
     let own_bg = parse_css_color(get(4)).unwrap_or(Rgba::TRANSPARENT);
     let effective_bg = agg.blended_bg.unwrap_or_else(|| {
         // The colour of a gradient or picture is not known, and neither is one that cannot be read.
@@ -1638,6 +1653,7 @@ fn parse_computed_style(
         stacking_order,
         is_opaque_backdrop: false, // set by caller with modal/body logic
         overflow_hidden,
+        clipped_zero,
         pointer_events_none,
         cursor_pointer,
         position_fixed_or_sticky,
@@ -2034,20 +2050,186 @@ pub fn parse_css_color(input: &str) -> Option<Rgba> {
             .split(|c: char| c == '/' || c.is_whitespace())
             .filter(|p| !p.is_empty())
             .collect();
-        if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("srgb") {
-            let r = (parts[1].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let g = (parts[2].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let b = (parts[3].parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if parts.len() >= 4 {
+            let space = parts[0].to_ascii_lowercase();
+            let parse_c = |p: &str| match p {
+                "none" => Some(0.0_f32),
+                _ => p.parse::<f32>().ok(),
+            };
             let a = if parts.len() >= 5 {
                 parse_alpha(parts[4]).unwrap_or(1.0)
             } else {
                 1.0
             };
-            return Some(Rgba::new(r, g, b, a));
+            if space == "srgb" {
+                let r = (parse_c(parts[1])?.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = (parse_c(parts[2])?.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = (parse_c(parts[3])?.clamp(0.0, 1.0) * 255.0).round() as u8;
+                return Some(Rgba::new(r, g, b, a));
+            }
+            if matches!(
+                space.as_str(),
+                "srgb-linear" | "display-p3" | "a98-rgb" | "rec2020"
+            ) {
+                let (c1, c2, c3) = (parse_c(parts[1])?, parse_c(parts[2])?, parse_c(parts[3])?);
+                let srgb_linear_from = |c: f32| {
+                    let sign = c.signum();
+                    let abs = c.abs();
+                    if abs <= 0.04045 {
+                        c / 12.92
+                    } else {
+                        sign * ((abs + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let to_srgb = |c: f32| {
+                    let c = c.clamp(0.0, 1.0);
+                    let enc = if c <= 0.003_130_8 {
+                        12.92 * c
+                    } else {
+                        1.055 * c.powf(1.0 / 2.4) - 0.055
+                    };
+                    (enc.clamp(0.0, 1.0) * 255.0).round() as u8
+                };
+                let times = |m: [[f32; 3]; 3], v: [f32; 3]| {
+                    m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
+                };
+                let lin_srgb = match space.as_str() {
+                    "srgb-linear" => [c1, c2, c3],
+                    "display-p3" => times(
+                        [
+                            [1.224_940_1, -0.224_940_2, 0.0],
+                            [-0.042_056_9, 1.042_057, 0.0],
+                            [-0.019_637_6, -0.078_636_0, 1.098_273_6],
+                        ],
+                        [
+                            srgb_linear_from(c1),
+                            srgb_linear_from(c2),
+                            srgb_linear_from(c3),
+                        ],
+                    ),
+                    "a98-rgb" => {
+                        let lin = |x: f32| x.signum() * x.abs().powf(563.0 / 256.0);
+                        times(
+                            [
+                                [1.398_355, -0.398_355, 0.0],
+                                [0.0, 1.0, 0.0],
+                                [0.0, -0.042_929, 1.042_929],
+                            ],
+                            [lin(c1), lin(c2), lin(c3)],
+                        )
+                    }
+                    "rec2020" => {
+                        let lin = |x: f32| {
+                            let s = x.signum();
+                            let a = x.abs();
+                            if a < 0.081_242_86 {
+                                x / 4.5
+                            } else {
+                                s * ((a + 0.099_296_82) / 1.099_296_8).powf(1.0 / 0.45)
+                            }
+                        };
+                        times(
+                            [
+                                [1.660_491, -0.587_641_1, -0.072_849_9],
+                                [-0.124_550_5, 1.132_899_9, -0.008_349_4],
+                                [-0.018_150_8, -0.100_578_9, 1.118_729_7],
+                            ],
+                            [lin(c1), lin(c2), lin(c3)],
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                return Some(Rgba::new(
+                    to_srgb(lin_srgb[0]),
+                    to_srgb(lin_srgb[1]),
+                    to_srgb(lin_srgb[2]),
+                    a,
+                ));
+            }
         }
     }
 
     parse_lab_color(s)
+}
+
+fn is_hiding_clip_path(val: &str) -> bool {
+    let s = val.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "none" {
+        return false;
+    }
+    if let Some(inner) = s.strip_prefix("inset(").and_then(|r| r.strip_suffix(')')) {
+        let nums: Vec<f32> = inner
+            .split_whitespace()
+            .take_while(|t| *t != "round")
+            .filter_map(|t| t.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()))
+            .collect();
+        // `inset(50%)` or `inset(50% 0)` collapses height or width to 0.
+        if nums.len() == 1 && nums[0] >= 50.0 {
+            return true;
+        }
+        if nums.len() >= 2 && (nums[0] >= 50.0 || nums[1] >= 50.0) {
+            return true;
+        }
+        if nums.len() >= 4 && (nums[0] + nums[2] >= 100.0 || nums[1] + nums[3] >= 100.0) {
+            return true;
+        }
+    }
+    if let Some(inner) = s.strip_prefix("circle(").and_then(|r| r.strip_suffix(')')) {
+        if let Some(first) = inner.split_whitespace().next() {
+            let trimmed = first.trim_end_matches("px").trim_end_matches('%');
+            if trimmed.parse::<f32>().ok().is_some_and(|r| r <= 0.5) {
+                return true;
+            }
+        }
+    }
+    if let Some(inner) = s.strip_prefix("polygon(").and_then(|r| r.strip_suffix(')')) {
+        let pts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if !pts.is_empty()
+            && pts.iter().all(|p| {
+                p.split_whitespace().all(|coord| {
+                    let n = coord.trim_end_matches("px").trim_end_matches('%');
+                    n.parse::<f32>().ok().is_some_and(|v| v.abs() <= 0.5)
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hiding_clip(val: &str) -> bool {
+    let s = val.trim().to_ascii_lowercase();
+    if let Some(inner) = s.strip_prefix("rect(").and_then(|r| r.strip_suffix(')')) {
+        let nums: Vec<f32> = inner
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.trim_end_matches("px").parse::<f32>().ok())
+            .collect();
+        if nums.len() == 4 {
+            let h = nums[2] - nums[0];
+            let w = nums[1] - nums[3];
+            return h <= 1.5 || w <= 1.5;
+        }
+    }
+    false
+}
+
+fn is_zero_opacity_filter(val: &str) -> bool {
+    let s = val.trim().to_ascii_lowercase();
+    let Some(pos) = s.find("opacity(") else {
+        return false;
+    };
+    let rest = &s[pos + "opacity(".len()..];
+    let Some((arg, _)) = rest.split_once(')') else {
+        return false;
+    };
+    let arg = arg.trim();
+    if let Some(pct) = arg.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok().is_some_and(|v| v < 5.0)
+    } else {
+        arg.parse::<f32>().ok().is_some_and(|v| v < 0.05)
+    }
 }
 
 /// `oklab()`, `oklch()`, `lab()` and `lch()`, which Chrome does not turn into `rgb()`.
@@ -2221,7 +2403,19 @@ mod tests {
                 "{css}: {got:?}"
             );
         }
-        assert_eq!(parse_css_color("color(display-p3 1 0 0)"), None);
+        assert_eq!(
+            parse_css_color("color(display-p3 1 1 1)"),
+            Some(Rgba::new(255, 255, 255, 1.0))
+        );
+        assert_eq!(
+            parse_css_color("color(display-p3 1 0 0)"),
+            Some(Rgba::new(255, 0, 0, 1.0))
+        );
+        assert!(is_hiding_clip_path("inset(50%)"));
+        assert!(is_hiding_clip_path("circle(0px at 50% 50%)"));
+        assert!(is_hiding_clip("rect(0px, 0px, 0px, 0px)"));
+        assert!(is_zero_opacity_filter("blur(1px) opacity(0)"));
+        assert!(!is_zero_opacity_filter("opacity(0.8)"));
         assert_eq!(parse_css_color("transparent"), Some(Rgba::TRANSPARENT));
         assert_eq!(
             parse_css_color("#f4f4f4"),

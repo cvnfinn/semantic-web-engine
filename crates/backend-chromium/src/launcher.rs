@@ -271,6 +271,11 @@ fn launch_managed_chrome(
                 dir.display()
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         (dir, None)
     } else {
         let tmp = tempfile::Builder::new()

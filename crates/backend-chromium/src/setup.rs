@@ -5,6 +5,44 @@ use std::path::{Path, PathBuf};
 
 const CFT_API_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const MAX_EXTRACT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB decompression cap against zip bombs
+const TRUSTED_CFT_HOSTS: &[&str] = &["storage.googleapis.com", "edgedl.me.gvt1.com"];
+
+fn validate_cft_version(version: &str) -> Result<(), String> {
+    let valid = !version.is_empty()
+        && version.len() <= 64
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "Chrome-for-Testing manifest returned invalid version `{version}`"
+        ))
+    }
+}
+
+fn validate_cft_download_url(raw_url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|_| format!("Chrome-for-Testing manifest returned invalid URL `{raw_url}`"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Chrome-for-Testing download URL must use https (got `{raw_url}`)"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !TRUSTED_CFT_HOSTS.contains(&host.as_str()) {
+        return Err(format!(
+            "Chrome-for-Testing download host `{host}` is not in trusted download hosts"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupVariant {
@@ -96,6 +134,7 @@ pub async fn install_chrome_for_testing(
 
     let platform = current_cft_platform()?;
     let client = reqwest::Client::builder()
+        .https_only(true)
         .user_agent(concat!("semantic-web-engine/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
@@ -112,6 +151,7 @@ pub async fn install_chrome_for_testing(
         .map_err(|e| format!("failed to parse Chrome-for-Testing manifest: {e}"))?;
 
     let version = meta.channels.stable.version;
+    validate_cft_version(&version)?;
     let entries = match variant {
         SetupVariant::ChromeHeadlessShell => &meta.channels.stable.downloads.chrome_headless_shell,
         SetupVariant::Chrome => &meta.channels.stable.downloads.chrome,
@@ -127,9 +167,15 @@ pub async fn install_chrome_for_testing(
                 platform
             )
         })?;
+    validate_cft_download_url(&download_url)?;
 
     std::fs::create_dir_all(browsers_dir)
         .map_err(|e| format!("failed to create {}: {e}", browsers_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(browsers_dir, std::fs::Permissions::from_mode(0o700));
+    }
 
     let install_root = browsers_dir.join(format!("{}-{}-{}", variant.as_str(), version, platform));
     if install_root.exists() {
@@ -254,11 +300,35 @@ fn validate_symlink_target(
     Ok(())
 }
 
+/// Ensures no path component under `dest` along `rel` is a symlink before creating directories or files.
+fn ensure_no_symlink_components(dest: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "zip extraction refused to traverse symlink component `{}`",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(zip_path).map_err(|e| format!("open zip error: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let canon_dest = std::fs::canonicalize(dest)
+        .map_err(|e| format!("canonicalize {} failed: {e}", dest.display()))?;
 
+    let mut symlink_entries: Vec<(PathBuf, usize)> = Vec::new();
+    let mut total_written: u64 = 0;
+
+    // Pass 1: Extract directories and regular files only, verifying no path component is a symlink
+    // and capping total uncompressed bytes against zip bombs.
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -266,7 +336,7 @@ pub(crate) fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), Str
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             return Err("zip archive contains unsafe path traversal entry".into());
         };
-        let out_path = dest.join(rel);
+        let out_path = dest.join(&rel);
 
         #[cfg(unix)]
         let is_symlink = entry.is_symlink()
@@ -276,51 +346,111 @@ pub(crate) fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), Str
         #[cfg(not(unix))]
         let is_symlink = false;
 
+        if is_symlink {
+            symlink_entries.push((rel, i));
+            continue;
+        }
+
+        ensure_no_symlink_components(dest, &rel)?;
+
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)
                 .map_err(|e| format!("mkdir {} failed: {e}", out_path.display()))?;
-        } else if is_symlink {
-            #[cfg(unix)]
-            {
-                use std::io::Read;
-                let mut target_str = String::new();
-                entry.read_to_string(&mut target_str).map_err(|e| {
-                    format!("read symlink entry {} failed: {e}", out_path.display())
-                })?;
-                let target_trimmed = target_str.trim_end_matches(['\0', '\r', '\n']);
-                validate_symlink_target(dest, &out_path, Path::new(target_trimmed))?;
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
-                }
-                if out_path.symlink_metadata().is_ok() {
-                    let _ = std::fs::remove_file(&out_path);
-                }
-                std::os::unix::fs::symlink(target_trimmed, &out_path).map_err(|e| {
-                    format!(
-                        "create symlink {} -> {} failed: {e}",
-                        out_path.display(),
-                        target_trimmed
-                    )
-                })?;
-            }
         } else {
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
             }
-            let mut out_file = std::fs::File::create(&out_path)
+            if out_path.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "zip archive contains duplicate or colliding entry `{}`",
+                    rel.display()
+                ));
+            }
+            let remaining = MAX_EXTRACT_BYTES.saturating_sub(total_written);
+            let mut out_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
                 .map_err(|e| format!("create {} failed: {e}", out_path.display()))?;
-            std::io::copy(&mut entry, &mut out_file)
+            let mut limited = std::io::Read::take(&mut entry, remaining.saturating_add(1));
+            let written = std::io::copy(&mut limited, &mut out_file)
                 .map_err(|e| format!("extract {} failed: {e}", out_path.display()))?;
+            total_written = total_written.saturating_add(written);
+            if total_written > MAX_EXTRACT_BYTES {
+                drop(out_file);
+                let _ = std::fs::remove_file(&out_path);
+                return Err(format!(
+                    "zip archive exceeds maximum allowed extraction size ({MAX_EXTRACT_BYTES} bytes)"
+                ));
+            }
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
-                let perm = (mode & 0o777) | 0o600;
+                // Preserve owner/group/exec bits without ever setting world-writable or setuid/setgid.
+                let perm = ((mode & 0o755) | 0o600) & !0o022;
                 let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(perm));
             }
         }
     }
+
+    // Pass 2: Create validated symlinks only after all real directories and files exist, ensuring
+    // no parent component is a symlink and no symlink target (even via chained links) escapes dest.
+    #[cfg(unix)]
+    for (rel, i) in symlink_entries {
+        use std::io::Read;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry read error: {e}"))?;
+        ensure_no_symlink_components(dest, &rel)?;
+        let out_path = dest.join(&rel);
+        let mut target_str = String::new();
+        entry
+            .by_ref()
+            .take(4096)
+            .read_to_string(&mut target_str)
+            .map_err(|e| format!("read symlink entry {} failed: {e}", out_path.display()))?;
+        let target_trimmed = target_str.trim_end_matches(['\0', '\r', '\n']);
+        validate_symlink_target(dest, &out_path, Path::new(target_trimmed))?;
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("canonicalize {} failed: {e}", parent.display()))?;
+            if !canon_parent.starts_with(&canon_dest) {
+                return Err(format!(
+                    "zip symlink parent `{}` escapes extraction root",
+                    parent.display()
+                ));
+            }
+        }
+        if out_path.symlink_metadata().is_ok() {
+            return Err(format!(
+                "zip symlink `{}` collides with existing entry",
+                rel.display()
+            ));
+        }
+        std::os::unix::fs::symlink(target_trimmed, &out_path).map_err(|e| {
+            format!(
+                "create symlink {} -> {} failed: {e}",
+                out_path.display(),
+                target_trimmed
+            )
+        })?;
+        // Verify the resolved target (if it exists) stays strictly within canon_dest.
+        if let Ok(resolved) = std::fs::canonicalize(&out_path) {
+            if !resolved.starts_with(&canon_dest) {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(format!(
+                    "zip symlink `{}` resolves outside extraction root",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (symlink_entries, canon_dest);
+
     Ok(())
 }
 
@@ -423,5 +553,48 @@ mod tests {
             extract_zip_safely(&evil_zip, &evil_dest).is_err(),
             "symlink escaping extraction root must fail"
         );
+
+        // Two-step chained symlink zip-slip MUST be rejected!
+        let chain_zip = tmp.path().join("chain.zip");
+        {
+            let f = std::fs::File::create(&chain_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.add_symlink("a/b/c/l1", "../../..", SimpleFileOptions::default())
+                .unwrap();
+            zw.add_symlink("a/b/c/l1/l2", "../../../..", SimpleFileOptions::default())
+                .unwrap();
+            zw.start_file("l2/pwned.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"escaped").unwrap();
+            zw.finish().unwrap();
+        }
+        let chain_dest = tmp.path().join("chain_out");
+        std::fs::create_dir_all(&chain_dest).unwrap();
+        assert!(
+            extract_zip_safely(&chain_zip, &chain_dest).is_err(),
+            "chained symlink zip-slip MUST fail"
+        );
+        assert!(
+            !tmp.path().join("pwned.txt").exists(),
+            "zip-slip must never write outside extraction root"
+        );
+    }
+
+    #[test]
+    fn validates_cft_version_and_download_url() {
+        assert!(validate_cft_version("131.0.6778.85").is_ok());
+        assert!(validate_cft_version("../../etc").is_err());
+        assert!(validate_cft_version("131/../../x").is_err());
+        assert!(validate_cft_version("").is_err());
+
+        assert!(validate_cft_download_url(
+            "https://storage.googleapis.com/chrome-for-testing-public/131.0.6778.85/mac-arm64/chrome.zip"
+        )
+        .is_ok());
+        assert!(validate_cft_download_url(
+            "http://storage.googleapis.com/chrome-for-testing-public/chrome.zip"
+        )
+        .is_err());
+        assert!(validate_cft_download_url("https://evil.example/chrome.zip").is_err());
     }
 }

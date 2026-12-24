@@ -1,15 +1,31 @@
-use backend_trait::{LeanLoaderPolicy, LeanNetworkStats, ResourceDecision, ResourceKind};
+use backend_trait::{LeanLoaderPolicy, LeanNetworkStats, ResourceDecision, ResourceKind, UrlGuard};
 use semantic_ir::LoadingMode;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LeanFetchState {
     pub policy: LeanLoaderPolicy,
     pub page_mode: LoadingMode,
     pub peek_allowlist: HashSet<String>,
     pub deferred_image_urls: HashSet<String>,
     pub stats: LeanNetworkStats,
+    pub url_guard: Option<UrlGuard>,
+    pub last_blocked_document: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for LeanFetchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeanFetchState")
+            .field("policy", &self.policy)
+            .field("page_mode", &self.page_mode)
+            .field("peek_allowlist", &self.peek_allowlist)
+            .field("deferred_image_urls", &self.deferred_image_urls)
+            .field("stats", &self.stats)
+            .field("url_guard", &self.url_guard.is_some())
+            .field("last_blocked_document", &self.last_blocked_document)
+            .finish()
+    }
 }
 
 impl LeanFetchState {
@@ -21,6 +37,8 @@ impl LeanFetchState {
             peek_allowlist: HashSet::new(),
             deferred_image_urls: HashSet::new(),
             stats: LeanNetworkStats::default(),
+            url_guard: None,
+            last_blocked_document: None,
         }
     }
 
@@ -28,6 +46,7 @@ impl LeanFetchState {
         self.stats = LeanNetworkStats::default();
         self.deferred_image_urls.clear();
         self.peek_allowlist.clear();
+        self.last_blocked_document = None;
         self.page_mode = if takeover_active {
             LoadingMode::Full
         } else {
@@ -38,6 +57,19 @@ impl LeanFetchState {
     /// Evaluates a CDP `Fetch.requestPaused` event and returns `true` if the request should
     /// continue, or `false` if it should be aborted with `BlockedByClient`.
     pub fn should_continue(&mut self, resource_type: &str, url: &str) -> bool {
+        // Always enforce network-layer URL guard on Document navigations/redirects, even in Full/takeover mode.
+        if resource_type == "Document"
+            && !url.starts_with("data:")
+            && !url.starts_with("blob:")
+            && url != "about:blank"
+        {
+            if let Some(ref guard) = self.url_guard {
+                if let Err(reason) = guard(url) {
+                    self.last_blocked_document = Some((url.to_string(), reason));
+                    return false;
+                }
+            }
+        }
         if self.page_mode == LoadingMode::Full {
             self.stats.requests_allowed = self.stats.requests_allowed.saturating_add(1);
             return true;
@@ -102,12 +134,27 @@ pub fn map_cdp_resource_type(resource_type: &str) -> ResourceKind {
 /// Builds targeted CDP `Fetch.enable` request patterns so site HTML/CSS/JS/XHR requests
 /// bypass interception completely (zero latency overhead) while Images, Media, Fonts, and
 /// known tracker domains are intercepted and aborted at the network layer.
-pub fn build_fetch_patterns(policy: &LeanLoaderPolicy) -> Vec<Value> {
-    let mut patterns = vec![
+pub fn build_fetch_patterns(
+    policy: &LeanLoaderPolicy,
+    lean_enabled: bool,
+    url_guard_active: bool,
+) -> Vec<Value> {
+    let mut patterns = Vec::new();
+    if url_guard_active {
+        patterns.push(json!({
+            "urlPattern": "*",
+            "resourceType": "Document",
+            "requestStage": "Request"
+        }));
+    }
+    if !lean_enabled {
+        return patterns;
+    }
+    patterns.extend([
         json!({ "urlPattern": "*", "resourceType": "Image", "requestStage": "Request" }),
         json!({ "urlPattern": "*", "resourceType": "Media", "requestStage": "Request" }),
         json!({ "urlPattern": "*", "resourceType": "Font", "requestStage": "Request" }),
-    ];
+    ]);
     for domain in &policy.blocked_tracker_domains {
         let norm = LeanLoaderPolicy::normalize_host(domain);
         if norm.is_empty() {

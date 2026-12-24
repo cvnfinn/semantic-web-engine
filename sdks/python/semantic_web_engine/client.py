@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import struct
 import urllib.error
 import urllib.parse
@@ -185,12 +186,26 @@ class SweClient:
         )
         return raw.decode("utf-8")
 
-    def handback_takeover(self, token: str) -> str:
-        raw = self._req(
-            "POST",
-            f"/takeover/{urllib.parse.quote(token, safe='')}/handback",
-            expect_bytes=True,
-        )
+    def handback_takeover(self, token: str, form_key: Optional[str] = None) -> str:
+        if form_key is None:
+            html = self.render_takeover_html(token)
+            m = re.search(r'name="key"\s+value="([^"]+)"', html)
+            form_key = m.group(1) if m else ""
+        url = f"{self.base_url}/takeover/{urllib.parse.quote(token, safe='')}/handback"
+        data = urllib.parse.urlencode({"key": form_key}).encode("utf-8")
+        headers: Dict[str, str] = {"Content-Type": "application/x-www-form-urlencoded"}
+        if self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            why = e.read()
+            message = f"{e.reason}: {why.decode('utf-8', 'replace')}"
+            raise urllib.error.HTTPError(
+                e.url, e.code, message, e.headers, io.BytesIO(why)
+            ) from None
         return raw.decode("utf-8")
 
     def set_site_loading_mode(self, tab_id: str, host_or_url: str, mode: str) -> None:

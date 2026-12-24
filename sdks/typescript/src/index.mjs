@@ -158,10 +158,17 @@ export class SweClient {
     return res.text();
   }
 
-  async handbackTakeover(token) {
+  async handbackTakeover(token, formKey = undefined) {
+    let key = formKey;
+    if (key === undefined) {
+      const html = await this.renderTakeoverHtml(token);
+      const match = html.match(/name="key"\s+value="([^"]+)"/);
+      key = match ? match[1] : "";
+    }
     const res = await fetch(`${this.baseUrl}/takeover/${encodeURIComponent(token)}/handback`, {
       method: "POST",
-      headers: this._headers(),
+      headers: this._headers({ "Content-Type": "application/x-www-form-urlencoded" }),
+      body: new URLSearchParams({ key }).toString(),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
     return res.text();

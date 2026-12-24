@@ -54,6 +54,9 @@ pub struct ComputedStyleSummary {
     /// True when this element or its backdrop paints an opaque cover over lower layers.
     pub is_opaque_backdrop: bool,
     pub overflow_hidden: bool,
+    /// True when clipped to zero area via `clip: rect(0,0,0,0)` or `clip-path: inset(50%)`/`circle(0px)`.
+    #[serde(default)]
+    pub clipped_zero: bool,
     pub pointer_events_none: bool,
     pub cursor_pointer: bool,
     pub position_fixed_or_sticky: bool,
@@ -73,6 +76,7 @@ impl Default for ComputedStyleSummary {
             stacking_order: 0,
             is_opaque_backdrop: false,
             overflow_hidden: false,
+            clipped_zero: false,
             pointer_events_none: false,
             cursor_pointer: false,
             position_fixed_or_sticky: false,
@@ -105,6 +109,7 @@ pub struct RawLayoutBox {
     pub tag: String,
     pub role_attr: Option<String>,
     pub aria_label: Option<String>,
+    pub ax_name: Option<String>,
     pub aria_labelledby: Option<String>,
     pub aria_hidden: bool,
     pub aria_modal: bool,
@@ -115,6 +120,7 @@ pub struct RawLayoutBox {
     pub id_attr: Option<String>,
     pub name_attr: Option<String>,
     pub for_attr: Option<String>,
+    pub form_attr: Option<String>,
     pub classes: Vec<String>,
     /// Direct text content belonging to this node.
     pub text: String,
@@ -145,6 +151,7 @@ impl Default for RawLayoutBox {
             tag: "div".to_string(),
             role_attr: None,
             aria_label: None,
+            ax_name: None,
             aria_labelledby: None,
             aria_hidden: false,
             aria_modal: false,
@@ -155,6 +162,7 @@ impl Default for RawLayoutBox {
             id_attr: None,
             name_attr: None,
             for_attr: None,
+            form_attr: None,
             classes: Vec::new(),
             text: String::new(),
             value: None,
@@ -523,6 +531,9 @@ pub enum BackendError {
     Unavailable(String),
 }
 
+/// Thread-safe callback used to validate navigation URLs at the network layer (CDP `Fetch`).
+pub type UrlGuard = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 /// Clean swap boundary between Phase 1 (`backend-harness`) and Phase 2 (`backend-servo`).
 ///
 /// Downstream crates (`extractor`, `diff-engine`, `shorthand`, `action-policy`, `daemon`)
@@ -587,6 +598,14 @@ pub trait EngineBackend: Send {
     fn set_takeover_active(&mut self, active: bool);
 
     fn is_takeover_active(&self) -> bool;
+
+    /// Install a network-layer URL guard checked on `Document` navigations/redirects.
+    fn set_url_guard(&mut self, _guard: Option<UrlGuard>) {}
+
+    /// True when the current document was injected via `load_html` with a logical URL override.
+    fn is_inline_html(&self) -> bool {
+        false
+    }
 
     /// Optional HTML representation for human Live Takeover preview / debugging.
     fn current_html(&self) -> Option<String> {

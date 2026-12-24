@@ -1,6 +1,6 @@
 use daemon::{
-    build_router, serve_http, serve_unix_socket, spawn_idle_throttler, DaemonState, McpServer,
-    TabLifecycle, TabManager,
+    bind_unix_socket, build_router, serve_http, serve_unix_listener, serve_unix_socket,
+    spawn_idle_throttler, DaemonState, McpServer, TabLifecycle, TabManager,
 };
 use futures_util::{SinkExt, StreamExt};
 use semantic_ir::{
@@ -13,6 +13,64 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+fn extract_mcp_tab_id(open_text: &str) -> String {
+    let id = open_text
+        .lines()
+        .find_map(|l| l.strip_prefix("tab_id: "))
+        .expect("missing tab_id line in MCP tab_open reply")
+        .trim()
+        .to_string();
+    assert!(
+        id.starts_with("t_") && id.len() == 14,
+        "expected random tab id t_<12hex>, got {id}"
+    );
+    id
+}
+
+fn extract_http_tab_id(http_resp: &str) -> String {
+    let body = http_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let v: Value = serde_json::from_str(body)
+        .unwrap_or_else(|e| panic!("failed parsing HTTP JSON ({e}): {http_resp}"));
+    v["tab_id"].as_str().unwrap().to_string()
+}
+
+fn extract_form_key(html: &str) -> String {
+    let rest = html
+        .split("name=\"key\" value=\"")
+        .nth(1)
+        .expect("missing hidden form key in takeover HTML");
+    rest.split('"').next().unwrap().to_string()
+}
+
+fn extract_takeover_ws_cookie(http_resp: &str) -> String {
+    for line in http_resp.split("\r\n\r\n").next().unwrap_or("").lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("set-cookie") {
+                if let Some(pair) = v.trim().split(';').next() {
+                    if pair.starts_with("swe_tk_ws=") {
+                        return pair.to_string();
+                    }
+                }
+            }
+        }
+    }
+    panic!("missing swe_tk_ws Set-Cookie header in:\n{http_resp}");
+}
+
+async fn connect_takeover_ws(
+    addr: std::net::SocketAddr,
+    token: &str,
+    cookie_pair: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut req = format!("ws://{addr}/takeover/{token}/ws")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Cookie", cookie_pair.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws
+}
 
 #[test]
 fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
@@ -59,7 +117,7 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
         .unwrap();
     let open_v: Value = serde_json::from_str(&open_reply).unwrap();
     let open_text = open_v["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(open_text.contains("tab_id: t1"));
+    let tab_id = extract_mcp_tab_id(open_text);
     assert!(open_text.contains("Checkout — Acme Store"));
     assert!(open_text.contains("coffee-grinder.jpg"));
 
@@ -91,7 +149,7 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
                 "method": "tools/call",
                 "params": {
                     "name": "page_peek",
-                    "arguments": { "tab_id": "t1", "id": img_id, "max_dim_px": 128 }
+                    "arguments": { "tab_id": tab_id, "id": img_id, "max_dim_px": 128 }
                 }
             })
             .to_string(),
@@ -115,7 +173,7 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
                 "params": {
                     "name": "page_act",
                     "arguments": {
-                        "tab_id": "t1",
+                        "tab_id": tab_id,
                         "batch": [
                             { "op": "fill", "id": name_id, "value": "Jane Doe" },
                             { "op": "fill", "id": email_id, "value": "jane@example.com" },
@@ -141,7 +199,7 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
                 "jsonrpc": "2.0",
                 "id": 6,
                 "method": "tools/call",
-                "params": { "name": "takeover_start", "arguments": { "tab_id": "t1" } }
+                "params": { "name": "takeover_start", "arguments": { "tab_id": tab_id } }
             })
             .to_string(),
         )
@@ -154,7 +212,7 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
                 "jsonrpc": "2.0",
                 "id": 7,
                 "method": "resources/read",
-                "params": { "uri": "swe://tab/t1" }
+                "params": { "uri": format!("swe://tab/{tab_id}") }
             })
             .to_string(),
         )
@@ -167,7 +225,7 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
                 "jsonrpc": "2.0",
                 "id": 8,
                 "method": "tools/call",
-                "params": { "name": "takeover_end", "arguments": { "tab_id": "t1" } }
+                "params": { "name": "takeover_end", "arguments": { "tab_id": tab_id } }
             })
             .to_string(),
         )
@@ -179,11 +237,12 @@ fn mcp_full_agent_workflow_initialize_open_batch_peek_takeover() {
 async fn live_websocket_streams_both_text_shorthand_and_binary_swe1_ir() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 100)));
-    {
+    let tab_id = {
         let mut mgr = tabs.lock().unwrap();
         mgr.open_tab(Some("fixture://github-pr"), None, None, None, false)
-            .unwrap();
-    }
+            .unwrap()
+            .tab_id
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -194,7 +253,7 @@ async fn live_websocket_streams_both_text_shorthand_and_binary_swe1_ir() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let ws_url = format!("ws://{addr}/ws/t1");
+    let ws_url = format!("ws://{addr}/ws/{tab_id}");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
 
     // 1. Initial server push is compact text shorthand
@@ -234,11 +293,12 @@ async fn unix_socket_ipc_streams_binary_swe1_frames() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("swe-test.sock");
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 100)));
-    {
+    let tab_id = {
         let mut mgr = tabs.lock().unwrap();
         mgr.open_tab(Some("fixture://flight-booking"), None, None, None, false)
-            .unwrap();
-    }
+            .unwrap()
+            .tab_id
+    };
 
     let sock_clone = sock_path.clone();
     let tabs_clone = Arc::clone(&tabs);
@@ -255,10 +315,8 @@ async fn unix_socket_ipc_streams_binary_swe1_frames() {
     }
 
     let mut stream = UnixStream::connect(&sock_path).await.unwrap();
-    stream
-        .write_all(b"{\"cmd\":\"snapshot\",\"tab_id\":\"t1\",\"binary\":true}\n")
-        .await
-        .unwrap();
+    let snap_cmd = json!({"cmd": "snapshot", "tab_id": tab_id, "binary": true}).to_string() + "\n";
+    stream.write_all(snap_cmd.as_bytes()).await.unwrap();
 
     // Read full length-prefixed SWE1 binary frame across OS socket chunks.
     let mut header = [0u8; semantic_ir::wire::HEADER_LEN];
@@ -280,10 +338,15 @@ async fn unix_socket_ipc_streams_binary_swe1_frames() {
     }
 
     // Also test Unix IPC binary `act` (`WireMessage::Diff`) and `peek` (`WireMessage::Peek`)!
-    stream
-        .write_all(b"{\"cmd\":\"act\",\"tab_id\":\"t1\",\"binary\":true,\"batch\":[{\"op\":\"select\",\"id\":8,\"value\":\"Business\"}]}\n")
-        .await
-        .unwrap();
+    let act_cmd = json!({
+        "cmd": "act",
+        "tab_id": tab_id,
+        "binary": true,
+        "batch": [{"op": "select", "id": 8, "value": "Business"}]
+    })
+    .to_string()
+        + "\n";
+    stream.write_all(act_cmd.as_bytes()).await.unwrap();
     let mut hdr2 = [0u8; semantic_ir::wire::HEADER_LEN];
     stream.read_exact(&mut hdr2).await.unwrap();
     let len2 = u32::from_be_bytes([hdr2[6], hdr2[7], hdr2[8], hdr2[9]]) as usize;
@@ -328,8 +391,8 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
       <button id="login-btn">Sign In</button>
       <button id="del-btn">Delete Production Database</button>
     </main></body></html>"#;
-    let _open = mcp
-        .handle_line(
+    let open_reply: Value = serde_json::from_str(
+        &mcp.handle_line(
             &json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -341,14 +404,20 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
             })
             .to_string(),
         )
-        .unwrap();
+        .unwrap(),
+    )
+    .unwrap();
+    let tab_id = extract_mcp_tab_id(open_reply["result"]["content"][0]["text"].as_str().unwrap());
     let policy = json!({
         "blocked_domains": ["evil.example"],
         "require_approval_for_logins": true,
         "require_approval_for_deletions": true
     });
     let policy = serde_json::from_value(policy).unwrap();
-    tabs.lock().unwrap().configure_policy("t1", policy).unwrap();
+    tabs.lock()
+        .unwrap()
+        .configure_policy(&tab_id, policy)
+        .unwrap();
 
     // 3. FQDN trailing-dot bypass MUST be blocked by safety policy!
     let fqdn_reply: Value = serde_json::from_str(
@@ -359,7 +428,7 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
                 "method": "tools/call",
                 "params": {
                     "name": "page_navigate",
-                    "arguments": { "tab_id": "t1", "url": "https://evil.example./steal" }
+                    "arguments": { "tab_id": tab_id, "url": "https://evil.example./steal" }
                 }
             })
             .to_string(),
@@ -382,7 +451,7 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
                 "method": "tools/call",
                 "params": {
                     "name": "page_act",
-                    "arguments": { "tab_id": "t1", "action": { "op": "click", "id": 1 } }
+                    "arguments": { "tab_id": tab_id, "action": { "op": "click", "id": 1 } }
                 }
             })
             .to_string(),
@@ -394,7 +463,7 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
     let tok = txt.split("approval_token ").nth(1).unwrap();
     let tok = tok.split('.').next().unwrap();
 
-    let approved = tabs.lock().unwrap().approve_policy_token("t1", tok);
+    let approved = tabs.lock().unwrap().approve_policy_token(&tab_id, tok);
     assert!(approved.unwrap());
 
     let hijack_reply: Value = serde_json::from_str(
@@ -406,7 +475,7 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
                 "params": {
                     "name": "page_act",
                     "arguments": {
-                        "tab_id": "t1",
+                        "tab_id": tab_id,
                         "action": { "op": "click", "id": 2 },
                         "approval_token": tok
                     }
@@ -430,15 +499,22 @@ fn mcp_blocks_file_urls_fqdn_trailing_dots_and_cross_action_token_hijack() {
 async fn live_http_takeover_handback_and_concurrent_multi_tab_ws_clients() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 100)));
-    {
+    let (t1, t2, t3) = {
         let mut mgr = tabs.lock().unwrap();
-        mgr.open_tab(Some("fixture://shop-checkout"), None, None, None, false)
-            .unwrap();
-        mgr.open_tab(Some("fixture://github-pr"), None, None, None, false)
-            .unwrap();
-        mgr.open_tab(Some("fixture://saas-dashboard"), None, None, None, false)
-            .unwrap();
-    }
+        let a = mgr
+            .open_tab(Some("fixture://shop-checkout"), None, None, None, false)
+            .unwrap()
+            .tab_id;
+        let b = mgr
+            .open_tab(Some("fixture://github-pr"), None, None, None, false)
+            .unwrap()
+            .tab_id;
+        let c = mgr
+            .open_tab(Some("fixture://saas-dashboard"), None, None, None, false)
+            .unwrap()
+            .tab_id;
+        (a, b, c)
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -451,7 +527,7 @@ async fn live_http_takeover_handback_and_concurrent_multi_tab_ws_clients() {
     // 1. Live HTTP Takeover GET + POST /takeover/{token}/handback over raw TCP!
     let token = {
         let mut mgr = tabs.lock().unwrap();
-        mgr.start_takeover("t1", &format!("http://{addr}"))
+        mgr.start_takeover(&t1, &format!("http://{addr}"))
             .unwrap()
             .token
     };
@@ -466,12 +542,22 @@ async fn live_http_takeover_handback_and_concurrent_multi_tab_ws_clients() {
         "takeover GET failed: {get_resp}"
     );
     assert!(get_resp.contains("Hand Back to Agent"));
+    let form_key = extract_form_key(&get_resp);
 
-    let mut tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let post_req = format!("POST /takeover/{token}/handback HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    tcp2.write_all(post_req.as_bytes()).await.unwrap();
-    let mut post_resp = String::new();
-    tcp2.read_to_string(&mut post_resp).await.unwrap();
+    // Forged handback without hidden CSRF form key MUST fail (403 Forbidden)!
+    let forged = http(addr, "POST", &format!("/takeover/{token}/handback"), "").await;
+    assert!(
+        forged.contains("403 Forbidden"),
+        "forged handback without key must return 403: {forged}"
+    );
+
+    let post_resp = http(
+        addr,
+        "POST",
+        &format!("/takeover/{token}/handback"),
+        &format!("key={form_key}"),
+    )
+    .await;
     assert!(
         post_resp.contains("200 OK"),
         "handback POST failed: {post_resp}"
@@ -481,18 +567,18 @@ async fn live_http_takeover_handback_and_concurrent_multi_tab_ws_clients() {
     // Verify tab t1 is back to Lean mode and token is invalidated!
     {
         let mgr = tabs.lock().unwrap();
-        let t1 = mgr
+        let tab1 = mgr
             .list_tabs()
             .into_iter()
-            .find(|t| t.tab_id == "t1")
+            .find(|t| t.tab_id == t1)
             .unwrap();
-        assert_eq!(t1.loading_mode, semantic_ir::LoadingMode::Lean);
-        assert!(!t1.takeover_active);
+        assert_eq!(tab1.loading_mode, semantic_ir::LoadingMode::Lean);
+        assert!(!tab1.takeover_active);
     }
 
     // 2. Concurrent WebSocket clients hitting t1, t2, t3 simultaneously!
     let mut handles = Vec::new();
-    for tab_id in ["t1", "t2", "t3"] {
+    for tab_id in [t1, t2, t3] {
         let url = format!("ws://{addr}/ws/{tab_id}");
         handles.push(tokio::spawn(async move {
             let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
@@ -551,7 +637,7 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
 {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 100)));
-    let (name_id, email_id, ship_id, submit_id) = {
+    let (tab_id, name_id, email_id, ship_id, submit_id) = {
         let mut mgr = tabs.lock().unwrap();
         let snap = mgr
             .open_tab(Some("fixture://shop-checkout"), None, None, None, true)
@@ -588,7 +674,7 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
             .unwrap()
             .handle
             .unwrap();
-        (n, e, s, b)
+        (snap.tab_id, n, e, s, b)
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -600,20 +686,20 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
     });
 
     // WS A: subscribed in text mode (inherits tab's alerts_subscribed=true)
-    let (mut ws_text, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1"))
+    let (mut ws_text, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}"))
         .await
         .unwrap();
     let _init_a = ws_text.next().await.unwrap().unwrap();
 
     // WS B: subscribed in binary SWE1 mode
     let (mut ws_bin, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1?binary=true"))
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}?binary=true"))
             .await
             .unwrap();
     let init_b = ws_bin.next().await.unwrap().unwrap();
     assert!(matches!(init_b, Message::Binary(_)));
 
-    // Trigger checkout form submission via HTTP POST /tabs/t1/act -> opens Verify Address modal!
+    // Trigger checkout form submission via HTTP POST /tabs/{tab_id}/act -> opens Verify Address modal!
     let act_body = json!({
         "batch": [
             { "op": "fill", "id": name_id, "value": "Jane Doe" },
@@ -623,7 +709,14 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
         ]
     })
     .to_string();
-    let http_resp = raw_http_request(addr, "POST", "/tabs/t1/act", None, Some(&act_body)).await;
+    let http_resp = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/act"),
+        None,
+        Some(&act_body),
+    )
+    .await;
     assert!(http_resp.contains("200 OK"), "HTTP act failed: {http_resp}");
 
     // WS A (text subscriber) MUST receive live pushed `diff` AND `alert` JSON frames!
@@ -697,7 +790,7 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
                 "method": "tools/call",
                 "params": {
                     "name": "page_navigate",
-                    "arguments": { "tab_id": "t1", "url": "fixture://github-pr" }
+                    "arguments": { "tab_id": tab_id, "url": "fixture://github-pr" }
                 }
             })
             .to_string(),
@@ -747,7 +840,7 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
     // Verify WS-to-WS broadcast (no self-echo) + dynamic unsubscribe/subscribe!
     // WS C starts unsubscribed via `?subscribe=false`, then subscribes dynamically.
     let (mut ws_dyn, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1?subscribe=false"))
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}?subscribe=false"))
             .await
             .unwrap();
     let _init_c = ws_dyn.next().await.unwrap().unwrap();
@@ -819,7 +912,7 @@ async fn live_websocket_broadcasts_text_and_binary_diff_and_alert_events_on_cros
     let _ = raw_http_request(
         addr,
         "POST",
-        "/tabs/t1/navigate",
+        &format!("/tabs/{tab_id}/navigate"),
         None,
         Some(&json!({ "url": "fixture://flight-booking" }).to_string()),
     )
@@ -838,11 +931,12 @@ async fn binary_act_over_ws_and_unix_socket_never_hangs_on_empty_batch() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("swe-empty-act.sock");
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 20)));
-    {
+    let tab_id = {
         let mut mgr = tabs.lock().unwrap();
         mgr.open_tab(Some("fixture://shop-checkout"), None, None, None, false)
-            .unwrap();
-    }
+            .unwrap()
+            .tab_id
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -866,7 +960,7 @@ async fn binary_act_over_ws_and_unix_socket_never_hangs_on_empty_batch() {
     }
 
     // 1. WebSocket binary `act` with empty batch MUST emit a valid SWE1 frame (no hang!)
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}"))
         .await
         .unwrap();
     let _init = ws.next().await.unwrap().unwrap();
@@ -894,10 +988,9 @@ async fn binary_act_over_ws_and_unix_socket_never_hangs_on_empty_batch() {
 
     // 2. Unix socket binary `act` with empty batch MUST emit a valid SWE1 frame (no hang!)
     let mut stream = UnixStream::connect(&sock_path).await.unwrap();
-    stream
-        .write_all(b"{\"cmd\":\"act\",\"tab_id\":\"t1\",\"binary\":true,\"batch\":[]}\n")
-        .await
-        .unwrap();
+    let empty_cmd =
+        json!({"cmd": "act", "tab_id": tab_id, "binary": true, "batch": []}).to_string() + "\n";
+    stream.write_all(empty_cmd.as_bytes()).await.unwrap();
     let mut hdr = [0u8; semantic_ir::wire::HEADER_LEN];
     tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut hdr))
         .await
@@ -923,11 +1016,12 @@ async fn binary_act_over_ws_and_unix_socket_never_hangs_on_empty_batch() {
 async fn bearer_auth_enforces_401_on_http_and_ws_while_allowing_health_and_takeover() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 20)));
-    {
+    let tab_id = {
         let mut mgr = tabs.lock().unwrap();
         mgr.open_tab(Some("fixture://shop-checkout"), None, None, None, false)
-            .unwrap();
-    }
+            .unwrap()
+            .tab_id
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -968,13 +1062,16 @@ async fn bearer_auth_enforces_401_on_http_and_ws_while_allowing_health_and_takeo
     assert!(ok_auth.contains("shop.example/cart"));
 
     // 4. WebSocket without token or wrong token is rejected with 401
-    let ws_no_auth = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1")).await;
+    let ws_no_auth = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}")).await;
     assert!(ws_no_auth.is_err(), "WS without auth MUST fail");
-    let ws_bad_q = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1?token=wrong")).await;
+    let ws_bad_q =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}?token=wrong")).await;
     assert!(ws_bad_q.is_err(), "WS with wrong token MUST fail");
 
     // 5. WebSocket with valid Authorization: Bearer header succeeds
-    let mut ws_req = format!("ws://{addr}/ws/t1").into_client_request().unwrap();
+    let mut ws_req = format!("ws://{addr}/ws/{tab_id}")
+        .into_client_request()
+        .unwrap();
     ws_req
         .headers_mut()
         .insert("Authorization", format!("Bearer {secret}").parse().unwrap());
@@ -986,7 +1083,7 @@ async fn bearer_auth_enforces_401_on_http_and_ws_while_allowing_health_and_takeo
 
     // 6. WebSocket with valid `?token=` query param also succeeds (for browser WS clients)
     let (mut ws_q, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1?token={secret}"))
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}?token={secret}"))
             .await
             .unwrap();
     assert!(matches!(
@@ -995,12 +1092,19 @@ async fn bearer_auth_enforces_401_on_http_and_ws_while_allowing_health_and_takeo
     ));
 
     // 7. Takeover start requires bearer auth, while UUID-protected /takeover/{token}* remains accessible without bearer auth!
-    let tk_unauth = raw_http_request(addr, "POST", "/tabs/t1/takeover", None, Some("{}")).await;
+    let tk_unauth = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/takeover"),
+        None,
+        Some("{}"),
+    )
+    .await;
     assert!(tk_unauth.contains("401 Unauthorized"));
     let tk_resp = raw_http_request(
         addr,
         "POST",
-        "/tabs/t1/takeover",
+        &format!("/tabs/{tab_id}/takeover"),
         Some(&format!("Bearer {secret}")),
         Some("{}"),
     )
@@ -1014,12 +1118,12 @@ async fn bearer_auth_enforces_401_on_http_and_ws_while_allowing_health_and_takeo
         tk_get.contains("200 OK"),
         "takeover GET should not need bearer auth: {tk_get}"
     );
-    let tk_post = raw_http_request(
+    let form_key = extract_form_key(&tk_get);
+    let tk_post = http(
         addr,
         "POST",
         &format!("/takeover/{tk}/handback"),
-        None,
-        Some(""),
+        &format!("key={form_key}"),
     )
     .await;
     assert!(
@@ -1034,13 +1138,18 @@ async fn bearer_auth_enforces_401_on_http_and_ws_while_allowing_health_and_takeo
 async fn background_idle_throttler_task_throttles_unsubscribed_tabs_only() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 10)));
-    {
+    let (t1, t2) = {
         let mut mgr = tabs.lock().unwrap();
-        mgr.open_tab(Some("about:blank"), None, None, None, false)
-            .unwrap();
-        mgr.open_tab(Some("about:blank"), None, None, None, true)
-            .unwrap();
-    }
+        let a = mgr
+            .open_tab(Some("about:blank"), None, None, None, false)
+            .unwrap()
+            .tab_id;
+        let b = mgr
+            .open_tab(Some("about:blank"), None, None, None, true)
+            .unwrap()
+            .tab_id;
+        (a, b)
+    };
 
     let handle = spawn_idle_throttler(
         Arc::clone(&tabs),
@@ -1051,9 +1160,9 @@ async fn background_idle_throttler_task_throttles_unsubscribed_tabs_only() {
     handle.abort();
 
     let list = tabs.lock().unwrap().list_tabs();
-    assert_eq!(list[0].tab_id, "t1");
+    assert_eq!(list[0].tab_id, t1);
     assert_eq!(list[0].lifecycle, TabLifecycle::BackgroundThrottled);
-    assert_eq!(list[1].tab_id, "t2");
+    assert_eq!(list[1].tab_id, t2);
     assert_eq!(list[1].lifecycle, TabLifecycle::Active);
 }
 
@@ -1087,8 +1196,8 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
         .contains("invalid `loading_mode`"));
 
     // 2. Open valid tab and send empty `batch: []` -> clean 0/0 ok response!
-    let _open = mcp
-        .handle_line(
+    let open_reply: Value = serde_json::from_str(
+        &mcp.handle_line(
             &json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -1100,7 +1209,10 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
             })
             .to_string(),
         )
-        .unwrap();
+        .unwrap(),
+    )
+    .unwrap();
+    let tab_id = extract_mcp_tab_id(open_reply["result"]["content"][0]["text"].as_str().unwrap());
 
     let empty_act: Value = serde_json::from_str(
         &mcp.handle_line(
@@ -1110,7 +1222,7 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
                 "method": "tools/call",
                 "params": {
                     "name": "page_act",
-                    "arguments": { "tab_id": "t1", "batch": [] }
+                    "arguments": { "tab_id": tab_id, "batch": [] }
                 }
             })
             .to_string(),
@@ -1133,7 +1245,7 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
                 "method": "tools/call",
                 "params": {
                     "name": "tab_hibernate",
-                    "arguments": { "tab_id": "t1" }
+                    "arguments": { "tab_id": tab_id }
                 }
             })
             .to_string(),
@@ -1155,7 +1267,7 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
                 "method": "tools/call",
                 "params": {
                     "name": "page_snapshot",
-                    "arguments": { "tab_id": "t1" }
+                    "arguments": { "tab_id": tab_id }
                 }
             })
             .to_string(),
@@ -1177,7 +1289,7 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
                 "method": "tools/call",
                 "params": {
                     "name": "page_snapshot",
-                    "arguments": { "tab_id": "t1", "include_binary_base64": true }
+                    "arguments": { "tab_id": tab_id, "include_binary_base64": true }
                 }
             })
             .to_string(),
@@ -1217,7 +1329,7 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
                 "params": {
                     "name": "page_act",
                     "arguments": {
-                        "tab_id": "t1",
+                        "tab_id": tab_id,
                         "batch": null,
                         "action": { "op": "fill", "id": name_id, "value": "Null Batch OK" }
                     }
@@ -1239,11 +1351,12 @@ fn mcp_validates_loading_mode_handles_empty_batch_and_hibernates_tabs() {
 async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcasts() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 20)));
-    {
+    let tab_id = {
         let mut mgr = tabs.lock().unwrap();
         mgr.open_tab(Some("fixture://shop-checkout"), None, None, None, true)
-            .unwrap();
-    }
+            .unwrap()
+            .tab_id
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1256,10 +1369,11 @@ async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcast
     });
 
     // Connect a binary subscribed WebSocket client and consume the initial snapshot.
-    let (mut ws_bin, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1?binary=true&subscribe=true"))
-            .await
-            .unwrap();
+    let (mut ws_bin, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws/{tab_id}?binary=true&subscribe=true"
+    ))
+    .await
+    .unwrap();
     let init = ws_bin.next().await.unwrap().unwrap();
     assert!(matches!(init, Message::Binary(_)));
 
@@ -1268,7 +1382,7 @@ async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcast
         let mut mgr = tabs.lock().unwrap();
         for i in 0..280 {
             mgr.push_alert(
-                "t1",
+                &tab_id,
                 semantic_ir::SemanticAlert {
                     kind: AlertKind::ErrorBanner,
                     message: format!("burst-{i}"),
@@ -1319,13 +1433,20 @@ async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcast
         }
     }
 
-    // Hibernate `t1`, then navigate `t1` via HTTP -> subscribed WS MUST STILL receive Diff + UnexpectedNavigation Alert!
-    let hib_resp = raw_http_request(addr, "POST", "/tabs/t1/hibernate", None, Some("{}")).await;
+    // Hibernate `tab_id`, then navigate via HTTP -> subscribed WS MUST STILL receive Diff + UnexpectedNavigation Alert!
+    let hib_resp = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/hibernate"),
+        None,
+        Some("{}"),
+    )
+    .await;
     assert!(hib_resp.contains("200 OK"), "hibernate failed: {hib_resp}");
     let nav_resp = raw_http_request(
         addr,
         "POST",
-        "/tabs/t1/navigate",
+        &format!("/tabs/{tab_id}/navigate"),
         None,
         Some(&json!({ "url": "fixture://github-pr" }).to_string()),
     )
@@ -1363,11 +1484,12 @@ async fn binary_ws_lag_emits_snapshot_resync_and_hibernated_navigation_broadcast
 async fn auth_edge_cases_non_utf8_malformed_query_hibernate_401_and_rehydrate_429() {
     let tmp = tempfile::tempdir().unwrap();
     let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 1)));
-    {
+    let tab_id = {
         let mut mgr = tabs.lock().unwrap();
         mgr.open_tab(Some("fixture://shop-checkout"), None, None, None, false)
-            .unwrap();
-    }
+            .unwrap()
+            .tab_id
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1391,18 +1513,33 @@ async fn auth_edge_cases_non_utf8_malformed_query_hibernate_401_and_rehydrate_42
     assert!(raw_resp.contains("401 Unauthorized"), "got: {raw_resp}");
 
     // 2. Malformed percent-encoding in WS query token -> rejected cleanly
-    let bad_pct = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/t1?token=%ZZ")).await;
+    let bad_pct =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}?token=%ZZ")).await;
     assert!(
         bad_pct.is_err(),
         "malformed percent-encoded token must fail"
     );
 
-    // 3. POST /tabs/t1/hibernate requires bearer auth -> 401 without token, 200 with trimmed token!
-    let hib_unauth = raw_http_request(addr, "POST", "/tabs/t1/hibernate", None, Some("{}")).await;
+    // 3. POST /tabs/{tab_id}/hibernate requires bearer auth -> 401 without token, 200 with trimmed token!
+    let hib_unauth = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/hibernate"),
+        None,
+        Some("{}"),
+    )
+    .await;
     assert!(hib_unauth.contains("401 Unauthorized"), "got: {hib_unauth}");
 
     let auth = "Bearer edge-secret-77";
-    let hib_ok = raw_http_request(addr, "POST", "/tabs/t1/hibernate", Some(auth), Some("{}")).await;
+    let hib_ok = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/hibernate"),
+        Some(auth),
+        Some("{}"),
+    )
+    .await;
     assert!(hib_ok.contains("200 OK"), "got: {hib_ok}");
 
     // 4. Open t2 to fill max_tabs=1 -> rehydrating hibernated t1 MUST return HTTP 429!
@@ -1416,7 +1553,14 @@ async fn auth_edge_cases_non_utf8_malformed_query_hibernate_401_and_rehydrate_42
     .await;
     assert!(open_t2.contains("201 Created"), "got: {open_t2}");
 
-    let rehydrate_429 = raw_http_request(addr, "GET", "/tabs/t1/snapshot", Some(auth), None).await;
+    let rehydrate_429 = raw_http_request(
+        addr,
+        "GET",
+        &format!("/tabs/{tab_id}/snapshot"),
+        Some(auth),
+        None,
+    )
+    .await;
     assert!(
         rehydrate_429.contains("429 Too Many Requests"),
         "expected 429 on rehydration at max_tabs, got: {rehydrate_429}"
@@ -1487,6 +1631,7 @@ async fn live_daemon_router_and_interactive_takeover_websocket_e2e() {
     .await;
     assert!(open_live.contains("201 Created"), "got: {open_live}");
     assert!(open_live.contains("Complete 2FA Login"), "got: {open_live}");
+    let t2_id = extract_http_tab_id(&open_live);
 
     {
         let mgr = tabs.lock().unwrap();
@@ -1496,7 +1641,14 @@ async fn live_daemon_router_and_interactive_takeover_websocket_e2e() {
     }
 
     // 3. Start Live Takeover on t2 (Chromium tab) -> GET /takeover/{token} returns interactive <canvas>!
-    let tk_resp = raw_http_request(addr, "POST", "/tabs/t2/takeover", None, Some("{}")).await;
+    let tk_resp = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{t2_id}/takeover"),
+        None,
+        Some("{}"),
+    )
+    .await;
     assert!(tk_resp.contains("200 OK"), "got: {tk_resp}");
     let tk_body = tk_resp.split("\r\n\r\n").nth(1).unwrap();
     let tk_json: Value = serde_json::from_str(tk_body).unwrap();
@@ -1506,15 +1658,21 @@ async fn live_daemon_router_and_interactive_takeover_websocket_e2e() {
     assert!(page_resp.contains("200 OK"));
     assert!(page_resp.contains("<canvas id=\"screen\""));
     assert!(page_resp.contains("Hand Back to Agent"));
+    let ws_cookie = extract_takeover_ws_cookie(&page_resp);
+    let form_key = extract_form_key(&page_resp);
 
-    // Invalid token on /takeover/bogus/ws MUST fail handshake!
+    // Invalid token on /takeover/bogus/ws AND valid token WITHOUT swe_tk_ws cookie MUST fail handshake!
     let bad_ws = tokio_tungstenite::connect_async(format!("ws://{addr}/takeover/bogus/ws")).await;
     assert!(bad_ws.is_err(), "invalid takeover token must be rejected");
+    let no_cookie_ws =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/takeover/{token}/ws")).await;
+    assert!(
+        no_cookie_ws.is_err(),
+        "takeover WS without swe_tk_ws cookie must be rejected"
+    );
 
-    // 4. Connect interactive WebSocket to /takeover/{token}/ws -> receive init + JPEG frame!
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/takeover/{token}/ws"))
-        .await
-        .unwrap();
+    // 4. Connect interactive WebSocket to /takeover/{token}/ws with cookie -> receive init + JPEG frame!
+    let mut ws = connect_takeover_ws(addr, &token, &ws_cookie).await;
 
     let mut got_init = false;
     let mut got_frame = false;
@@ -1599,21 +1757,20 @@ async fn live_daemon_router_and_interactive_takeover_websocket_e2e() {
     );
 
     // 6. Hand back to agent via POST /takeover/{token}/handback -> restores Lean mode!
-    let hb = raw_http_request(
+    let hb = http(
         addr,
         "POST",
         &format!("/takeover/{token}/handback"),
-        None,
-        Some(""),
+        &format!("key={form_key}"),
     )
     .await;
-    assert!(hb.contains("200 OK"));
+    assert!(hb.contains("200 OK"), "handback failed: {hb}");
     {
         let mgr = tabs.lock().unwrap();
         let t2 = mgr
             .list_tabs()
             .into_iter()
-            .find(|t| t.tab_id == "t2")
+            .find(|t| t.tab_id == t2_id)
             .unwrap();
         assert_eq!(t2.loading_mode, semantic_ir::LoadingMode::Lean);
         assert!(!t2.takeover_active);
@@ -1674,6 +1831,7 @@ async fn concurrent_multi_tab_slow_navigation_never_stalls_health_sibling_tab_or
     )
     .await;
     assert!(r1.contains("201 Created"), "t1 open failed: {r1}");
+    let t1_id = extract_http_tab_id(&r1);
     let r2 = raw_http_request(
         addr,
         "POST",
@@ -1683,25 +1841,34 @@ async fn concurrent_multi_tab_slow_navigation_never_stalls_health_sibling_tab_or
     )
     .await;
     assert!(r2.contains("201 Created"), "t2 open failed: {r2}");
+    let t2_id = extract_http_tab_id(&r2);
 
-    // Start interactive takeover on t2 and attach WebSocket.
-    let tk_resp = raw_http_request(addr, "POST", "/tabs/t2/takeover", None, Some("{}")).await;
+    // Start interactive takeover on t2 and attach WebSocket using cookie from GET /takeover/{token}.
+    let tk_resp = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{t2_id}/takeover"),
+        None,
+        Some("{}"),
+    )
+    .await;
     assert!(tk_resp.contains("200 OK"));
     let tk_json: Value = serde_json::from_str(tk_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     let token = tk_json["token"].as_str().unwrap().to_string();
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/takeover/{token}/ws"))
-        .await
-        .unwrap();
+    let tk_page = raw_http_request(addr, "GET", &format!("/takeover/{token}"), None, None).await;
+    let ws_cookie = extract_takeover_ws_cookie(&tk_page);
+    let mut ws = connect_takeover_ws(addr, &token, &ws_cookie).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
 
     // Kick off a slow 1.6s navigation on t1.
     let slow_url = format!("http://{site_addr}/slow");
+    let t1_nav = t1_id.clone();
     let nav_task = tokio::spawn(async move {
         raw_http_request(
             addr,
             "POST",
-            "/tabs/t1/navigate",
+            &format!("/tabs/{t1_nav}/navigate"),
             None,
             Some(&json!({ "url": slow_url }).to_string()),
         )
@@ -1729,7 +1896,8 @@ async fn concurrent_multi_tab_slow_navigation_never_stalls_health_sibling_tab_or
     );
 
     let t_snap = Instant::now();
-    let s_resp = raw_http_request(addr, "GET", "/tabs/t2/snapshot", None, None).await;
+    let s_resp =
+        raw_http_request(addr, "GET", &format!("/tabs/{t2_id}/snapshot"), None, None).await;
     assert!(s_resp.contains("200 OK") && s_resp.contains("Fast Page"));
     assert!(
         t_snap.elapsed() < Duration::from_millis(500),
@@ -1818,16 +1986,17 @@ fn mcp_page_act_takes_controls_by_name_and_lists_candidates_when_unsure() {
         }
     }
 
-    call(
+    let open1 = call(
         "tab_open",
         json!({"html": "<main><h2>Danger</h2><button>Save</button>\
             <h2>Profile ](\"x\")</h2><button data-action=\"set-text:out:saved\">Save</button>\
             <p id=\"out\">idle</p></main>"}),
     );
+    let t1 = extract_mcp_tab_id(&open1);
     let click = |target: Value| {
         call(
             "page_act",
-            json!({"tab_id": "t1", "action": {"op": "click", "target": target}}),
+            json!({"tab_id": t1, "action": {"op": "click", "target": target}}),
         )
     };
     let unsure = click(json!({"role": "button", "label": "Save"}));
@@ -1846,14 +2015,14 @@ fn mcp_page_act_takes_controls_by_name_and_lists_candidates_when_unsure() {
 
     let batch = json!([{"op": "scroll"}, {"op": "click", "target": {"label": "Save"}}]);
     let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
-        {"name": "page_act", "arguments": {"tab_id": "t1", "batch": batch}}});
+        {"name": "page_act", "arguments": {"tab_id": t1, "batch": batch}}});
     let reply = mcp.handle_line(&line.to_string()).unwrap();
     assert!(
         reply.contains("invalid `batch[1]`: missing field `role`"),
         "{reply}"
     );
 
-    let both = json!({"tab_id": "t1", "action": {"op": "scroll"}, "batch": []});
+    let both = json!({"tab_id": t1, "action": {"op": "scroll"}, "batch": []});
     let params = json!({"name": "page_act", "arguments": both});
     let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
     let reply = mcp.handle_line(&line.to_string()).unwrap();
@@ -1863,19 +2032,20 @@ fn mcp_page_act_takes_controls_by_name_and_lists_candidates_when_unsure() {
     );
 
     // The person who approves has to see which record it is.
-    call(
+    let open2 = call(
         "tab_open",
         json!({"html": "<main><table><tr><th>User</th><th>Company</th><th></th></tr>\
             <tr><td>lee</td><td>Acme</td><td><button>Delete</button></td></tr></table></main>"}),
     );
+    let t2 = extract_mcp_tab_id(&open2);
     let policy = action_policy::SafetyPolicy {
         require_approval_for_deletions: true,
         ..Default::default()
     };
-    tabs.lock().unwrap().configure_policy("t2", policy).unwrap();
+    tabs.lock().unwrap().configure_policy(&t2, policy).unwrap();
     let gated = call(
         "page_act",
-        json!({"tab_id": "t2", "action": {"op": "click", "target": {"role": "button", "label": "Delete"}}}),
+        json!({"tab_id": t2, "action": {"op": "click", "target": {"role": "button", "label": "Delete"}}}),
     );
     assert!(
         gated.contains(
@@ -1885,15 +2055,16 @@ fn mcp_page_act_takes_controls_by_name_and_lists_candidates_when_unsure() {
     );
 
     // The first line only has room for a part of a long reason.
-    call(
+    let open3 = call(
         "tab_open",
         json!({"html": "<select aria-label=\"Reason\"><option>Came too late</option>\
             <option>Not as described</option><option>Broken when it came</option>\
             <option>Charged twice</option></select>"}),
     );
+    let t3 = extract_mcp_tab_id(&open3);
     let target = json!({"role": "select", "label": "Reason"});
     let select = json!({"op": "select", "value": "Other", "target": target});
-    let refused = call("page_act", json!({"tab_id": "t3", "action": select}));
+    let refused = call("page_act", json!({"tab_id": t3, "action": select}));
     let reason = refused.lines().find(|l| l.starts_with("reason: "));
     assert!(
         reason.is_some_and(|l| l.contains("Charged twice")),
@@ -1937,18 +2108,19 @@ async fn a_page_loaded_again_takes_no_approval_or_id_from_before() {
         let text = reply["result"]["content"][0]["text"].as_str();
         text.unwrap_or_else(|| panic!("{reply}")).to_string()
     };
-    for (tab, again) in [("t1", "page_navigate"), ("t2", "tab_hibernate")] {
-        call("tab_open", json!({"url": url}));
+    for again in ["page_navigate", "tab_hibernate"] {
+        let open_txt = call("tab_open", json!({"url": url}));
+        let tab = extract_mcp_tab_id(&open_txt);
         let policy = action_policy::SafetyPolicy {
             require_approval_for_deletions: true,
             ..Default::default()
         };
-        tabs.lock().unwrap().configure_policy(tab, policy).unwrap();
+        tabs.lock().unwrap().configure_policy(&tab, policy).unwrap();
         let delete = json!({"op": "click", "target": {"role": "button", "label": "Delete"}});
         let asked = call("page_act", json!({"tab_id": tab, "action": delete}));
         let token = asked.split("approval_token ").nth(1).unwrap();
         let token = token.split('.').next().unwrap();
-        let approved = tabs.lock().unwrap().approve_policy_token(tab, token);
+        let approved = tabs.lock().unwrap().approve_policy_token(&tab, token);
         assert!(approved.unwrap(), "{asked}");
         call(again, json!({"tab_id": tab, "url": url}));
         let reply = call(
@@ -2036,14 +2208,15 @@ async fn only_a_person_on_the_takeover_page_can_approve_what_the_policy_file_gat
     }
 
     // Also with a profile, whose own policy has no gates.
-    call(
+    let open_pay = call(
         "tab_open",
         json!({"profile": "work", "html": "<p id=\"out\">open</p>\
             <button data-action=\"set-text:out:paid\">Pay $9 &lt;b&gt;</button>"}),
     );
+    let t1 = extract_mcp_tab_id(&open_pay);
     let pay = |token: &str| {
         let target = json!({"role": "button", "label": "Pay $9 <b>"});
-        let act = json!({"tab_id": "t1", "action": {"op": "click", "target": target}, "approval_token": token});
+        let act = json!({"tab_id": t1, "action": {"op": "click", "target": target}, "approval_token": token});
         call("page_act", act)
     };
     let ask = || {
@@ -2054,7 +2227,7 @@ async fn only_a_person_on_the_takeover_page_can_approve_what_the_policy_file_gat
     let token = ask();
     assert!(!pay(&token).contains("paid"), "nobody approved it");
 
-    let page = call("takeover_start", json!({"tab_id": "t1"}));
+    let page = call("takeover_start", json!({"tab_id": t1}));
     let takeover = page.split("Token: ").nth(1).unwrap().trim().to_string();
     let view = http(addr, "GET", &format!("/takeover/{takeover}"), "").await;
     assert!(
@@ -2102,4 +2275,356 @@ async fn only_a_person_on_the_takeover_page_can_approve_what_the_policy_file_gat
         .await
         .contains("/approvals/"));
     server.abort();
+}
+
+#[tokio::test]
+async fn security_hardening_host_origin_cswsh_takeover_headers_and_policy_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut mgr = TabManager::new(tmp.path(), 20);
+    mgr.set_policy(action_policy::SafetyPolicy {
+        require_approval_for_payments: true,
+        ..Default::default()
+    });
+    let snap = mgr
+        .open_tab(Some("fixture://shop-checkout"), None, None, None, false)
+        .unwrap();
+    let tab_id = snap.tab_id;
+    let img_handle = snap
+        .frame
+        .nodes
+        .iter()
+        .find(|n| n.role == semantic_ir::SemanticRole::Image)
+        .unwrap()
+        .handle
+        .unwrap();
+    let tabs = Arc::new(Mutex::new(mgr));
+
+    // 1. Policy locked WITHOUT admin_token: `/policy` and `/policy/approve` MUST return 403!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(
+        DaemonState::new(Arc::clone(&tabs), format!("http://{addr}"))
+            .with_auth_token(Some("agent-tok".into())),
+    );
+    let server = tokio::spawn(serve_http(listener, app));
+
+    // DNS rebinding Host header -> 403 Forbidden on both /health and /tabs!
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"GET /health HTTP/1.1\r\nHost: evil.attacker:7331\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut rebind_resp = String::new();
+    tcp.read_to_string(&mut rebind_resp).await.unwrap();
+    assert!(
+        rebind_resp.contains("403 Forbidden"),
+        "DNS rebinding Host must be 403: {rebind_resp}"
+    );
+
+    // Cross-origin Origin header -> 403 Forbidden on /tabs and /ws/{id}!
+    let mut tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let xorig_req = format!(
+        "GET /tabs HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer agent-tok\r\nConnection: close\r\n\r\n"
+    );
+    tcp2.write_all(xorig_req.as_bytes()).await.unwrap();
+    let mut xorig_resp = String::new();
+    tcp2.read_to_string(&mut xorig_resp).await.unwrap();
+    assert!(
+        xorig_resp.contains("403 Forbidden"),
+        "cross-origin GET /tabs must be 403: {xorig_resp}"
+    );
+
+    let mut ws_xorig = format!("ws://{addr}/ws/{tab_id}?token=agent-tok")
+        .into_client_request()
+        .unwrap();
+    ws_xorig
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    assert!(
+        tokio_tungstenite::connect_async(ws_xorig).await.is_err(),
+        "cross-origin WS /ws/{tab_id} must be rejected"
+    );
+
+    // Locked operator --policy refuses /tabs/{id}/policy and /tabs/{id}/policy/approve with 403!
+    let relax = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/policy"),
+        Some("Bearer agent-tok"),
+        Some("{}"),
+    )
+    .await;
+    assert!(
+        relax.contains("403 Forbidden"),
+        "policy locked without admin token must 403: {relax}"
+    );
+    let self_apr = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/policy/approve"),
+        Some("Bearer agent-tok"),
+        Some(r#"{"token":"apr_fake"}"#),
+    )
+    .await;
+    assert!(
+        self_apr.contains("403 Forbidden"),
+        "policy approve locked without admin token must 403: {self_apr}"
+    );
+
+    // Peek response sets X-Content-Type-Options: nosniff!
+    let mut tcp_peek = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let peek_req = format!(
+        "GET /tabs/{tab_id}/peek/{img_handle} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer agent-tok\r\nConnection: close\r\n\r\n"
+    );
+    tcp_peek.write_all(peek_req.as_bytes()).await.unwrap();
+    let mut peek_bytes = Vec::new();
+    tcp_peek.read_to_end(&mut peek_bytes).await.unwrap();
+    let peek_head = String::from_utf8_lossy(&peek_bytes);
+    assert!(
+        peek_head
+            .to_lowercase()
+            .contains("x-content-type-options: nosniff"),
+        "peek must set nosniff: {peek_head}"
+    );
+
+    // Takeover page sets full security headers + HttpOnly SameSite=Strict cookie; cross-site handback rejected!
+    let tk_resp = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/takeover"),
+        Some("Bearer agent-tok"),
+        Some("{}"),
+    )
+    .await;
+    let tk_json: Value = serde_json::from_str(tk_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let token = tk_json["token"].as_str().unwrap();
+    let page = raw_http_request(addr, "GET", &format!("/takeover/{token}"), None, None).await;
+    let lower = page.to_lowercase();
+    for expected_hdr in [
+        "x-frame-options: deny",
+        "content-security-policy:",
+        "referrer-policy: no-referrer",
+        "cache-control: no-store",
+        "x-content-type-options: nosniff",
+        "httponly",
+        "samesite=strict",
+    ] {
+        assert!(
+            lower.contains(expected_hdr),
+            "missing header `{expected_hdr}` in:\n{page}"
+        );
+    }
+    let form_key = extract_form_key(&page);
+    let mut tcp3 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = format!("key={form_key}");
+    let xsite_hb = format!(
+        "POST /takeover/{token}/handback HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tcp3.write_all(xsite_hb.as_bytes()).await.unwrap();
+    let mut xsite_resp = String::new();
+    tcp3.read_to_string(&mut xsite_resp).await.unwrap();
+    assert!(
+        xsite_resp.contains("403 Forbidden"),
+        "cross-site handback must 403: {xsite_resp}"
+    );
+    server.abort();
+
+    // 2. With separate `--admin-token`: wrong admin token returns 403, valid X-SWE-Admin-Token returns 200!
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let app2 = build_router(
+        DaemonState::new(Arc::clone(&tabs), format!("http://{addr2}"))
+            .with_auth_token(Some("agent-tok".into()))
+            .with_admin_token(Some("op-admin-999".into())),
+    );
+    let server2 = tokio::spawn(serve_http(listener2, app2));
+
+    async fn send_admin_policy(
+        addr: std::net::SocketAddr,
+        tab_id: &str,
+        admin_hdr: Option<&str>,
+    ) -> String {
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = "{}";
+        let mut req = format!(
+            "POST /tabs/{tab_id}/policy HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer agent-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(tok) = admin_hdr {
+            req.push_str(&format!("X-SWE-Admin-Token: {tok}\r\n"));
+        }
+        req.push_str(&format!("\r\n{body}"));
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        tcp.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+    assert!(send_admin_policy(addr2, &tab_id, None)
+        .await
+        .contains("403 Forbidden"));
+    assert!(send_admin_policy(addr2, &tab_id, Some("wrong"))
+        .await
+        .contains("403 Forbidden"));
+    assert!(send_admin_policy(addr2, &tab_id, Some("op-admin-999"))
+        .await
+        .contains("200 OK"));
+    server2.abort();
+}
+
+#[tokio::test]
+async fn security_hardening_unix_socket_perms_non_socket_refusal_auth_and_line_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. bind_unix_socket MUST refuse to unlink a pre-existing regular file!
+    let victim = tmp.path().join("important.txt");
+    std::fs::write(&victim, "keep-me").unwrap();
+    let err = bind_unix_socket(&victim).expect_err("must refuse regular file");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+    // 2. Socket permissions are 0600, auth token is enforced, and >2 MiB lines are rejected!
+    let sock_path = tmp.path().join("auth.sock");
+    let listener = bind_unix_socket(&sock_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "unix socket must be owner-only 0600");
+    }
+
+    let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 10)));
+    let task = tokio::spawn(async move {
+        let _ = serve_unix_listener(listener, tabs, Some("unix-secret-42".into())).await;
+    });
+
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    stream
+        .write_all(b"{\"cmd\":\"list_tabs\"}\n")
+        .await
+        .unwrap();
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while stream.read_exact(&mut byte).await.is_ok() {
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&line).contains("unauthorized"),
+        "missing auth_token must fail: {}",
+        String::from_utf8_lossy(&line)
+    );
+
+    stream
+        .write_all(b"{\"cmd\":\"list_tabs\",\"auth_token\":\"unix-secret-42\"}\n")
+        .await
+        .unwrap();
+    line.clear();
+    while stream.read_exact(&mut byte).await.is_ok() {
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&line).trim(), "[]");
+
+    // Oversized line (> 2 MiB) returns error and closes stream cleanly without OOM!
+    let mut big = vec![b'a'; 2 * 1024 * 1024 + 128];
+    big.push(b'\n');
+    let _ = stream.write_all(&big).await;
+    let mut err_reply = String::new();
+    let _ = stream.read_to_string(&mut err_reply).await;
+    assert!(
+        err_reply.contains("exceeds 2 MiB"),
+        "expected 2 MiB line cap error, got: {err_reply}"
+    );
+    task.abort();
+}
+
+#[test]
+fn security_hardening_password_redacted_and_load_html_invalidates_approvals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut mgr = TabManager::new(tmp.path(), 10);
+    let html = r#"<!DOCTYPE html><html><body>
+      <label for="pw">Password</label>
+      <input id="pw" type="password" value="SuperSecretLengthTestPassword999">
+      <button>Delete Workspace</button>
+    </body></html>"#;
+    let snap = mgr
+        .open_tab(
+            Some("https://app.example/account"),
+            Some(html),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(
+        !snap.shorthand.contains("SuperSecret"),
+        "password plaintext leaked:\n{}",
+        snap.shorthand
+    );
+    assert!(
+        snap.shorthand.contains("val=\"[redacted]\""),
+        "expected fixed [redacted] marker without length leak:\n{}",
+        snap.shorthand
+    );
+
+    // Approving a deletion token then calling load_html MUST invalidate that token!
+    mgr.configure_policy(
+        &snap.tab_id,
+        action_policy::SafetyPolicy {
+            require_approval_for_deletions: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let del_id = snap
+        .frame
+        .nodes
+        .iter()
+        .find(|n| n.label == "Delete Workspace")
+        .unwrap()
+        .handle
+        .unwrap();
+    let res = mgr
+        .act(
+            &snap.tab_id,
+            &[action_policy::ActionOp::Click { id: del_id }],
+            None,
+        )
+        .unwrap();
+    let tok = match res.halt {
+        Some(action_policy::BatchHalt::ApprovalRequired { pending }) => pending.token,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+    assert!(mgr.approve_policy_token(&snap.tab_id, &tok).unwrap());
+    mgr.load_html(&snap.tab_id, "https://app.example/account", html)
+        .unwrap();
+    let del_id2 = mgr
+        .snapshot(&snap.tab_id)
+        .unwrap()
+        .frame
+        .nodes
+        .iter()
+        .find(|n| n.label == "Delete Workspace")
+        .unwrap()
+        .handle
+        .unwrap();
+    let res2 = mgr
+        .act(
+            &snap.tab_id,
+            &[action_policy::ActionOp::Click { id: del_id2 }],
+            Some(&tok),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            res2.halt,
+            Some(action_policy::BatchHalt::ApprovalRequired { .. })
+        ),
+        "load_html must invalidate previously approved tokens, got: {:?}",
+        res2.halt
+    );
 }

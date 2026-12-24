@@ -487,9 +487,11 @@ def verify_field_in_states(
                 return True, f"val={got!r} (option value 'CA')"
             if want_val == "2" and got == "Two":
                 return True, f"val={got!r} (option value '2')"
-        # Password fields may be masked or echo exact value in DOMSnapshot
-        if m["kind"] == "inp pass" and (got == want_val or len(got) == len(want_val)):
-            return True, f"pass len={len(got)}"
+        # Non-empty password fields are redacted to fixed "[redacted]" (never exposing plaintext or length).
+        if m["kind"] == "inp pass" and (
+            (want_val != "" and got == "[redacted]") or (want_val == "" and got == "")
+        ):
+            return True, f"pass val={got!r}"
     return False, f"expected {want_val!r}, got {[m['val'] for m in matches]!r}"
 
 

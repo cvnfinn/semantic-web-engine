@@ -83,11 +83,41 @@ impl ProfileStore {
 
     pub fn save(&self, data: &ProfileData) -> Result<(), ProfileError> {
         let path = self.path_for(&data.name)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let parent = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.root_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
         let json = serde_json::to_string_pretty(data)?;
-        std::fs::write(&path, json)?;
+        let stem = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("profile");
+        let tmp = parent.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        if let Err(e) =
+            std::io::Write::write_all(&mut file, json.as_bytes()).and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(file);
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 

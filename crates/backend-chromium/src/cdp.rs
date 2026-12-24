@@ -42,6 +42,7 @@ pub struct SessionEventState {
     pub main_frame_id: Mutex<String>,
     pub current_url: Mutex<String>,
     pub child_sessions: Mutex<HashMap<String, ChildTargetSession>>,
+    pub takeover_active: AtomicBool,
 }
 
 impl SessionEventState {
@@ -67,6 +68,7 @@ impl SessionEventState {
             main_frame_id: Mutex::new(String::new()),
             current_url: Mutex::new("about:blank".to_string()),
             child_sessions: Mutex::new(HashMap::new()),
+            takeover_active: AtomicBool::new(false),
         }
     }
 
@@ -525,8 +527,10 @@ fn handle_cdp_event(
 
                 let fetch_patterns = {
                     let f = state.fetch.lock().unwrap_or_else(|e| e.into_inner());
-                    if f.page_mode == LoadingMode::Lean {
-                        Some(build_fetch_patterns(&f.policy))
+                    let lean_on = f.page_mode == LoadingMode::Lean;
+                    let guard_on = f.url_guard.is_some();
+                    if lean_on || guard_on {
+                        Some(build_fetch_patterns(&f.policy, lean_on, guard_on))
                     } else {
                         None
                     }

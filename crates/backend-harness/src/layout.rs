@@ -534,6 +534,7 @@ pub fn compute_layout_frame(
             tag: node.tag.clone(),
             role_attr: node.attrs.get("role").cloned(),
             aria_label: node.attrs.get("aria-label").cloned(),
+            ax_name: None,
             aria_labelledby: node.attrs.get("aria-labelledby").cloned(),
             aria_hidden: node
                 .attrs
@@ -552,13 +553,26 @@ pub fn compute_layout_frame(
             id_attr: node.attrs.get("id").cloned(),
             name_attr: node.attrs.get("name").cloned(),
             for_attr: node.attrs.get("for").cloned(),
+            form_attr: node.attrs.get("form").cloned(),
             classes: node.classes.clone(),
             text: if node.tag == "#text" {
                 node.text.clone()
             } else {
                 String::new()
             },
-            value: node.runtime_value.clone(),
+            value: if node.tag == "input"
+                && node
+                    .attrs
+                    .get("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+            {
+                node.runtime_value
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map(|_| "[redacted]".to_string())
+            } else {
+                node.runtime_value.clone()
+            },
             placeholder: node.attrs.get("placeholder").cloned(),
             href: node
                 .attrs
@@ -584,6 +598,7 @@ pub fn compute_layout_frame(
                 stacking_order: stacking_order[idx],
                 is_opaque_backdrop,
                 overflow_hidden: css.overflow_hidden,
+                clipped_zero: false,
                 pointer_events_none: css.pointer_events_none,
                 cursor_pointer: css.cursor_pointer,
                 position_fixed_or_sticky: matches!(

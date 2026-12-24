@@ -299,17 +299,24 @@ fn page_of(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
 }
 
-/// The environment variable of a secret. It names the site, because the field is named by the page:
-/// any site can call one "Password".
-fn secret_var(origin: &str, name: &str) -> String {
-    let site = url::Url::parse(origin).ok();
-    let host = site.as_ref().and_then(|s| s.host_str()).unwrap_or_default();
-    let port = site.as_ref().and_then(|s| s.port());
-    let port = port.map(|p| format!("_{p}")).unwrap_or_default();
+/// The environment variable of a secret. Uses a double underscore (`__`) between site and field
+/// name so hostname dots/ports cannot collide with field names, and requires HTTPS for non-loopback
+/// origins.
+fn secret_var(origin: &str, name: &str) -> Result<String, String> {
+    let parsed =
+        url::Url::parse(origin).map_err(|e| format!("invalid flow origin `{origin}`: {e}"))?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+        return Err(format!(
+            "secret `{name}` requires an https origin (got `{origin}`)"
+        ));
+    }
+    let port = parsed.port().map(|p| format!("_{p}")).unwrap_or_default();
     let host = host
         .replace('-', "__")
         .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
-    format!("SWE_SECRET_{host}{port}_{name}").to_uppercase()
+    Ok(format!("SWE_SECRET_{host}{port}__{name}").to_uppercase())
 }
 
 fn has_word(text: &str, value: &str) -> bool {
@@ -471,7 +478,12 @@ fn result_text(
 
 fn origin_of(url: &str) -> Result<String, String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
-    Ok(parsed[..url::Position::BeforePath].to_string())
+    if matches!(parsed.scheme(), "http" | "https") {
+        // `origin().ascii_serialization()` strips userinfo (`user:pass@`) and normalizes default ports.
+        Ok(parsed.origin().ascii_serialization())
+    } else {
+        Ok(parsed[..url::Position::BeforePath].to_string())
+    }
 }
 
 fn is_name(name: &str) -> bool {
@@ -505,9 +517,21 @@ fn write_whole(path: &Path, text: &str) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let new = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut file = std::fs::File::create(&new).map_err(failed)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&new).map_err(failed)?;
     if let Err(e) =
         std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|_| file.sync_all())
     {
@@ -519,6 +543,10 @@ fn write_whole(path: &Path, text: &str) -> Result<(), String> {
     if let Err(e) = std::fs::rename(&new, path) {
         let _ = std::fs::remove_file(&new);
         return Err(failed(e));
+    }
+    #[cfg(unix)]
+    if let Ok(dir_file) = std::fs::File::open(dir) {
+        let _ = dir_file.sync_all();
     }
     Ok(())
 }
@@ -683,6 +711,18 @@ fn make_flow(
         numbers.push(Some(n));
     }
     let used = json!(steps).to_string();
+    // Scan the entire serialized flow (including auto-prepended step 0 navigate URL) for secrets.
+    let decoded_all = decode(&used);
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        let escaped = json!(secret).to_string();
+        let needle = escaped.trim_matches('"');
+        if used.contains(needle) || decoded_all.contains(secret) {
+            return Err("the saved flow contains the value of a secret".into());
+        }
+    }
     if let Some(name) = params
         .keys()
         .find(|n| !used.contains(&format!("{{{{{n}}}}}")))
@@ -788,11 +828,12 @@ impl Place {
             ));
         }
         let op = now.op().map_err(Stop::before)?;
-        if step.has_any(&run.secrets) {
-            self.is_own_site(tab, run, &now)?;
-        }
+        let is_secret_step = step.has_any(&run.secrets);
         let commit = step.is_commit();
         loop {
+            if is_secret_step {
+                self.is_own_site(tab, run, &now)?;
+            }
             if commit {
                 self.ready(tab, run, &now, end)?;
                 run.record.commits.push(n);
@@ -906,22 +947,32 @@ impl Place {
         Ok(true)
     }
 
-    /// Refuses to type a secret on another site, also in a frame.
+    /// Refuses to type a secret on another site, in a cross-origin frame, or into inline HTML.
     fn is_own_site(&self, tab: &mut TabSession, run: &LastRun, now: &Step) -> Result<(), Stop> {
+        if tab.backend.as_ref().is_some_and(|b| b.is_inline_html()) {
+            return Err(Stop::before(
+                "refusing to type a secret into an inline HTML document",
+            ));
+        }
         let (raw, _) = self.texts(tab)?;
         let url = now.url.as_ref().unwrap_or(&raw.url);
-        let found = now
-            .target
-            .as_ref()
-            .map(|t| tab.extractor.find_target(&raw, t, false).matches);
-        let found = found.unwrap_or_default();
-        let mut fields = raw.boxes.iter().filter(|b| found.contains(&b.key));
-        let is_framed = fields.any(|b| b.frame_origin.as_ref().is_some_and(|of| !of.is_empty()));
-        if is_framed || origin_of(url).as_ref() != Ok(&run.flow.origin) {
+        if origin_of(url).as_ref() != Ok(&run.flow.origin) {
             return Err(Stop::before(format!(
-                "this step types a secret of {}, and the field is on another site",
+                "this step types a secret of {}, and the page is on another site",
                 run.flow.origin
             )));
+        }
+        if let Some(target) = now.target.as_ref() {
+            let found = tab.extractor.find_target(&raw, target, false).matches;
+            let mut fields = raw.boxes.iter().filter(|b| found.contains(&b.key));
+            let is_framed =
+                fields.any(|b| b.frame_origin.as_ref().is_some_and(|of| !of.is_empty()));
+            if is_framed {
+                return Err(Stop::before(format!(
+                    "this step types a secret of {}, and the field is on another site",
+                    run.flow.origin
+                )));
+            }
         }
         Ok(())
     }
@@ -1053,9 +1104,11 @@ impl Place {
         } else {
             "not_sent"
         };
+        let mut reason = stop.reason;
+        tab.extractor.mask(&mut reason);
         let mut reply = json!({
             "stopped_at": n, "of": run.flow.steps.len(), "run_id": run.record.run_id,
-            "tab_id": tab.tab_id, "step_state": state, "reason": stop.reason,
+            "tab_id": tab.tab_id, "step_state": state, "reason": reason,
             "step": run.step(), "done": run.record.done, "page": self.page(tab),
         });
         for (key, value) in stop.more {
@@ -1277,7 +1330,7 @@ impl TabManager {
         let mut secrets = Args::new();
         for (name, param) in &flow.params {
             if param.secret {
-                let var = secret_var(&flow.origin, name);
+                let var = secret_var(&flow.origin, name).map_err(refuse)?;
                 let value = std::env::var(&var);
                 let value = value.map_err(|_| refuse(format!("set {var} in the environment")))?;
                 secrets.insert(name.clone(), value);
@@ -1344,12 +1397,12 @@ impl TabManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         Self::ensure_hydrated_shared(tabs, &place.entry, &mut tab, false)?;
-        let masks = secrets
-            .iter()
-            .filter(|(_, v)| v.chars().count() >= MIN_MASK_CHARS);
-        for (name, value) in masks {
+        for (name, value) in &secrets {
             let mask = (name.clone(), value.clone());
-            if !tab.extractor.masks.contains(&mask) {
+            if !tab.extractor.field_masks.contains(&mask) {
+                tab.extractor.field_masks.push(mask.clone());
+            }
+            if value.chars().count() >= MIN_MASK_CHARS && !tab.extractor.masks.contains(&mask) {
                 tab.extractor.masks.push(mask);
             }
         }
@@ -1386,9 +1439,11 @@ impl TabManager {
         let before = tab.policy.allowed_domains.clone();
         let result = allowed.and_then(|()| {
             tab.policy.allowed_domains = vec![run.flow.origin.clone()];
+            Self::sync_backend_url_guard(&mut tab);
             work(place, &mut tab, &mut run)
         });
         tab.policy.allowed_domains = before;
+        Self::sync_backend_url_guard(&mut tab);
         tab.last_active_ms = now_ms();
         let done = matches!(result, Ok((_, true)));
         let (run_id, own_tab) = (run.record.run_id.clone(), run.own_tab);

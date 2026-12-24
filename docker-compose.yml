@@ -8,10 +8,10 @@ services:
     restart: unless-stopped
     shm_size: "1gb"
     ports:
-      - "7331:7331"
+      - "127.0.0.1:7331:7331"
     environment:
-      # Set SWE_AUTH_TOKEN in your environment or .env file for bearer protection on remote hosts.
-      SWE_AUTH_TOKEN: "${SWE_AUTH_TOKEN:-}"
+      # Required: set SWE_AUTH_TOKEN in your environment or .env file before starting.
+      SWE_AUTH_TOKEN: "${SWE_AUTH_TOKEN:?Set SWE_AUTH_TOKEN before starting Docker daemon}"
       SWE_CHROME_NO_SANDBOX: "1"
     volumes:
       - swe_data:/data

@@ -101,5 +101,5 @@ export class SweClient {
   approvePolicy(tabId: string, token: string): Promise<{ approved: boolean }>;
   startTakeover(tabId: string): Promise<{ tab_id: string; token: string; takeover_url: string }>;
   renderTakeoverHtml(token: string): Promise<string>;
-  handbackTakeover(token: string): Promise<string>;
+  handbackTakeover(token: string, formKey?: string): Promise<string>;
 }
