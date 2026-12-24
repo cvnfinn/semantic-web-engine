@@ -215,7 +215,7 @@ struct Record {
 
 /// Where a run that is not done goes on.
 pub(super) struct OpenRun {
-    tab_id: String,
+    pub(super) tab_id: String,
     flow: String,
     args: Args,
 }
@@ -871,8 +871,13 @@ impl Place {
     }
 
     fn texts(&self, tab: &mut TabSession) -> Result<(RawLayoutFrame, Vec<String>), Stop> {
-        let raw = tab.backend.as_mut().unwrap().layout_frame();
-        let raw = raw.map_err(|e| Stop::before(e.to_string()))?;
+        let backend = tab
+            .backend
+            .as_mut()
+            .ok_or_else(|| Stop::before("tab backend is not hydrated"))?;
+        let raw = backend
+            .layout_frame()
+            .map_err(|e| Stop::before(e.to_string()))?;
         let texts = page_texts(&tab.extractor.whole_page(&raw));
         Ok((raw, texts))
     }
@@ -1394,13 +1399,8 @@ impl TabManager {
         let tab_id = req.tab_id.as_deref();
         let tab_id = tab_id.ok_or(DaemonError::InvalidArgument("missing `tab_id`".into()))?;
         let place = Self::place(tabs, tab_id)?;
-        let mut tab = place
-            .entry
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Self::ensure_hydrated_shared(tabs, &place.entry, &mut tab, false)?;
-        let raw = tab.backend.as_mut().unwrap().layout_frame()?;
+        let mut tab = Self::lock_hydrated_session(tabs, &place.entry, false)?;
+        let raw = Self::backend_mut(&mut tab)?.layout_frame()?;
         let after = page_texts(&tab.extractor.whole_page(&raw));
         let made = make_flow(name, &tab.recent, &after, req, &tab.typed_secrets);
         let (flow, numbers) = made.map_err(DaemonError::Refused)?;
@@ -1508,22 +1508,19 @@ impl TabManager {
                  tab"
             )));
         }
-        let mut tab = place
-            .entry
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = Self::ensure_hydrated_shared(tabs, &place.entry, &mut tab, false) {
-            drop(tab);
-            {
-                let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
-                mgr.runs.remove(&record.run_id);
+        let mut tab = match Self::lock_hydrated_session(tabs, &place.entry, false) {
+            Ok(tab) => tab,
+            Err(err) => {
+                {
+                    let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+                    mgr.runs.remove(&record.run_id);
+                }
+                if req.tab_id.is_none() {
+                    let _ = Self::close_tab_concurrent(tabs, &tab_id);
+                }
+                return Err(err);
             }
-            if req.tab_id.is_none() {
-                let _ = Self::close_tab_concurrent(tabs, &tab_id);
-            }
-            return Err(err);
-        }
+        };
         for (name, value) in &secrets {
             let mask = (name.clone(), value.clone());
             if !tab.extractor.field_masks.contains(&mask) {
@@ -1632,8 +1629,9 @@ impl TabManager {
         })
     }
 
-    /// Closes the tabs of runs that nobody has continued for 15 minutes.
-    pub fn close_idle_runs(&mut self, now: u64) {
+    /// Extracts idle run-owned tabs from `self.tabs` so callers can drop slow browser
+    /// backends outside `Mutex<TabManager>` (and off Tokio async worker threads).
+    pub(crate) fn take_idle_run_entries(&mut self, now: u64) -> Vec<TabEntry> {
         let is_idle = |entry: &TabEntry| {
             entry.session.try_lock().is_ok_and(|tab| {
                 tab.last_run.as_ref().is_some_and(|run| run.own_tab)
@@ -1641,11 +1639,34 @@ impl TabManager {
                     && now.saturating_sub(tab.last_active_ms) >= IDLE_RUN_MS
             })
         };
-        let idle = self.tabs.iter().filter(|(_, entry)| is_idle(entry));
-        let idle: Vec<String> = idle.map(|(id, _)| id.clone()).collect();
+        let idle: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|(_, entry)| is_idle(entry))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(idle.len());
         for tab_id in idle {
-            let _ = self.close_tab(&tab_id);
+            if let Some(entry) = self.tabs.remove(&tab_id) {
+                entry.closed.store(true, Ordering::SeqCst);
+                self.runs.retain(|_, r| r.tab_id != tab_id);
+                self.shared
+                    .takeover_tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|_, v| v.tab_id != tab_id);
+                removed.push(entry);
+            }
         }
+        if !removed.is_empty() {
+            self.sync_counters();
+        }
+        removed
+    }
+
+    /// Closes the tabs of runs that nobody has continued for 15 minutes.
+    pub fn close_idle_runs(&mut self, now: u64) {
+        drop(self.take_idle_run_entries(now));
     }
 
     /// The answer of a person to whether a sent step has happened.

@@ -408,7 +408,6 @@ fn compute_semantic_diff_with_alerts(
 
 pub fn detect_urgent_alerts(prev: &SemanticFrame, next: &SemanticFrame) -> Vec<SemanticAlert> {
     let mut alerts = Vec::new();
-    let prev_keys: HashSet<u64> = prev.nodes.iter().map(|n| n.stable_key).collect();
 
     if prev.url != next.url {
         alerts.push(SemanticAlert {
@@ -418,36 +417,39 @@ pub fn detect_urgent_alerts(prev: &SemanticFrame, next: &SemanticFrame) -> Vec<S
         });
     }
 
+    let prev_by_key: HashMap<u64, &SemanticNode> =
+        prev.nodes.iter().map(|n| (n.stable_key, n)).collect();
     for node in &next.nodes {
-        if prev_keys.contains(&node.stable_key) {
-            continue;
-        }
-        match node.role {
-            SemanticRole::Region(RegionKind::Dialog) => {
-                let msg = if node.label.is_empty() {
-                    "dialog opened".to_string()
-                } else {
-                    format!("dialog opened: {}", node.label)
-                };
-                alerts.push(SemanticAlert {
-                    kind: AlertKind::ModalOpened,
-                    message: msg,
-                    related_handle: node.handle,
-                });
-            }
-            SemanticRole::Region(RegionKind::Alert) => {
-                let msg = if node.label.is_empty() {
-                    "alert banner appeared".to_string()
-                } else {
-                    node.label.clone()
-                };
-                alerts.push(SemanticAlert {
-                    kind: AlertKind::ErrorBanner,
-                    message: msg,
-                    related_handle: node.handle,
-                });
-            }
-            _ => {}
+        let prev_node = prev_by_key.get(&node.stable_key).copied();
+        let became_dialog = node.role == SemanticRole::Region(RegionKind::Dialog)
+            && prev_node.is_none_or(|p| {
+                p.role != SemanticRole::Region(RegionKind::Dialog)
+                    || (!p.state.modal && node.state.modal)
+            });
+        let became_alert = node.role == SemanticRole::Region(RegionKind::Alert)
+            && prev_node.is_none_or(|p| p.role != SemanticRole::Region(RegionKind::Alert));
+        if became_dialog {
+            let msg = if node.label.is_empty() {
+                "dialog opened".to_string()
+            } else {
+                format!("dialog opened: {}", node.label)
+            };
+            alerts.push(SemanticAlert {
+                kind: AlertKind::ModalOpened,
+                message: msg,
+                related_handle: node.handle,
+            });
+        } else if became_alert {
+            let msg = if node.label.is_empty() {
+                "alert banner appeared".to_string()
+            } else {
+                node.label.clone()
+            };
+            alerts.push(SemanticAlert {
+                kind: AlertKind::ErrorBanner,
+                message: msg,
+                related_handle: node.handle,
+            });
         }
     }
 
@@ -480,13 +482,19 @@ fn rect_max_delta(a: Rect, b: Rect) -> f32 {
 
 fn extract_local_subtree(frame: &SemanticFrame, root_ir_id: u32) -> NodeSubtree {
     let mut local_nodes = Vec::new();
+    let mut visited = HashSet::new();
     fn clone_rec(
         frame: &SemanticFrame,
         ir_id: u32,
         local_parent: Option<u32>,
+        depth: usize,
+        visited: &mut HashSet<u32>,
         out: &mut Vec<SemanticNode>,
-    ) -> u32 {
-        let src = &frame.nodes[ir_id as usize];
+    ) -> Option<u32> {
+        if depth > 256 || !visited.insert(ir_id) {
+            return None;
+        }
+        let src = frame.nodes.get(ir_id as usize)?;
         let local_id = out.len() as u32;
         let mut cloned = src.clone();
         cloned.ir_id = local_id;
@@ -496,12 +504,17 @@ fn extract_local_subtree(frame: &SemanticFrame, root_ir_id: u32) -> NodeSubtree 
 
         let mut local_kids = Vec::with_capacity(src.children.len());
         for &cid in &src.children {
-            local_kids.push(clone_rec(frame, cid, Some(local_id), out));
+            if let Some(local_child) =
+                clone_rec(frame, cid, Some(local_id), depth + 1, visited, out)
+            {
+                local_kids.push(local_child);
+            }
         }
         out[local_id as usize].children = local_kids;
-        local_id
+        Some(local_id)
     }
-    let root_index = clone_rec(frame, root_ir_id, None, &mut local_nodes);
+    let root_index =
+        clone_rec(frame, root_ir_id, None, 0, &mut visited, &mut local_nodes).unwrap_or(0);
     NodeSubtree {
         nodes: local_nodes,
         root_index,

@@ -324,7 +324,13 @@ impl LeanLoaderPolicy {
     }
 
     pub fn is_tracker_url(&self, resource_url: &str) -> bool {
-        let Ok(parsed) = url::Url::parse(resource_url) else {
+        let trimmed = resource_url.trim();
+        let normalized = if trimmed.starts_with("//") {
+            format!("https:{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        let Ok(parsed) = url::Url::parse(&normalized) else {
             return false;
         };
         let Some(host) = parsed.host_str() else {

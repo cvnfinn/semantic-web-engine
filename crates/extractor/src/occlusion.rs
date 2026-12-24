@@ -87,6 +87,15 @@ pub fn compute_occlusion(
         };
     }
 
+    // Fast path: any single occluder covering ~100% of the target immediately short-circuits.
+    if best_area >= target_area * 0.999 {
+        return OcclusionAnalysis {
+            covered_fraction: 1.0,
+            center_occluded: true,
+            primary_occluder_label: best_label,
+        };
+    }
+
     // Fast path for single occluder (common case: modal backdrop or banner).
     if clipped.len() == 1 {
         let frac = (clipped[0].0.area() / target_area).clamp(0.0, 1.0);
@@ -97,21 +106,17 @@ pub fn compute_occlusion(
         };
     }
 
-    // Exact 2D coordinate-compressed union area for multiple overlapping occluders.
+    // Exact 2D union area via vertical-slab 1D interval sweep: O(k^2 log k) worst-case (vs O(k^3)).
     let mut xs = Vec::with_capacity(clipped.len() * 2);
-    let mut ys = Vec::with_capacity(clipped.len() * 2);
     for (r, _) in &clipped {
         xs.push(r.x);
         xs.push(r.right());
-        ys.push(r.y);
-        ys.push(r.bottom());
     }
     xs.sort_by(|a, b| a.total_cmp(b));
     xs.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
-    ys.sort_by(|a, b| a.total_cmp(b));
-    ys.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
 
     let mut covered_area = 0.0f32;
+    let mut y_intervals: Vec<(f32, f32)> = Vec::with_capacity(clipped.len());
     for xi in 0..xs.len().saturating_sub(1) {
         let x0 = xs[xi];
         let x1 = xs[xi + 1];
@@ -120,18 +125,31 @@ pub fn compute_occlusion(
             continue;
         }
         let mx = (x0 + x1) * 0.5;
-        for yi in 0..ys.len().saturating_sub(1) {
-            let y0 = ys[yi];
-            let y1 = ys[yi + 1];
-            let dy = y1 - y0;
-            if dy <= 0.0 {
-                continue;
-            }
-            let my = (y0 + y1) * 0.5;
-            if clipped.iter().any(|(r, _)| r.contains_point(mx, my)) {
-                covered_area += dx * dy;
+        y_intervals.clear();
+        for (r, _) in &clipped {
+            if r.x <= mx && mx <= r.right() {
+                y_intervals.push((r.y, r.bottom()));
             }
         }
+        if y_intervals.is_empty() {
+            continue;
+        }
+        y_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut cur_start, mut cur_end) = y_intervals[0];
+        let mut covered_y = 0.0f32;
+        for &(y0, y1) in &y_intervals[1..] {
+            if y0 <= cur_end {
+                if y1 > cur_end {
+                    cur_end = y1;
+                }
+            } else {
+                covered_y += (cur_end - cur_start).max(0.0);
+                cur_start = y0;
+                cur_end = y1;
+            }
+        }
+        covered_y += (cur_end - cur_start).max(0.0);
+        covered_area += dx * covered_y;
     }
 
     OcclusionAnalysis {
@@ -183,5 +201,21 @@ mod tests {
         let res = compute_occlusion(child_rect, 6, 101, &occs, |a, b| a == 5 && b == 6);
         assert_eq!(res.covered_fraction, 0.0);
         assert!(!res.center_occluded);
+    }
+
+    #[test]
+    fn handles_250_staggered_occluders_without_cubic_stall() {
+        let target = Rect::new(0.0, 0.0, 250.0, 250.0);
+        let occs: Vec<Occluder> = (0..250)
+            .map(|i| Occluder {
+                source_idx: i + 10,
+                label: "tile".into(),
+                rect: Rect::new(i as f32, i as f32, 2.0, 2.0),
+                stacking_order: 20 + i as u32,
+                is_modal_backdrop: false,
+            })
+            .collect();
+        let res = compute_occlusion(target, 1, 5, &occs, |_, _| false);
+        assert!(res.covered_fraction > 0.0 && res.covered_fraction < 0.05);
     }
 }

@@ -8,7 +8,10 @@ use semantic_ir::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_BATCH_OPS: usize = 128;
 
 /// Model Context Protocol (MCP) JSON-RPC 2.0 server backed directly by `TabManager`.
 #[derive(Clone)]
@@ -27,10 +30,18 @@ const DEFAULT_TOOLS: [&str; 6] = [
     "takeover_start",
 ];
 
+fn deserialize_some<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct JsonRpcRequest {
     #[allow(dead_code)]
     jsonrpc: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     id: Option<Value>,
     method: String,
     #[serde(default)]
@@ -339,6 +350,11 @@ impl McpServer {
         }
         let ops: Vec<ActionOp> = if let Some(batch_val) = given("batch") {
             let steps = batch_val.as_array().ok_or("`batch` must be an array")?;
+            if steps.len() > MAX_MCP_BATCH_OPS {
+                return Err(format!(
+                    "`batch` exceeds maximum of {MAX_MCP_BATCH_OPS} operations"
+                ));
+            }
             let read = |(i, step): (usize, &Value)| {
                 serde_json::from_value(step.clone())
                     .map_err(|e| format!("invalid `batch[{i}]`: {e}"))
@@ -432,9 +448,23 @@ impl McpServer {
 
     fn tool_page_scroll(&self, args: &Value) -> Result<Value, String> {
         let tab_id = req_str(args, "tab_id")?;
-        let dx_px = args.get("dx_px").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        let dy_px = args.get("dy_px").and_then(|v| v.as_f64()).unwrap_or(500.0) as f32;
-        let target_id = args.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let dx_f64 = args.get("dx_px").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let dy_f64 = args.get("dy_px").and_then(|v| v.as_f64()).unwrap_or(500.0);
+        if !dx_f64.is_finite() || !dy_f64.is_finite() {
+            return Err("`dx_px` and `dy_px` must be finite numbers".into());
+        }
+        let dx_px = dx_f64 as f32;
+        let dy_px = dy_f64 as f32;
+        let target_id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| "invalid u32 `id` handle".to_string())?;
+                Some(raw)
+            }
+        };
 
         let res = TabManager::act_concurrent(
             &self.tabs,
@@ -448,10 +478,22 @@ impl McpServer {
             None,
         )
         .map_err(|e| e.to_string())?;
+        let text = if let Some(ref halt) = res.halt {
+            format!(
+                "[batch: {}/{} halted — {}]\n{}\n\n{}",
+                res.completed,
+                res.total,
+                halt.short_description(),
+                res.diff_shorthand,
+                res.snapshot_shorthand
+            )
+        } else {
+            format!("{}\n\n{}", res.diff_shorthand, res.snapshot_shorthand)
+        };
         Ok(json!({
             "content": [{
                 "type": "text",
-                "text": format!("{}\n\n{}", res.diff_shorthand, res.snapshot_shorthand)
+                "text": text
             }]
         }))
     }
@@ -461,11 +503,15 @@ impl McpServer {
         let handle = args
             .get("id")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| "missing integer `id` handle".to_string())? as u32;
-        let max_dim = args
-            .get("max_dim_px")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(192) as u32;
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "missing or invalid u32 integer `id` handle".to_string())?;
+        let max_dim = match args.get("max_dim_px") {
+            None | Some(Value::Null) => 192u32,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "invalid u32 `max_dim_px`".to_string())?,
+        };
 
         let peek = TabManager::peek_concurrent(&self.tabs, tab_id, handle, max_dim)
             .map_err(|e| e.to_string())?;
@@ -536,25 +582,109 @@ impl McpServer {
     }
 }
 
+async fn read_bounded_mcp_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let n = {
+        let mut limited = reader.take((max_bytes + 1) as u64);
+        limited.read_until(b'\n', buf).await?
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        // Drain the rest of the oversized line in small chunks without growing `buf`
+        // so subsequent JSON-RPC requests remain cleanly framed.
+        if !buf.ends_with(b"\n") {
+            let mut discard = Vec::with_capacity(4096);
+            loop {
+                discard.clear();
+                let m = {
+                    let mut chunk = reader.take(4096);
+                    chunk.read_until(b'\n', &mut discard).await?
+                };
+                if m == 0 || discard.ends_with(b"\n") {
+                    break;
+                }
+            }
+        }
+        return Ok(Some(true));
+    }
+    Ok(Some(false))
+}
+
 /// Runs the MCP server over newline-delimited stdin/stdout (standard MCP stdio transport).
 pub async fn run_mcp_stdio(server: McpServer) -> std::io::Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    run_mcp_io(server, tokio::io::stdin(), tokio::io::stdout()).await
+}
 
-    while let Ok(Some(line)) = lines.next_line().await {
+pub(crate) async fn run_mcp_io<R, W>(
+    server: McpServer,
+    input: R,
+    mut output: W,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(input);
+    let mut buf = Vec::new();
+
+    while let Some(oversized) =
+        read_bounded_mcp_line(&mut reader, &mut buf, MAX_MCP_LINE_BYTES).await?
+    {
+        if oversized {
+            if let Ok(reply) = serde_json::to_string(&err_resp(
+                Value::Null,
+                -32700,
+                format!("Parse error: request line exceeds {MAX_MCP_LINE_BYTES} byte limit"),
+            )) {
+                output.write_all(reply.as_bytes()).await?;
+                output.write_all(b"\n").await?;
+                output.flush().await?;
+            }
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            if let Ok(reply) = serde_json::to_string(&err_resp(
+                Value::Null,
+                -32700,
+                "Parse error: invalid UTF-8 input".into(),
+            )) {
+                output.write_all(reply.as_bytes()).await?;
+                output.write_all(b"\n").await?;
+                output.flush().await?;
+            }
+            continue;
+        };
         let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
             continue;
         }
         let srv = server.clone();
-        let reply_opt = tokio::task::spawn_blocking(move || srv.handle_line(&trimmed))
-            .await
-            .unwrap_or(None);
+        let trimmed_for_err = trimmed.clone();
+        let reply_opt = match tokio::task::spawn_blocking(move || srv.handle_line(&trimmed)).await {
+            Ok(opt) => opt,
+            Err(join_err) => {
+                let id = serde_json::from_str::<Value>(&trimmed_for_err)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned())
+                    .unwrap_or(Value::Null);
+                serde_json::to_string(&err_resp(
+                    id,
+                    -32603,
+                    format!("Internal error: worker task failed: {join_err}"),
+                ))
+                .ok()
+            }
+        };
         if let Some(reply) = reply_opt {
-            stdout.write_all(reply.as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+            output.write_all(reply.as_bytes()).await?;
+            output.write_all(b"\n").await?;
+            output.flush().await?;
         }
     }
     Ok(())
@@ -808,4 +938,120 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_handles_null_id_and_rejects_oversized_batch_and_u32_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 5)));
+        let srv = McpServer::new(tabs, "http://127.0.0.1:7331").with_all_tools(true);
+
+        // Omitted `id` is a notification -> no response.
+        assert!(srv
+            .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .is_none());
+
+        // Explicit `"id": null` is a valid JSON-RPC request -> MUST return a response with `"id": null`.
+        let null_reply = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
+            .expect("ping with id:null must reply");
+        let parsed: Value = serde_json::from_str(&null_reply).unwrap();
+        assert_eq!(parsed["id"], Value::Null);
+        assert!(parsed.get("result").is_some());
+
+        // Batch > 128 rejected cleanly.
+        let open_reply = srv
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tab_open","arguments":{"url":"fixture://shop-checkout"}}}"#,
+            )
+            .unwrap();
+        let open_v: Value = serde_json::from_str(&open_reply).unwrap();
+        let text = open_v["result"]["content"][0]["text"].as_str().unwrap();
+        let tab_id = text
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("tab_id: ")
+            .unwrap()
+            .to_string();
+
+        let big_batch: Vec<Value> = (0..129)
+            .map(|_| json!({ "op": "scroll", "dy_px": 10.0 }))
+            .collect();
+        let act_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "page_act",
+                "arguments": { "tab_id": tab_id, "batch": big_batch }
+            }
+        });
+        let act_reply: Value =
+            serde_json::from_str(&srv.handle_line(&act_req.to_string()).unwrap()).unwrap();
+        assert_eq!(act_reply["result"]["isError"], true);
+        assert!(act_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("128"));
+
+        // Overflowing u32 handle rejected instead of silently truncated.
+        let peek_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "page_peek",
+                "arguments": { "tab_id": tab_id, "id": 4294967297u64 }
+            }
+        });
+        let peek_reply: Value =
+            serde_json::from_str(&srv.handle_line(&peek_req.to_string()).unwrap()).unwrap();
+        assert_eq!(peek_reply["result"]["isError"], true);
+
+        // Scroll halt surfaced instead of discarded.
+        let scroll_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "page_scroll",
+                "arguments": { "tab_id": tab_id, "id": 999999u64, "dy_px": 100.0 }
+            }
+        });
+        let scroll_reply: Value =
+            serde_json::from_str(&srv.handle_line(&scroll_req.to_string()).unwrap()).unwrap();
+        assert!(scroll_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("halted"));
+    }
+
+    #[tokio::test]
+    async fn mcp_io_recovers_from_invalid_utf8_without_exiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tabs = Arc::new(Mutex::new(TabManager::new(tmp.path(), 5)));
+        let srv = McpServer::new(tabs, "http://127.0.0.1:7331");
+
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\xff\xfe\xfd\n");
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        input.push(b'\n');
+
+        let mut output = Vec::new();
+        run_mcp_io(srv, &input[..], &mut output).await.unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], -32700);
+        assert_eq!(lines[1]["id"], 7);
+        assert!(lines[1].get("result").is_some());
+    }
 }

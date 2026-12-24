@@ -155,15 +155,23 @@ impl SemanticExtractor {
         self.mask_frame(frame)
     }
 
-    /// Replaces every secret in `text` (including percent-encoded and separator-formatted variants).
+    /// Replaces every secret in `text` (longest-first, including whitespace-normalized,
+    /// percent-encoded, `+`-encoded, and separator-formatted variants).
     pub fn mask(&self, text: &mut String) {
-        for (name, value) in &self.masks {
-            if value.is_empty() {
-                continue;
-            }
+        if self.masks.is_empty() || text.is_empty() {
+            return;
+        }
+        let mut ordered: Vec<&(String, String)> =
+            self.masks.iter().filter(|(_, v)| !v.is_empty()).collect();
+        ordered.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        for (name, value) in ordered {
             let token = format!("<secret:{name}>");
             if text.contains(value) {
                 *text = text.replace(value, &token);
+            }
+            let norm_ws = normalize_ws(value);
+            if !norm_ws.is_empty() && norm_ws != *value && text.contains(&norm_ws) {
+                *text = text.replace(&norm_ws, &token);
             }
             // Also mask URL percent-encoded occurrences (e.g. secret echoed into frame.url or href).
             let encoded = percent_encode_secret(value);
@@ -185,8 +193,12 @@ impl SemanticExtractor {
         }
         self.mask(&mut frame.url);
         self.mask(&mut frame.title);
+        self.mask(&mut frame.origin);
         for node in &mut frame.nodes {
             self.mask(&mut node.label);
+            if let Some(ref mut fo) = node.frame_origin {
+                self.mask(fo);
+            }
             if matches!(node.role, SemanticRole::Input(_)) {
                 if let Some(ref mut val) = node.value {
                     let norm_val: String = val
@@ -713,6 +725,57 @@ impl SemanticExtractor {
             }
         }
 
+        // 5b. Exclude occluded text/labels from label resolution so 100%-occluded `<label>`
+        // elements or `z-index: -1` child `<span>`s cannot leak prompt injections onto visible controls.
+        let text_alive: Vec<bool> = (0..n)
+            .map(|i| subtree_alive[i] && occluded_by[i].is_none())
+            .collect();
+        if occluded_by.iter().any(Option::is_some) {
+            label_for_map.clear();
+            consumed_label_nodes.clear();
+            for (i, b) in raw.boxes.iter().enumerate() {
+                if b.tag == "label" {
+                    if let Some(ref target_id) = b.for_attr {
+                        if text_alive[i] && !label_suppressed[i] {
+                            let key = (frame_scope[i], target_id.clone());
+                            if id_to_box.contains_key(&key) {
+                                let text = collect_visible_text(
+                                    i,
+                                    &children_map,
+                                    &text_alive,
+                                    &clean_texts,
+                                );
+                                if !text.is_empty() {
+                                    label_for_map.entry(key).or_insert(text);
+                                    consumed_label_nodes.insert(i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..n {
+                wrapping_label_map[i] = None;
+                let mut cur = raw.boxes[i].parent;
+                while let Some(p) = cur {
+                    if frame_scope[p] != frame_scope[i] {
+                        break;
+                    }
+                    if raw.boxes[p].tag == "label" && raw.boxes[p].for_attr.is_none() {
+                        if text_alive[p] && !label_suppressed[p] {
+                            let text =
+                                collect_visible_text(p, &children_map, &text_alive, &clean_texts);
+                            if !text.is_empty() {
+                                wrapping_label_map[i] = Some(text);
+                            }
+                        }
+                        break;
+                    }
+                    cur = raw.boxes[p].parent;
+                }
+            }
+        }
+
         // Record top-level landmark occlusion notices (e.g. `! occluded: nav, main (behind modal)`).
         let mut occluded_regions: Vec<OcclusionNotice> = Vec::new();
         let mut seen_occ_regions: HashSet<(String, String)> = HashSet::new();
@@ -751,6 +814,7 @@ impl SemanticExtractor {
             raw: &'a RawLayoutFrame,
             children_map: &'a [Vec<usize>],
             kept: &'a [bool],
+            text_kept: &'a [bool],
             visual_clue_only: &'a [bool],
             label_suppressed: &'a [bool],
             visible_in_vp: &'a [bool],
@@ -808,7 +872,7 @@ impl SemanticExtractor {
                 });
                 if has_control {
                     let lbl_text =
-                        collect_visible_text(u, ctx.children_map, ctx.kept, ctx.clean_texts);
+                        collect_visible_text(u, ctx.children_map, ctx.text_kept, ctx.clean_texts);
                     let mut emitted = Vec::new();
                     for &c in kids {
                         // Skip bare text children inside wrapping `<label>` since their text is absorbed onto the control!
@@ -838,7 +902,7 @@ impl SemanticExtractor {
                     let tree = HygieneTree {
                         boxes: &ctx.raw.boxes,
                         children_map: ctx.children_map,
-                        kept: ctx.kept,
+                        kept: ctx.text_kept,
                         visual_clue_only: ctx.visual_clue_only,
                         label_suppressed: ctx.label_suppressed,
                         clean_texts: ctx.clean_texts,
@@ -966,7 +1030,11 @@ impl SemanticExtractor {
 
                 // Semantic Region container (nav, main, form, dialog, card, row, table, etc.)
                 let is_modal = b.aria_modal || (b.tag == "dialog" && b.style.is_opaque_backdrop);
-                let region_label = extract_region_label(b);
+                let region_label = if ctx.label_suppressed[u] {
+                    String::new()
+                } else {
+                    extract_region_label(b)
+                };
                 let scrollable = b.interactivity.scrollable_x || b.interactivity.scrollable_y;
                 let handle = if scrollable {
                     Some(ctx.registry.get_or_assign(b.key))
@@ -1007,7 +1075,9 @@ impl SemanticExtractor {
                     let txt_id = ctx.out_nodes.len() as u32;
                     ctx.out_nodes.push(SemanticNode {
                         ir_id: txt_id,
-                        stable_key: b.key.0.wrapping_mul(31).wrapping_add(7),
+                        // Use high bit namespace so synthetic direct-text nodes never collide with
+                        // real sequential `RawNodeKey`s (e.g. `1 * 31 + 7 == 38`).
+                        stable_key: b.key.0 ^ 0x8000_0000_0000_0000,
                         handle: None,
                         role: SemanticRole::Text,
                         label: own_text,
@@ -1107,6 +1177,7 @@ impl SemanticExtractor {
                 raw,
                 children_map: &children_map,
                 kept: &subtree_alive,
+                text_kept: &text_alive,
                 visual_clue_only: &visual_clue_only,
                 label_suppressed: &label_suppressed,
                 visible_in_vp: &visible_in_vp,
@@ -1331,10 +1402,25 @@ impl SemanticExtractor {
         let occluders = collect_occluders(raw, &alive, &eff_clip, &vp_rect);
         let b = &raw.boxes[check_idx];
         let clipped_rect = match eff_clip[check_idx] {
-            Some(c) => b.rect.intersect(&c)?,
+            Some(c) => match b.rect.intersect(&c) {
+                Some(r) => r,
+                None => return Some("clipped".into()),
+            },
             None => b.rect,
         };
-        let in_vp = clipped_rect.intersect(&vp_rect)?;
+        let Some(in_vp) = clipped_rect.intersect(&vp_rect) else {
+            // Even when offscreen, a higher-stacking active modal backdrop still blocks the target.
+            if let Some(modal) = occluders.iter().find(|occ| {
+                occ.is_modal_backdrop
+                    && occ.stacking_order > b.style.stacking_order
+                    && occ.source_idx != check_idx
+                    && !is_anc(occ.source_idx, check_idx)
+                    && !is_anc(check_idx, occ.source_idx)
+            }) {
+                return Some(modal.label.clone());
+            }
+            return None;
+        };
         let res = compute_occlusion(in_vp, check_idx, b.style.stacking_order, &occluders, is_anc);
         if res.center_occluded || res.covered_fraction >= self.config.occlusion_threshold {
             Some(
@@ -1893,32 +1979,56 @@ fn collect_sr_label_text(
 }
 
 /// The text of `<span class="sr-only">Open menu</span>` in an icon button. Enforces visibility,
-/// opacity, and text-suppression checks so hidden/camouflaged payloads cannot smuggle through.
+/// opacity, parent size, depth cap, and text-suppression checks so hidden/camouflaged payloads
+/// cannot smuggle through.
 fn text_for_screen_readers(u: usize, within: bool, tree: &HygieneTree<'_>) -> String {
-    let mut text = String::new();
-    for &c in &tree.children_map[u] {
-        let b = &tree.boxes[c];
-        let tiny =
-            b.style.clipped_zero || (b.style.overflow_hidden && b.rect.w <= 1.5 && b.rect.h <= 1.5);
-        let hidden = b.aria_hidden
-            || b.style.display == DisplayMode::None
-            || b.style.visibility != Visibility::Visible
-            || b.style.opacity < 0.05
-            || tree.label_suppressed[c];
-        if hidden || !(within || tiny || tree.kept[c]) {
-            continue;
+    fn visit(u: usize, within: bool, depth: usize, tree: &HygieneTree<'_>) -> String {
+        if depth > 32 {
+            return String::new();
         }
-        let within = within || tiny;
-        if within {
-            let has_text = !b.text.trim().is_empty();
-            if has_text && (!b.style.font_size_px.is_finite() || b.style.font_size_px < 4.0) {
+        let mut text = String::new();
+        for &c in &tree.children_map[u] {
+            let b = &tree.boxes[c];
+            let tiny = b.style.clipped_zero
+                || (b.style.overflow_hidden && b.rect.w <= 1.5 && b.rect.h <= 1.5);
+            let hidden = b.aria_hidden
+                || b.style.display == DisplayMode::None
+                || b.style.visibility != Visibility::Visible
+                || b.style.opacity < 0.05
+                || tree.label_suppressed[c];
+            if hidden || !(within || tiny || tree.kept[c]) {
                 continue;
             }
-            text += &sanitize_invisible_unicode(&b.text).0;
+            let within = within || tiny;
+            if within {
+                let has_text = !b.text.trim().is_empty();
+                if has_text && (!b.style.font_size_px.is_finite() || b.style.font_size_px < 4.0) {
+                    continue;
+                }
+                text += &sanitize_invisible_unicode(&b.text).0;
+            }
+            let sub = visit(c, within, depth + 1, tree);
+            if !sub.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&sub);
+            }
         }
-        text = text + " " + &text_for_screen_readers(c, within, tree);
+        text
     }
-    text
+
+    // Require the enclosing control itself to be visibly rendered (>= 4x4 px) so a tiny hidden
+    // button cannot smuggle `.sr-only` text.
+    let parent_box = &tree.boxes[u];
+    if !parent_box.rect.w.is_finite()
+        || !parent_box.rect.h.is_finite()
+        || parent_box.rect.w < 4.0
+        || parent_box.rect.h < 4.0
+    {
+        return String::new();
+    }
+    visit(u, within, 0, tree)
 }
 
 /// Searches alive (`kept`), non-suppressed, non-degenerate descendants of `u` for an accessible
@@ -2160,9 +2270,11 @@ fn extract_visual_clues(
         }
         let inner = collect_visible_text(u, tree.children_map, tree.kept, tree.clean_texts);
         push_unique(&mut clues, inner);
-        if let Some(ref t) = b.title_attr {
-            let s = normalize_ws(&sanitize_invisible_unicode(t).0);
-            push_unique(&mut clues, s);
+        if !tree.label_suppressed[u] {
+            if let Some(ref t) = b.title_attr {
+                let s = normalize_ws(&sanitize_invisible_unicode(t).0);
+                push_unique(&mut clues, s);
+            }
         }
     } else if matches!(role, SemanticRole::Canvas | SemanticRole::Video) {
         if let Some(ref id) = b.id_attr {

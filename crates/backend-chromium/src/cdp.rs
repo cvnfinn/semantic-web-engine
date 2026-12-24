@@ -34,8 +34,9 @@ pub struct SessionEventState {
     pub document: Mutex<Option<String>>,
     pub expected_dialog: Mutex<Option<String>>,
     pub loaded_urls: Mutex<HashSet<String>>,
-    /// Address and document of each request that is under way.
-    pub request_urls: Mutex<HashMap<String, (String, String)>>,
+    /// Address and document of each request that is under way, keyed by `(session_id, req_id)`
+    /// so OOPIF sessions cannot collide and detached child sessions are cleanly pruned.
+    pub request_urls: Mutex<HashMap<(String, String), (String, String)>>,
     pub screencast_tx: broadcast::Sender<TakeoverFrame>,
     pub latest_frame: Mutex<Option<TakeoverFrame>>,
     pub viewport: Mutex<(u32, u32)>,
@@ -126,6 +127,7 @@ enum OutboundCmd {
         payload: String,
         reply: std_mpsc::SyncSender<Result<Value, BackendError>>,
     },
+    Cancel(u64),
     FireAndForget {
         payload: String,
     },
@@ -243,8 +245,11 @@ impl CdpConnection {
             })
             .map_err(|_| BackendError::Unavailable("CDP connection closed".into()))?;
         Ok(PendingReply {
+            id,
             method: method.to_string(),
             reply: reply_rx,
+            cmd_tx: self.cmd_tx.clone(),
+            completed: false,
         })
     }
 
@@ -283,22 +288,39 @@ impl CdpConnection {
 }
 
 pub struct PendingReply {
+    id: u64,
     method: String,
     reply: std_mpsc::Receiver<Result<Value, BackendError>>,
+    cmd_tx: tokio_mpsc::UnboundedSender<OutboundCmd>,
+    completed: bool,
 }
 
 impl PendingReply {
-    pub fn wait(self, timeout: Duration) -> Result<Value, BackendError> {
-        let method = self.method;
+    pub fn wait(mut self, timeout: Duration) -> Result<Value, BackendError> {
+        let method = self.method.clone();
         match self.reply.recv_timeout(timeout) {
-            Ok(res) => res,
+            Ok(res) => {
+                self.completed = true;
+                res
+            }
             Err(std_mpsc::RecvTimeoutError::Timeout) => Err(BackendError::Unavailable(format!(
                 "CDP command `{method}` timed out after {}ms",
                 timeout.as_millis()
             ))),
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Unavailable(
-                format!("CDP connection dropped while waiting for `{method}`"),
-            )),
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                self.completed = true;
+                Err(BackendError::Unavailable(format!(
+                    "CDP connection dropped while waiting for `{method}`"
+                )))
+            }
+        }
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.cmd_tx.send(OutboundCmd::Cancel(self.id));
         }
     }
 }
@@ -325,17 +347,25 @@ async fn cdp_io_loop(
     cfg.max_message_size = Some(128 * 1024 * 1024);
     cfg.max_frame_size = Some(64 * 1024 * 1024);
 
-    let ws_stream =
-        match tokio_tungstenite::connect_async_with_config(&ws_url, Some(cfg), false).await {
-            Ok((stream, _)) => {
-                let _ = ready_tx.send(Ok(()));
-                stream
-            }
-            Err(e) => {
-                let _ = ready_tx.send(Err(e.to_string()));
-                return;
-            }
-        };
+    let ws_stream = match tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio_tungstenite::connect_async_with_config(&ws_url, Some(cfg), false),
+    )
+    .await
+    {
+        Ok(Ok((stream, _))) => {
+            let _ = ready_tx.send(Ok(()));
+            stream
+        }
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(e.to_string()));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err("CDP WebSocket handshake timed out".into()));
+            return;
+        }
+    };
 
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let mut pending: HashMap<u64, std_mpsc::SyncSender<Result<Value, BackendError>>> =
@@ -350,17 +380,34 @@ async fn cdp_io_loop(
                 };
                 match cmd {
                     OutboundCmd::Shutdown => {
-                        let _ = ws_sink.close().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
                         break;
                     }
+                    OutboundCmd::Cancel(id) => {
+                        pending.remove(&id);
+                    }
                     OutboundCmd::FireAndForget { payload } => {
-                        if ws_sink.send(Message::Text(payload.into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                ws_sink.send(Message::Text(payload.into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
                     OutboundCmd::Request { id, payload, reply } => {
                         pending.insert(id, reply);
-                        if ws_sink.send(Message::Text(payload.into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                ws_sink.send(Message::Text(payload.into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             if let Some(tx) = pending.remove(&id) {
                                 let _ = tx.send(Err(BackendError::Unavailable("CDP WebSocket write failed".into())));
                             }
@@ -554,6 +601,13 @@ fn handle_cdp_event(
                 if let Ok(mut children) = state.child_sessions.lock() {
                     children.remove(child_sid);
                 }
+                {
+                    let mut reqs = state.request_urls.lock().unwrap_or_else(|e| e.into_inner());
+                    reqs.retain(|(sid, _), _| sid != child_sid);
+                    state
+                        .in_flight_requests
+                        .store(reqs.len() as u32, Ordering::SeqCst);
+                }
                 let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(child_sid);
             }
@@ -566,11 +620,59 @@ fn handle_cdp_event(
                         .and_then(|v| v.as_str())
                         .is_none_or(|s| s.is_empty());
                     if is_top {
+                        // Never allow an expected dialog phrase from a previous page to carry across navigation.
+                        *state
+                            .expected_dialog
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         if let Some(fid) = frame.get("id").and_then(|v| v.as_str()) {
                             state.set_main_frame_id(fid);
                         }
                         if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
                             state.set_current_url(url);
+                            if (url.starts_with("http://") || url.starts_with("https://"))
+                                && !state.takeover_active.load(Ordering::SeqCst)
+                            {
+                                let fetch_sync = {
+                                    let mut f =
+                                        state.fetch.lock().unwrap_or_else(|e| e.into_inner());
+                                    let next_mode = f.policy.mode_for_page_url(url);
+                                    if next_mode != f.page_mode {
+                                        f.page_mode = next_mode;
+                                        let lean_on = next_mode == LoadingMode::Lean;
+                                        let guard_on = f.url_guard.is_some();
+                                        if lean_on || guard_on {
+                                            Some(Some(build_fetch_patterns(
+                                                &f.policy, lean_on, guard_on,
+                                            )))
+                                        } else {
+                                            Some(None)
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(maybe_patterns) = fetch_sync {
+                                    *internal_id += 1;
+                                    let cmd = match maybe_patterns {
+                                        Some(patterns) => json!({
+                                            "id": *internal_id,
+                                            "sessionId": session_id,
+                                            "method": "Fetch.enable",
+                                            "params": { "patterns": patterns }
+                                        }),
+                                        None => json!({
+                                            "id": *internal_id,
+                                            "sessionId": session_id,
+                                            "method": "Fetch.disable",
+                                            "params": {}
+                                        }),
+                                    };
+                                    let _ = internal_tx.send(OutboundCmd::FireAndForget {
+                                        payload: cmd.to_string(),
+                                    });
+                                }
+                            }
                         }
                         // Chrome does not say how the requests of the page before ended.
                         if let Some(loader) = frame.get("loaderId").and_then(|v| v.as_str()) {
@@ -643,15 +745,28 @@ fn handle_cdp_event(
             });
         }
         "Page.screencastFrame" => {
+            let frame_sid = params
+                .get("sessionId")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if !state.takeover_active.load(Ordering::SeqCst) {
+                *internal_id += 1;
+                let stop = json!({
+                    "id": *internal_id,
+                    "sessionId": session_id,
+                    "method": "Page.stopScreencast",
+                    "params": {}
+                });
+                let _ = internal_tx.send(OutboundCmd::FireAndForget {
+                    payload: stop.to_string(),
+                });
+                return;
+            }
             let data = params
                 .get("data")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let frame_sid = params
-                .get("sessionId")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
             let meta = params.get("metadata");
             let (default_w, default_h) = *state.viewport.lock().unwrap_or_else(|e| e.into_inner());
             let width_px = meta
@@ -665,7 +780,7 @@ fn handle_cdp_event(
                 .map(|v| v as u32)
                 .unwrap_or(default_h);
 
-            // Always acknowledge screencast frames promptly so Chrome continues streaming.
+            // Always acknowledge screencast frames while takeover is active so Chrome keeps streaming.
             *internal_id += 1;
             let ack = json!({
                 "id": *internal_id,
@@ -688,7 +803,9 @@ fn handle_cdp_event(
                 if let Ok(mut latest) = state.latest_frame.lock() {
                     *latest = Some(frame.clone());
                 }
-                let _ = state.screencast_tx.send(frame);
+                if state.screencast_tx.receiver_count() > 0 {
+                    let _ = state.screencast_tx.send(frame);
+                }
             }
         }
         "Page.javascriptDialogOpening" => {
@@ -717,7 +834,11 @@ fn handle_cdp_event(
             // Auto-handle dialogs so CDP never deadlocks waiting on a blocking alert/confirm.
             let accept = dialog_type == "beforeunload" || fits;
             let mut last = state.last_dialog.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref().is_none_or(|d| d.accepted) {
+            // Keep the first refused interactive dialog (`confirm`/`prompt`), never letting an
+            // earlier informational `alert` mask a subsequent refused `confirm`.
+            if last.as_ref().is_none_or(|d| {
+                d.accepted || (d.kind == "alert" && !accept && dialog_type != "alert")
+            }) {
                 *last = Some(PageDialog {
                     kind: dialog_type.to_string(),
                     message: msg,
@@ -785,7 +906,8 @@ fn handle_cdp_event(
                     let loader = params.get("loaderId").and_then(|v| v.as_str());
                     let loader = loader.unwrap_or("").to_string();
                     let mut map = state.request_urls.lock().unwrap_or_else(|e| e.into_inner());
-                    if map.insert(req_id.to_string(), (url, loader)).is_none() {
+                    let key = (session_id.to_string(), req_id.to_string());
+                    if map.insert(key, (url, loader)).is_none() {
                         state.in_flight_requests.fetch_add(1, Ordering::SeqCst);
                     }
                 }
@@ -796,11 +918,14 @@ fn handle_cdp_event(
             if let Some(req_id) = params.get("requestId").and_then(|v| v.as_str()) {
                 let removed = {
                     let mut map = state.request_urls.lock().unwrap_or_else(|e| e.into_inner());
-                    map.remove(req_id)
+                    map.remove(&(session_id.to_string(), req_id.to_string()))
                 };
                 if let Some((url, _)) = removed {
                     dec_in_flight(&state.in_flight_requests);
                     if let Ok(mut loaded) = state.loaded_urls.lock() {
+                        if loaded.len() >= 4096 {
+                            loaded.clear();
+                        }
                         loaded.insert(url);
                     }
                 }
@@ -811,7 +936,7 @@ fn handle_cdp_event(
             if let Some(req_id) = params.get("requestId").and_then(|v| v.as_str()) {
                 let removed = {
                     let mut map = state.request_urls.lock().unwrap_or_else(|e| e.into_inner());
-                    map.remove(req_id)
+                    map.remove(&(session_id.to_string(), req_id.to_string()))
                 };
                 if removed.is_some() {
                     dec_in_flight(&state.in_flight_requests);

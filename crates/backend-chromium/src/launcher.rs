@@ -94,6 +94,7 @@ impl Drop for BrowserHandle {
 pub struct ChromiumPool {
     config: ChromiumConfig,
     browsers: Mutex<HashMap<Option<String>, Arc<BrowserHandle>>>,
+    launch_locks: Mutex<HashMap<Option<String>, Arc<Mutex<()>>>>,
 }
 
 impl ChromiumPool {
@@ -101,6 +102,7 @@ impl ChromiumPool {
         Self {
             config,
             browsers: Mutex::new(HashMap::new()),
+            launch_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -125,12 +127,41 @@ impl ChromiumPool {
             profile.map(|s| s.to_string())
         };
 
-        let mut map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key) {
-            if is_browser_alive(existing) {
-                return Ok(Arc::clone(existing));
+        // Fast path: check existing live browser without holding the global pool lock across launches.
+        let existing = {
+            let map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&key).cloned()
+        };
+        if let Some(handle) = existing {
+            if is_browser_alive(&handle) {
+                return Ok(handle);
             }
-            map.remove(&key);
+        }
+
+        // Serialize launches per-profile only, so launching profile A never stalls profile B.
+        let profile_lock = {
+            let mut locks = self.launch_locks.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                locks
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _launch_guard = profile_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Double-check after acquiring the per-profile launch lock.
+        let existing_after = {
+            let map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&key).cloned()
+        };
+        if let Some(handle) = existing_after {
+            if is_browser_alive(&handle) {
+                return Ok(handle);
+            }
+            let mut map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
+                map.remove(&key);
+            }
         }
 
         let handle = if let Some(ref cdp_url) = self.config.cdp_url {
@@ -139,6 +170,7 @@ impl ChromiumPool {
             launch_managed_chrome(&self.config, key.as_deref())?
         };
         let arc = Arc::new(handle);
+        let mut map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(key, Arc::clone(&arc));
         Ok(arc)
     }
@@ -248,7 +280,7 @@ fn launch_managed_chrome(
     let detected = discover_browser(config.chrome_path.as_deref(), Some(&config.data_dir))
         .ok_or_else(|| {
             BackendError::Unavailable(
-                "No Chrome/Chromium/Brave browser found. Install Google Chrome/Chromium, run `swe setup` to download pinned Chrome-for-Testing, or pass `--chrome-path` / `--cdp-url`."
+                "No Chrome/Chromium/Brave browser found. Install Google Chrome/Chromium, run `swe setup` to download Chrome-for-Testing, or pass `--chrome-path` / `--cdp-url`."
                     .into(),
             )
         })?;
@@ -258,10 +290,35 @@ fn launch_managed_chrome(
             && prof.len() <= 64
             && prof
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            && !matches!(
+                prof,
+                "con"
+                    | "prn"
+                    | "aux"
+                    | "nul"
+                    | "com1"
+                    | "com2"
+                    | "com3"
+                    | "com4"
+                    | "com5"
+                    | "com6"
+                    | "com7"
+                    | "com8"
+                    | "com9"
+                    | "lpt1"
+                    | "lpt2"
+                    | "lpt3"
+                    | "lpt4"
+                    | "lpt5"
+                    | "lpt6"
+                    | "lpt7"
+                    | "lpt8"
+                    | "lpt9"
+            );
         if !valid_profile {
             return Err(BackendError::Unavailable(format!(
-                "invalid profile name `{prof}`: only [A-Za-z0-9_-] allowed"
+                "invalid profile name `{prof}`: only lowercase [a-z0-9_-] allowed"
             )));
         }
         let dir = config.data_dir.join("profiles").join(prof).join("chrome");
@@ -331,8 +388,6 @@ fn launch_managed_chrome(
         // On macOS, Chrome starts from a copy of its app that another one may be deleting just then.
         "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,MacAppCodeSignClone",
         "--disable-hang-monitor",
-        "--disable-ipc-flooding-protection",
-        "--disable-popup-blocking",
         "--disable-prompt-on-repost",
         "--disable-sync",
         "--metrics-recording-only",
@@ -349,10 +404,11 @@ fn launch_managed_chrome(
     ));
     cmd.arg(format!("--user-data-dir={}", user_data_dir.display()));
 
+    // Keep Chromium's renderer sandbox enabled by default (including inside Docker with seccomp);
+    // only disable when the operator explicitly sets `SWE_CHROME_NO_SANDBOX=1|true`.
     let needs_no_sandbox = std::env::var("SWE_CHROME_NO_SANDBOX")
         .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        || std::path::Path::new("/.dockerenv").exists();
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if needs_no_sandbox {
         cmd.args(["--no-sandbox", "--disable-dev-shm-usage"]);
     }

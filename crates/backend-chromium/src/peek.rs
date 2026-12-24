@@ -52,22 +52,16 @@ pub fn execute_surgical_peek(
         }
     }
 
-    // 2. Scroll into view and resolve live DOCUMENT-space clip rectangle (`Page.captureScreenshot`
-    //    `clip` uses document coordinates, whereas `DOM.getBoxModel` returns viewport coordinates!).
-    if info.backend_node_id > 0 {
-        let _ = cdp.send(
-            Some(dom_sid),
-            "DOM.scrollIntoViewIfNeeded",
-            json!({ "backendNodeId": info.backend_node_id }),
-            Duration::from_secs(3),
-        );
-    }
-
+    // 2. Resolve live DOCUMENT-space clip rectangle (`Page.captureScreenshot` with
+    //    `captureBeyondViewport: true` captures off-screen nodes without mutating page scroll).
+    //    Scroll into view only for freshly-reloaded lazy images if needed so Blink decodes them.
     let (x, y, w, h) = resolve_document_clip_rect(cdp, session_id, dom_sid, info);
     let max_dim = max_dim_px.clamp(16, 1024);
+    let clip_w = w.clamp(1.0, 4096.0);
+    let clip_h = h.clamp(1.0, 4096.0);
 
     // Compute a scale factor so Chromium renders close to target resolution directly.
-    let largest = w.max(h).max(1.0);
+    let largest = clip_w.max(clip_h).max(1.0);
     let capture_scale = if largest > max_dim as f32 {
         (max_dim as f32 / largest).clamp(0.1, 1.0)
     } else {
@@ -80,11 +74,12 @@ pub fn execute_surgical_peek(
         json!({
             "format": "png",
             "fromSurface": true,
+            "captureBeyondViewport": true,
             "clip": {
                 "x": x.max(0.0),
                 "y": y.max(0.0),
-                "width": w.max(1.0),
-                "height": h.max(1.0),
+                "width": clip_w,
+                "height": clip_h,
                 "scale": capture_scale
             }
         }),
@@ -154,6 +149,63 @@ fn reload_image_natively(
     Ok(())
 }
 
+fn live_frame_offset(cdp: &CdpConnection, info: &NodeTargetInfo) -> (f32, f32) {
+    let mut ox = 0.0f32;
+    let mut oy = 0.0f32;
+    let mut cur = info.frame_owner.as_deref();
+    let mut saw_any = false;
+    let mut depth = 0usize;
+    while let Some(owner) = cur {
+        depth += 1;
+        if depth > 16 {
+            break;
+        }
+        let owner_sid = owner.session_id.as_str();
+        if owner.backend_node_id > 0 && !owner_sid.is_empty() {
+            if let Ok(model) = cdp.send(
+                Some(owner_sid),
+                "DOM.getBoxModel",
+                json!({ "backendNodeId": owner.backend_node_id }),
+                Duration::from_secs(2),
+            ) {
+                if let Some(quad) = model
+                    .get("model")
+                    .and_then(|m| m.get("content").or_else(|| m.get("border")))
+                    .and_then(|q| q.as_array())
+                {
+                    if quad.len() >= 8 {
+                        let min_x = [0usize, 2, 4, 6]
+                            .into_iter()
+                            .filter_map(|i| quad[i].as_f64())
+                            .map(|v| v as f32)
+                            .filter(|v| v.is_finite())
+                            .fold(f32::INFINITY, f32::min);
+                        let min_y = [1usize, 3, 5, 7]
+                            .into_iter()
+                            .filter_map(|i| quad[i].as_f64())
+                            .map(|v| v as f32)
+                            .filter(|v| v.is_finite())
+                            .fold(f32::INFINITY, f32::min);
+                        if min_x.is_finite() && min_y.is_finite() {
+                            ox += min_x;
+                            oy += min_y;
+                            saw_any = true;
+                            cur = owner.frame_owner.as_deref();
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    if saw_any {
+        (ox, oy)
+    } else {
+        (info.frame_offset_x, info.frame_offset_y)
+    }
+}
+
 fn resolve_document_clip_rect(
     cdp: &CdpConnection,
     main_session_id: &str,
@@ -216,10 +268,11 @@ fn resolve_document_clip_rect(
                     let mut min_y = ys.into_iter().fold(f32::INFINITY, f32::min);
                     let mut max_y = ys.into_iter().fold(f32::NEG_INFINITY, f32::max);
                     if is_oopif {
-                        min_x += info.frame_offset_x;
-                        max_x += info.frame_offset_x;
-                        min_y += info.frame_offset_y;
-                        max_y += info.frame_offset_y;
+                        let (ox, oy) = live_frame_offset(cdp, info);
+                        min_x += ox;
+                        max_x += ox;
+                        min_y += oy;
+                        max_y += oy;
                     }
                     let w = (max_x - min_x).max(1.0);
                     let h = (max_y - min_y).max(1.0);
@@ -257,16 +310,26 @@ fn downscale_png_if_needed(
     let src_h = info.height;
     let color_type = info.color_type;
 
+    if src_w == 0 || src_h == 0 || src_w > 8192 || src_h > 8192 {
+        return Err(BackendError::PeekFailed(format!(
+            "PNG dimensions {src_w}x{src_h} exceed safe peek bounds"
+        )));
+    }
     if src_w <= max_dim && src_h <= max_dim {
         return Ok((raw_png.to_vec(), src_w, src_h));
     }
 
-    let mut buf = vec![
-        0u8;
-        reader
-            .output_buffer_size()
-            .unwrap_or((src_w * src_h * 4) as usize)
-    ];
+    let fallback_len = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| BackendError::PeekFailed("PNG pixel buffer size overflow".into()))?;
+    let buf_len = reader.output_buffer_size().unwrap_or(fallback_len);
+    if buf_len > 256 * 1024 * 1024 {
+        return Err(BackendError::PeekFailed(
+            "decoded PNG exceeds 256 MiB safety limit".into(),
+        ));
+    }
+    let mut buf = vec![0u8; buf_len];
     let frame_info = reader
         .next_frame(&mut buf)
         .map_err(|e| BackendError::PeekFailed(format!("PNG frame read error: {e}")))?;

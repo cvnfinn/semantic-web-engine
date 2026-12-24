@@ -64,6 +64,56 @@ pub enum WireError {
     Encode(#[from] rmp_serde::encode::Error),
     #[error("messagepack decode error: {0}")]
     Decode(#[from] rmp_serde::decode::Error),
+    #[error("invalid semantic frame tree: {0}")]
+    InvalidFrame(String),
+}
+
+const MAX_TREE_DEPTH: usize = 256;
+
+/// Validates that a decoded semantic tree has strictly in-bounds child indices, no cycles, no
+/// shared-child DAG amplification bombs, and bounded nesting depth.
+fn validate_tree(nodes: &[crate::SemanticNode], roots: &[u32]) -> Result<(), WireError> {
+    let n = nodes.len();
+    let mut visited = vec![false; n];
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(roots.len());
+    for &r in roots {
+        let idx = r as usize;
+        if idx >= n {
+            return Err(WireError::InvalidFrame(format!(
+                "root index {idx} out of bounds (nodes={n})"
+            )));
+        }
+        if visited[idx] {
+            return Err(WireError::InvalidFrame(format!(
+                "duplicate root or cycle at node {idx}"
+            )));
+        }
+        visited[idx] = true;
+        stack.push((idx, 0));
+    }
+    while let Some((u, depth)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(WireError::InvalidFrame(format!(
+                "tree depth exceeds maximum ({MAX_TREE_DEPTH})"
+            )));
+        }
+        for &c in &nodes[u].children {
+            let ci = c as usize;
+            if ci >= n {
+                return Err(WireError::InvalidFrame(format!(
+                    "child index {ci} of node {u} out of bounds (nodes={n})"
+                )));
+            }
+            if visited[ci] {
+                return Err(WireError::InvalidFrame(format!(
+                    "cycle or DAG sharing detected at node {ci}"
+                )));
+            }
+            visited[ci] = true;
+            stack.push((ci, depth + 1));
+        }
+    }
+    Ok(())
 }
 
 /// Encode a `WireMessage` into a length-prefixed binary frame:
@@ -113,8 +163,20 @@ pub fn decode_frame(buf: &[u8]) -> Result<(WireMessage, usize), WireError> {
     }
     let payload = &buf[HEADER_LEN..total];
     let msg = match kind {
-        FrameKind::Snapshot => WireMessage::Snapshot(rmp_serde::from_slice(payload)?),
-        FrameKind::Diff => WireMessage::Diff(rmp_serde::from_slice(payload)?),
+        FrameKind::Snapshot => {
+            let f: SemanticFrame = rmp_serde::from_slice(payload)?;
+            validate_tree(&f.nodes, &f.roots)?;
+            WireMessage::Snapshot(f)
+        }
+        FrameKind::Diff => {
+            let d: SemanticDiff = rmp_serde::from_slice(payload)?;
+            for op in &d.ops {
+                if let crate::DiffOp::Added { subtree, .. } = op {
+                    validate_tree(&subtree.nodes, &[subtree.root_index])?;
+                }
+            }
+            WireMessage::Diff(d)
+        }
         FrameKind::Alert => WireMessage::Alert(rmp_serde::from_slice(payload)?),
         FrameKind::Peek => WireMessage::Peek(rmp_serde::from_slice(payload)?),
     };
@@ -199,6 +261,75 @@ mod tests {
         assert!(matches!(
             decode_frame(b"SWE1\x01\x00\x7f\xff\xff\xff"),
             Err(WireError::PayloadTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_oob_cycle_and_dag_bomb_frames() {
+        let base_node = |id: u32, children: Vec<u32>| SemanticNode {
+            ir_id: id,
+            stable_key: u64::from(id) + 1,
+            handle: None,
+            role: SemanticRole::Text,
+            label: "x".into(),
+            value: None,
+            placeholder: None,
+            options: vec![],
+            clues: vec![],
+            rect_px: Rect::new(0.0, 0.0, 10.0, 10.0),
+            z_index: 0,
+            stacking_layer: 0,
+            state: NodeState::default(),
+            href: None,
+            frame_origin: None,
+            parent: None,
+            children,
+        };
+        let wrap = |nodes: Vec<SemanticNode>, roots: Vec<u32>| SemanticFrame {
+            version: 1,
+            timestamp_ms: 1,
+            url: "https://example.com".into(),
+            title: String::new(),
+            origin: "https://example.com".into(),
+            viewport: ViewportMetrics::default(),
+            loading_mode: LoadingMode::Lean,
+            nodes,
+            roots,
+            occluded_regions: vec![],
+            offscreen: OffscreenSummary::default(),
+            hygiene: HygieneReport::default(),
+        };
+
+        let oob = encode_frame(&WireMessage::Snapshot(wrap(
+            vec![base_node(0, vec![999])],
+            vec![0],
+        )))
+        .unwrap();
+        assert!(matches!(
+            decode_frame(&oob),
+            Err(WireError::InvalidFrame(_))
+        ));
+
+        let cyc = encode_frame(&WireMessage::Snapshot(wrap(
+            vec![base_node(0, vec![0])],
+            vec![0],
+        )))
+        .unwrap();
+        assert!(matches!(
+            decode_frame(&cyc),
+            Err(WireError::InvalidFrame(_))
+        ));
+
+        let dag_nodes: Vec<SemanticNode> = (0..10)
+            .map(|i| {
+                let kids = if i < 9 { vec![i + 1, i + 1] } else { vec![] };
+                base_node(i, kids)
+            })
+            .collect();
+        let dag = encode_frame(&WireMessage::Snapshot(wrap(dag_nodes, vec![0]))).unwrap();
+        assert!(matches!(
+            decode_frame(&dag),
+            Err(WireError::InvalidFrame(_))
         ));
     }
 }

@@ -298,7 +298,7 @@ pub fn capture_native_snapshot(
         None,
         None,
         0,
-        true,
+        0,
         &actual_url,
         None,
     );
@@ -354,6 +354,10 @@ struct LayoutNodeAggregate {
     scrollable_y: bool,
 }
 
+const MAX_DOM_DEPTH: usize = 256;
+const MAX_SNAPSHOT_BOXES: usize = 50_000;
+const MAX_FRAME_DEPTH: u32 = 8;
+
 #[allow(clippy::too_many_arguments)]
 fn emit_document(
     ctx: &mut MergeCtx<'_>,
@@ -366,13 +370,18 @@ fn emit_document(
     frame_clip: Option<Rect>,
     inherited_frame_origin: Option<String>,
     base_stacking_order: u32,
-    is_top_doc: bool,
+    frame_depth: u32,
     fallback_url: &str,
     frame_owner: Option<Arc<NodeTargetInfo>>,
 ) {
-    if doc_idx >= bundle.documents.len() || !visited_docs.insert(doc_idx) {
+    if frame_depth > MAX_FRAME_DEPTH
+        || doc_idx >= bundle.documents.len()
+        || !visited_docs.insert(doc_idx)
+        || ctx.boxes.len() >= MAX_SNAPSHOT_BOXES
+    {
         return;
     }
+    let is_top_doc = frame_depth == 0;
     let doc = &bundle.documents[doc_idx];
     let doc_url_raw = str_at(
         &bundle.strings,
@@ -431,11 +440,11 @@ fn emit_document(
     let node_names = i64_array(nodes_obj.get("nodeName"));
     let node_values = i64_array(nodes_obj.get("nodeValue"));
     let backend_node_ids = i64_array(nodes_obj.get("backendNodeId"));
-    let attributes = nodes_obj
+    let attributes: &[Value] = nodes_obj
         .get("attributes")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let n_nodes = node_types
         .len()
@@ -464,18 +473,18 @@ fn emit_document(
         }
     }
 
-    // Aggregate layout entries per DOM node index.
+    // Aggregate layout entries per DOM node index (borrowing JSON arrays directly to avoid huge clones).
     let layout_node_indices = i64_array(layout_obj.get("nodeIndex"));
-    let layout_bounds = layout_obj
+    let layout_bounds: &[Value] = layout_obj
         .get("bounds")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let layout_styles = layout_obj
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let layout_styles: &[Value] = layout_obj
         .get("styles")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let layout_texts = i64_array(layout_obj.get("text"));
     let layout_paint_orders = i64_array(layout_obj.get("paintOrders"));
     let layout_stacking = parse_rare_bool(layout_obj.get("stackingContexts"));
@@ -485,16 +494,16 @@ fn emit_document(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().map(|v| v.as_f64().unwrap_or(1.0)).collect())
         .unwrap_or_default();
-    let layout_scroll_rects = layout_obj
+    let layout_scroll_rects: &[Value] = layout_obj
         .get("scrollRects")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let layout_client_rects = layout_obj
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let layout_client_rects: &[Value] = layout_obj
         .get("clientRects")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut layout_map: HashMap<usize, LayoutNodeAggregate> = HashMap::new();
     for (li, &ni_raw) in layout_node_indices.iter().enumerate() {
@@ -582,13 +591,17 @@ fn emit_document(
     let mut has_laid_out_desc = vec![false; n_nodes];
     fn compute_laid_out(
         u: usize,
+        depth: usize,
         children: &[Vec<usize>],
         layout_map: &HashMap<usize, LayoutNodeAggregate>,
         out: &mut [bool],
     ) -> bool {
+        if depth > MAX_DOM_DEPTH || u >= out.len() {
+            return false;
+        }
         let mut any = layout_map.contains_key(&u);
         for &c in &children[u] {
-            if compute_laid_out(c, children, layout_map, out) {
+            if compute_laid_out(c, depth + 1, children, layout_map, out) {
                 any = true;
             }
         }
@@ -596,19 +609,23 @@ fn emit_document(
         any
     }
     for &r in &dom_roots {
-        compute_laid_out(r, &dom_children, &layout_map, &mut has_laid_out_desc);
+        compute_laid_out(r, 0, &dom_children, &layout_map, &mut has_laid_out_desc);
     }
 
     // Helper: check if a DOM node has any non-empty `#text` descendants.
     let mut has_text_desc = vec![false; n_nodes];
     fn compute_has_text(
         u: usize,
+        depth: usize,
         children: &[Vec<usize>],
         node_types: &[i64],
         node_values: &[i64],
         strings: &[String],
         out: &mut [bool],
     ) -> bool {
+        if depth > MAX_DOM_DEPTH || u >= out.len() {
+            return false;
+        }
         let nt = node_types.get(u).copied().unwrap_or(0);
         if nt == 3 {
             let txt = str_at(strings, node_values.get(u).copied());
@@ -618,7 +635,15 @@ fn emit_document(
         }
         let mut any = false;
         for &c in &children[u] {
-            if compute_has_text(c, children, node_types, node_values, strings, out) {
+            if compute_has_text(
+                c,
+                depth + 1,
+                children,
+                node_types,
+                node_values,
+                strings,
+                out,
+            ) {
                 any = true;
             }
         }
@@ -628,6 +653,7 @@ fn emit_document(
     for &r in &dom_roots {
         compute_has_text(
             r,
+            0,
             &dom_children,
             &node_types,
             &node_values,
@@ -650,7 +676,7 @@ fn emit_document(
         frame_clip: Option<Rect>,
         frame_origin: &'a Option<String>,
         base_stacking_order: u32,
-        is_top_doc: bool,
+        frame_depth: u32,
         node_types: &'a [i64],
         node_names: &'a [i64],
         node_values: &'a [i64],
@@ -673,11 +699,15 @@ fn emit_document(
     #[allow(clippy::too_many_arguments)]
     fn walk_dom(
         u: usize,
+        depth: usize,
         parent_box: Option<usize>,
         parent_style: &ComputedStyleSummary,
         parent_paint_order: u32,
         walk: &mut DocWalk<'_, '_>,
     ) {
+        if depth > MAX_DOM_DEPTH || walk.ctx.boxes.len() >= MAX_SNAPSHOT_BOXES {
+            return;
+        }
         let node_type = walk.node_types.get(u).copied().unwrap_or(0);
         let raw_name = str_at(&walk.bundle.strings, walk.node_names.get(u).copied());
         let tag = raw_name.to_ascii_lowercase();
@@ -704,7 +734,14 @@ fn emit_document(
         // Transparently descend through #document, #document-fragment (Shadow DOM!), and <html>.
         if node_type == 9 || node_type == 11 || tag == "#document" || tag == "#document-fragment" {
             for &c in &walk.dom_children[u] {
-                walk_dom(c, parent_box, parent_style, parent_paint_order, walk);
+                walk_dom(
+                    c,
+                    depth + 1,
+                    parent_box,
+                    parent_style,
+                    parent_paint_order,
+                    walk,
+                );
             }
             return;
         }
@@ -734,7 +771,9 @@ fn emit_document(
                 style.background_color = bg;
             }
             if let Some(top) = agg.text_opacity {
-                style.color.a = (style.color.a * top).clamp(0.0, 1.0);
+                if top.is_finite() {
+                    style.color.a = (style.color.a * top).clamp(0.0, 1.0);
+                }
             }
             style.is_opaque_backdrop = false;
             style.overflow_hidden = false;
@@ -742,7 +781,7 @@ fn emit_document(
                 agg.paint_order,
                 parent_paint_order,
                 walk.base_stacking_order,
-                walk.is_top_doc,
+                walk.frame_depth,
             );
             style.stacking_order = paint;
 
@@ -796,7 +835,14 @@ fn emit_document(
                 }
                 let parent_box = if is_row { Some(row) } else { parent_box };
                 for &c in &walk.dom_children[u] {
-                    walk_dom(c, parent_box, parent_style, parent_paint_order, walk);
+                    walk_dom(
+                        c,
+                        depth + 1,
+                        parent_box,
+                        parent_style,
+                        parent_paint_order,
+                        walk,
+                    );
                 }
                 if is_row {
                     let cells = walk.ctx.boxes[row + 1..].iter();
@@ -841,7 +887,7 @@ fn emit_document(
             agg,
             &tag,
             walk.base_stacking_order,
-            walk.is_top_doc,
+            walk.frame_depth,
             parent_paint_order,
         );
 
@@ -1042,10 +1088,15 @@ fn emit_document(
             if aria_label.is_none() && aria_labelledby.is_none() && !ax_info.ignored {
                 if let Some(ref raw_ax_name) = ax_info.name {
                     let trimmed = raw_ax_name.trim();
+                    let has_shadow_slot = walk.dom_children[u].iter().any(|&c| {
+                        str_at(&walk.bundle.strings, walk.node_names.get(c).copied())
+                            .eq_ignore_ascii_case("slot")
+                    });
                     let safe_for_ax_name = matches!(
                         tag.as_str(),
                         "input" | "select" | "textarea" | "img" | "canvas" | "dialog" | "svg"
-                    ) || walk.dom_children[u].is_empty();
+                    ) || walk.dom_children[u].is_empty()
+                        || has_shadow_slot;
                     if !trimmed.is_empty() && safe_for_ax_name {
                         ax_name = Some(trimmed.to_string());
                     }
@@ -1071,7 +1122,7 @@ fn emit_document(
         // pass through its style to `<body>`.
         if tag == "html" {
             for &c in &walk.dom_children[u] {
-                walk_dom(c, parent_box, &style, style.stacking_order, walk);
+                walk_dom(c, depth + 1, parent_box, &style, style.stacking_order, walk);
             }
             return;
         }
@@ -1161,7 +1212,7 @@ fn emit_document(
                     child_clip,
                     walk.frame_origin.clone(),
                     my_paint_order,
-                    false,
+                    walk.frame_depth.saturating_add(1),
                     &iframe_fallback_url,
                     walk.frame_owner.clone(),
                 );
@@ -1241,7 +1292,7 @@ fn emit_document(
                         child_clip,
                         walk.frame_origin.clone(),
                         my_paint_order,
-                        false,
+                        walk.frame_depth.saturating_add(1),
                         &fallback,
                         frame_owner,
                     );
@@ -1255,6 +1306,7 @@ fn emit_document(
             for &c in &walk.dom_children[u] {
                 walk_dom(
                     c,
+                    depth + 1,
                     Some(box_idx),
                     &child_style_snapshot,
                     my_paint_order,
@@ -1360,15 +1412,15 @@ fn emit_document(
         frame_clip,
         frame_origin: &current_frame_origin,
         base_stacking_order,
-        is_top_doc,
+        frame_depth,
         node_types: &node_types,
         node_names: &node_names,
         node_values: &node_values,
         backend_node_ids: &backend_node_ids,
-        attributes: &attributes,
+        attributes,
         dom_children: &dom_children,
         layout_map: &layout_map,
-        layout_styles: &layout_styles,
+        layout_styles,
         text_values: &text_values,
         input_values: &input_values,
         input_checked: &input_checked,
@@ -1387,6 +1439,7 @@ fn emit_document(
     for &r in &dom_roots {
         walk_dom(
             r,
+            0,
             parent_box_idx,
             &root_style,
             base_stacking_order,
@@ -1542,7 +1595,7 @@ fn parse_computed_style(
     agg: &LayoutNodeAggregate,
     tag: &str,
     base_stacking_order: u32,
-    is_top_doc: bool,
+    frame_depth: u32,
     parent_paint_order: u32,
 ) -> (ComputedStyleSummary, f32, (bool, bool)) {
     let get = |idx: usize| -> &str {
@@ -1598,11 +1651,14 @@ fn parse_computed_style(
 
     let base_color = parse_css_color(get(3)).unwrap_or(parent.color);
     let color = parse_css_color(get(18)).unwrap_or(base_color);
-    let own_bg = parse_css_color(get(4)).unwrap_or(Rgba::TRANSPARENT);
+    let bg_img = get(14);
+    let uniform_grad = parse_uniform_gradient_color(bg_img);
+    let own_bg =
+        uniform_grad.unwrap_or_else(|| parse_css_color(get(4)).unwrap_or(Rgba::TRANSPARENT));
     let effective_bg = agg.blended_bg.unwrap_or_else(|| {
-        // The colour of a gradient or picture is not known, and neither is one that cannot be read.
+        // The colour of a multi-stop gradient or picture is not known, and neither is an unreadable color.
         let is_unread = !get(4).is_empty() && parse_css_color(get(4)).is_none();
-        if !matches!(get(14), "" | "none") || is_unread {
+        if (!matches!(bg_img, "" | "none") && uniform_grad.is_none()) || is_unread {
             Rgba::TRANSPARENT
         } else if own_bg.a > 0.01 {
             own_bg.composite_over(parent.background_color)
@@ -1635,7 +1691,7 @@ fn parse_computed_style(
         agg.paint_order,
         parent_paint_order,
         base_stacking_order,
-        is_top_doc,
+        frame_depth,
     );
 
     let summary = ComputedStyleSummary {
@@ -1665,16 +1721,16 @@ fn map_paint_order(
     raw_paint_order: i64,
     parent_paint_order: u32,
     base_stacking_order: u32,
-    is_top_doc: bool,
+    frame_depth: u32,
 ) -> u32 {
     if raw_paint_order < 0 {
         return parent_paint_order;
     }
     let po = raw_paint_order as u32;
-    if is_top_doc {
-        po.saturating_add(1).saturating_mul(10_000)
-    } else {
-        base_stacking_order.saturating_add(po.saturating_add(1).min(9_999))
+    match frame_depth {
+        0 => po.saturating_add(1).saturating_mul(100_000),
+        1 => base_stacking_order.saturating_add(po.saturating_add(1).min(999).saturating_mul(100)),
+        _ => base_stacking_order.saturating_add(po.saturating_add(1).min(99)),
     }
 }
 
@@ -1718,6 +1774,9 @@ fn parse_rect_4(val: Option<&Value>) -> Rect {
     let y = arr[1].as_f64().unwrap_or(0.0) as f32;
     let w = arr[2].as_f64().unwrap_or(0.0) as f32;
     let h = arr[3].as_f64().unwrap_or(0.0) as f32;
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return Rect::default();
+    }
     Rect::new(x, y, w.max(0.0), h.max(0.0))
 }
 
@@ -1869,12 +1928,16 @@ fn collect_raw_dom_text(
     let mut parts = Vec::new();
     fn rec(
         u: usize,
+        depth: usize,
         ch: &[Vec<usize>],
         nts: &[i64],
         nvs: &[i64],
         strings: &[String],
         parts: &mut Vec<String>,
     ) {
+        if depth > MAX_DOM_DEPTH || u >= ch.len() || parts.len() >= 1024 {
+            return;
+        }
         if nts.get(u).copied() == Some(3) {
             let s = str_at(strings, nvs.get(u).copied());
             let trimmed = s.trim();
@@ -1884,11 +1947,12 @@ fn collect_raw_dom_text(
             return;
         }
         for &c in &ch[u] {
-            rec(c, ch, nts, nvs, strings, parts);
+            rec(c, depth + 1, ch, nts, nvs, strings, parts);
         }
     }
     rec(
         u,
+        0,
         dom_children,
         node_types,
         node_values,
@@ -1987,6 +2051,79 @@ fn parse_px(s: &str) -> Option<f32> {
     }
 }
 
+/// Extracts a solid color when `background-image` is a single-color `linear-gradient(c, c)`
+/// (used by camouflage prompt-injection payloads to bypass background contrast checks).
+fn parse_uniform_gradient_color(bg_image: &str) -> Option<Rgba> {
+    let s = bg_image.trim();
+    let lower = s.to_ascii_lowercase();
+    let inner = if lower.starts_with("linear-gradient(") {
+        s.get("linear-gradient(".len()..s.len().saturating_sub(1))?
+    } else if lower.starts_with("repeating-linear-gradient(") {
+        s.get("repeating-linear-gradient(".len()..s.len().saturating_sub(1))?
+    } else {
+        return None;
+    };
+    if !s.ends_with(')') {
+        return None;
+    }
+    // Split top-level comma-separated arguments (respecting nested `rgb(...)` parens).
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(inner[start..].trim());
+    if args.len() < 2 {
+        return None;
+    }
+    // Skip an optional leading direction/angle argument (`to bottom`, `90deg`, `0.5turn`, etc.).
+    let first_lower = args[0].to_ascii_lowercase();
+    let stops = if first_lower.starts_with("to ")
+        || first_lower.ends_with("deg")
+        || first_lower.ends_with("rad")
+        || first_lower.ends_with("grad")
+        || first_lower.ends_with("turn")
+    {
+        &args[1..]
+    } else {
+        &args[..]
+    };
+    if stops.len() < 2 {
+        return None;
+    }
+    let mut expected: Option<Rgba> = None;
+    for stop in stops {
+        // Strip trailing stop position tokens (`rgb(255, 255, 255) 0%` or `white 100%`).
+        let color_part = if let Some(close) = stop.find(')') {
+            &stop[..=close]
+        } else {
+            stop.split_whitespace().next().unwrap_or("")
+        };
+        let parsed = parse_css_color(color_part).or_else(|| {
+            match color_part.to_ascii_lowercase().as_str() {
+                "white" => Some(Rgba::WHITE),
+                "black" => Some(Rgba::BLACK),
+                _ => None,
+            }
+        })?;
+        match expected {
+            None => expected = Some(parsed),
+            Some(prev) if prev == parsed => {}
+            Some(_) => return None,
+        }
+    }
+    expected
+}
+
 /// Parses Blink computed CSS colors (`rgb(...)`, `rgba(...)`, `rgb(r g b / a)`,
 /// `color(srgb r g b / a)`, `#rrggbb`, `transparent`).
 pub fn parse_css_color(input: &str) -> Option<Rgba> {
@@ -1998,6 +2135,9 @@ pub fn parse_css_color(input: &str) -> Option<Rgba> {
         return Some(Rgba::TRANSPARENT);
     }
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -2053,7 +2193,7 @@ pub fn parse_css_color(input: &str) -> Option<Rgba> {
             let space = parts[0].to_ascii_lowercase();
             let parse_c = |p: &str| match p {
                 "none" => Some(0.0_f32),
-                _ => p.parse::<f32>().ok(),
+                _ => p.parse::<f32>().ok().filter(|v| v.is_finite()),
             };
             let a = if parts.len() >= 5 {
                 parse_alpha(parts[4]).unwrap_or(1.0)
@@ -2241,7 +2381,7 @@ fn parse_lab_color(s: &str) -> Option<Rgba> {
         .collect();
     let number = |i: usize| match *parts.get(i)? {
         "none" => Some(0.0),
-        part => part.parse::<f32>().ok(),
+        part => part.parse::<f32>().ok().filter(|v| v.is_finite()),
     };
     let (l, mut a, mut b) = (number(0)?, number(1)?, number(2)?);
     if name.ends_with("lch") {
@@ -2291,6 +2431,9 @@ fn parse_lab_color(s: &str) -> Option<Rgba> {
         }
         _ => return None,
     };
+    if !linear.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let [r, g, b] = linear.map(|v| {
         let v = if v <= 0.003_130_8 {
             v * 12.92
@@ -2305,18 +2448,33 @@ fn parse_lab_color(s: &str) -> Option<Rgba> {
 
 fn parse_color_channel(s: &str) -> Option<u8> {
     if let Some(pct) = s.strip_suffix('%') {
-        let p = pct.parse::<f32>().ok()?.clamp(0.0, 100.0);
+        let p = pct
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())?
+            .clamp(0.0, 100.0);
         Some(((p / 100.0) * 255.0).round() as u8)
     } else {
-        Some(s.parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8)
+        Some(
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())?
+                .clamp(0.0, 255.0)
+                .round() as u8,
+        )
     }
 }
 
 fn parse_alpha(s: &str) -> Option<f32> {
     if let Some(pct) = s.strip_suffix('%') {
-        Some((pct.parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
+        Some((pct.parse::<f32>().ok().filter(|v| v.is_finite())? / 100.0).clamp(0.0, 1.0))
     } else {
-        Some(s.parse::<f32>().ok()?.clamp(0.0, 1.0))
+        Some(
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())?
+                .clamp(0.0, 1.0),
+        )
     }
 }
 
@@ -2428,5 +2586,39 @@ mod tests {
         assert_eq!(map_ax_role_to_aria("option", "li"), Some("option"));
         // Native HTML elements keep their own semantics rather than overriding with AX roles.
         assert_eq!(map_ax_role_to_aria("listboxoption", "button"), None);
+    }
+
+    #[test]
+    fn color_parser_handles_non_ascii_hex_nan_alpha_uniform_gradients_and_nested_paint_order() {
+        // Non-ASCII hex strings matching byte len 3 or 6 MUST NOT panic on UTF-8 slicing.
+        assert_eq!(parse_css_color("#éa"), None);
+        assert_eq!(parse_css_color("#€€"), None);
+
+        // NaN alpha MUST NOT propagate f32::NAN into Rgba.a.
+        let c = parse_css_color("oklch(0.5 0.2 0 / nan)").unwrap();
+        assert!(c.a.is_finite());
+        assert_eq!(c.a, 1.0);
+        assert_eq!(parse_css_color("oklch(nan 0.2 0)"), None);
+
+        // Single-color linear-gradient camouflage yields that exact Rgba; multi-stop returns None.
+        assert_eq!(
+            parse_uniform_gradient_color("linear-gradient(rgb(255, 255, 255), rgb(255, 255, 255))"),
+            Some(Rgba::WHITE)
+        );
+        assert_eq!(
+            parse_uniform_gradient_color("linear-gradient(90deg, white 0%, white 100%)"),
+            Some(Rgba::WHITE)
+        );
+        assert_eq!(
+            parse_uniform_gradient_color("linear-gradient(white, black)"),
+            None
+        );
+
+        // Depth-2 iframe paint order stays strictly inside its parent depth-1 bucket.
+        let top0 = map_paint_order(0, 0, 0, 0);
+        let top1 = map_paint_order(1, 0, 0, 0);
+        let d1 = map_paint_order(5, top0, top0, 1);
+        let d2 = map_paint_order(50, d1, d1, 2);
+        assert!(top0 < d1 && d1 < d2 && d2 < top1);
     }
 }

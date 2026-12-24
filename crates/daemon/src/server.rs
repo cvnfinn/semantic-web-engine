@@ -33,6 +33,8 @@ use tokio::sync::{broadcast, Semaphore};
 static NEXT_WS_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_UNIX_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UNIX_CONNECTIONS: usize = 64;
+const MAX_WS_MESSAGE_BYTES: usize = 512 * 1024;
+const MAX_BATCH_OPS: usize = 128;
 const TAKEOVER_WS_COOKIE: &str = "swe_tk_ws";
 const TAKEOVER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -303,22 +305,40 @@ pub fn spawn_idle_throttler(
     })
 }
 
-/// Closes the tabs of runs that nobody continues.
+/// Closes the tabs of runs that nobody continues, dropping slow browser backends outside
+/// `Mutex<TabManager>` on a blocking thread so the Tokio runtime never stalls.
 pub fn spawn_run_sweeper(tabs: Arc<Mutex<TabManager>>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
-            lock_tabs(&tabs).close_idle_runs(now);
+            let removed = lock_tabs(&tabs).take_idle_run_entries(now);
+            if !removed.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || drop(removed)).await;
+            }
         }
     })
 }
 
 pub async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
     axum::serve(listener, app).await
+}
+
+pub async fn serve_http_with_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 pub fn build_router(state: DaemonState) -> Router {
@@ -596,6 +616,11 @@ async fn act_tab(
     if let Some(single) = req.op {
         ops.push(single);
     }
+    if ops.len() > MAX_BATCH_OPS {
+        return Err(ApiError(DaemonError::InvalidArgument(format!(
+            "batch exceeds maximum of {MAX_BATCH_OPS} operations"
+        ))));
+    }
     let approval = req.approval_token;
     let tabs = Arc::clone(&st.tabs);
     let res = run_blocking(move || {
@@ -867,7 +892,10 @@ async fn takeover_ws_upgrade(
         };
     }
     let (tab_id, bridge) = st.shared.takeover_bridge_for_token(&token)?;
-    Ok(ws.on_upgrade(move |socket| handle_takeover_ws(socket, st, token, tab_id, bridge)))
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_takeover_ws(socket, st, token, tab_id, bridge)))
 }
 
 async fn handle_takeover_ws(
@@ -1098,7 +1126,9 @@ async fn ws_upgrade(
     if let Err(resp) = check_same_origin(&headers) {
         return resp;
     }
-    ws.on_upgrade(move |socket| handle_ws(socket, st, id, query))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_ws(socket, st, id, query))
 }
 
 fn default_true() -> bool {
@@ -1509,6 +1539,19 @@ async fn handle_ws(socket: WebSocket, state: DaemonState, tab_id: String, query:
                                 approval_token,
                                 binary,
                             } => {
+                                if batch.len() > MAX_BATCH_OPS {
+                                    let _ = sender
+                                        .send(Message::Text(
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "message": format!("batch exceeds maximum of {MAX_BATCH_OPS} operations")
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                    continue;
+                                }
                                 let tabs_c = Arc::clone(&state.tabs);
                                 let tid = tab_id.clone();
                                 let res = run_blocking(move || {
@@ -1827,6 +1870,12 @@ pub async fn serve_unix_listener(
                             .and_then(|s| s.as_str())
                             .map(|s| s.to_string());
                         match ops {
+                            Ok(batch_ops) if batch_ops.len() > MAX_BATCH_OPS => {
+                                let msg = format!(
+                                    "{{\"error\":\"batch exceeds maximum of {MAX_BATCH_OPS} operations\"}}\n"
+                                );
+                                let _ = writer.write_all(msg.as_bytes()).await;
+                            }
                             Ok(batch_ops) => {
                                 let tabs_c = Arc::clone(&tabs_clone);
                                 let tid = tab_id.to_string();

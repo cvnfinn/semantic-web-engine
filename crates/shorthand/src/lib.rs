@@ -56,6 +56,9 @@ impl CompactGridEncoder {
         prefix: &str,
         out: &mut String,
     ) {
+        if indent > 128 {
+            return;
+        }
         let Some(node) = nodes.get(node_idx as usize) else {
             return;
         };
@@ -572,7 +575,7 @@ impl ShorthandEncoder for CompactGridEncoder {
                     " [batch: {}/{} halted — {}]",
                     b.completed,
                     b.total,
-                    sanitize_bare_label(reason)
+                    sanitize_halt_reason(reason)
                 );
             } else {
                 let _ = write!(out, " [batch: {}/{} ok]", b.completed, b.total);
@@ -623,22 +626,24 @@ impl ShorthandEncoder for CompactGridEncoder {
                                     escape_quoted(new, self.config.max_text_chars)
                                 );
                             }
-                            NodeFieldDelta::Checked { new } => {
-                                if let Some(b) = new {
+                            NodeFieldDelta::Checked { new } => match new {
+                                Some(b) => {
                                     let _ = write!(out, " checked={b}");
                                 }
-                            }
+                                None => out.push_str(" checked=none"),
+                            },
                             NodeFieldDelta::Disabled { new } => {
                                 let _ = write!(out, " disabled={new}");
                             }
                             NodeFieldDelta::Readonly { new } => {
                                 let _ = write!(out, " readonly={new}");
                             }
-                            NodeFieldDelta::Expanded { new } => {
-                                if let Some(b) = new {
+                            NodeFieldDelta::Expanded { new } => match new {
+                                Some(b) => {
                                     let _ = write!(out, " expanded={b}");
                                 }
-                            }
+                                None => out.push_str(" expanded=none"),
+                            },
                             NodeFieldDelta::Selected { new } => {
                                 let _ = write!(out, " selected={new}");
                             }
@@ -861,6 +866,32 @@ pub fn escape_url(url: &str) -> String {
     out
 }
 
+fn sanitize_halt_reason(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(120));
+    let mut prev_ws = false;
+    for ch in s.chars().take(120) {
+        if is_invisible_format_char(ch) {
+            continue;
+        }
+        if ch == '\n'
+            || ch == '\r'
+            || ch == '\t'
+            || ch == ' '
+            || ch == '\u{2028}'
+            || ch == '\u{2029}'
+        {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else if !ch.is_control() && !matches!(ch, '[' | ']') {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
 fn sanitize_bare_label(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(80));
     let mut prev_ws = false;
@@ -879,7 +910,9 @@ fn sanitize_bare_label(s: &str) -> String {
                 out.push(' ');
                 prev_ws = true;
             }
-        } else if !ch.is_control() && !matches!(ch, '[' | ']' | '(' | ')') {
+        } else if !ch.is_control()
+            && !matches!(ch, '[' | ']' | '(' | ')' | '"' | '\\' | ',' | '=' | '#')
+        {
             out.push(ch);
             prev_ws = false;
         }

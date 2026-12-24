@@ -60,11 +60,13 @@ pub fn user_cache_browsers_dir() -> Option<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-            return Some(
-                PathBuf::from(xdg)
-                    .join("semantic-web-engine")
-                    .join("browsers"),
-            );
+            if !xdg.is_empty() {
+                return Some(
+                    PathBuf::from(xdg)
+                        .join("semantic-web-engine")
+                        .join("browsers"),
+                );
+            }
         }
         std::env::var_os("HOME").map(|h| {
             PathBuf::from(h)
@@ -361,15 +363,38 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn probe_browser_version(path: &Path) -> Option<String> {
-    let out = Command::new(path).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(out) = child.stdout.take() {
+                    let _ = out.take(4096).read_to_string(&mut stdout);
+                }
+                let s = stdout.trim().to_string();
+                return (!s.is_empty()).then_some(s);
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 }
 

@@ -37,7 +37,7 @@ impl Rect {
 
     #[inline]
     pub fn area(&self) -> f32 {
-        if self.w <= 0.0 || self.h <= 0.0 {
+        if !self.w.is_finite() || !self.h.is_finite() || self.w <= 0.0 || self.h <= 0.0 {
             0.0
         } else {
             self.w * self.h
@@ -60,13 +60,24 @@ impl Rect {
     }
 
     pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.w.is_finite()
+            || !self.h.is_finite()
+            || !other.x.is_finite()
+            || !other.y.is_finite()
+            || !other.w.is_finite()
+            || !other.h.is_finite()
+        {
+            return None;
+        }
         let x1 = self.x.max(other.x);
         let y1 = self.y.max(other.y);
         let x2 = self.right().min(other.right());
         let y2 = self.bottom().min(other.bottom());
         let w = x2 - x1;
         let h = y2 - y1;
-        if w > 0.0 && h > 0.0 {
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
             Some(Rect::new(x1, y1, w, h))
         } else {
             None
@@ -75,7 +86,16 @@ impl Rect {
 
     #[inline]
     pub fn contains_point(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+        px.is_finite()
+            && py.is_finite()
+            && self.x.is_finite()
+            && self.y.is_finite()
+            && self.w.is_finite()
+            && self.h.is_finite()
+            && px >= self.x
+            && px <= self.right()
+            && py >= self.y
+            && py <= self.bottom()
     }
 
     pub fn quantize_grid(&self, viewport_w: f32, viewport_h: f32) -> GridRect {

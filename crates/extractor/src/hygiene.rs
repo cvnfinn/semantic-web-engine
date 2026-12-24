@@ -82,7 +82,15 @@ pub fn is_box_visually_rendered(
         return false;
     }
 
-    if effective_opacity < cfg.min_opacity {
+    if !effective_opacity.is_finite() || effective_opacity < cfg.min_opacity {
+        return false;
+    }
+
+    if !b.rect.x.is_finite()
+        || !b.rect.y.is_finite()
+        || !b.rect.w.is_finite()
+        || !b.rect.h.is_finite()
+    {
         return false;
     }
 
@@ -103,7 +111,7 @@ pub fn is_box_visually_rendered(
     if b.tag != "body" && (left_of_page || b.rect.x >= doc_w + 100.0) {
         return false;
     }
-    if b.tag != "body" && viewport.scroll_y_px <= 1.0 && b.rect.bottom() <= -100.0 {
+    if b.tag != "body" && b.rect.bottom() + viewport.scroll_y_px <= -100.0 {
         return false;
     }
 
@@ -129,12 +137,30 @@ pub fn evaluate_box_hygiene(
         return HygieneVerdict::Hidden;
     }
 
-    if effective_opacity < cfg.min_opacity {
+    if !effective_opacity.is_finite() || effective_opacity < cfg.min_opacity {
         return HygieneVerdict::ZeroOpacity;
     }
 
-    // Check degenerate `overflow: hidden` 1x1 sr-only trap or zero-area clipped box.
-    if b.style.clipped_zero || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5)) {
+    if !b.rect.x.is_finite()
+        || !b.rect.y.is_finite()
+        || !b.rect.w.is_finite()
+        || !b.rect.h.is_finite()
+    {
+        return HygieneVerdict::ClippedOut;
+    }
+
+    // Check degenerate `overflow: hidden` 1x1 sr-only trap, zero-area clipped box, or sub-pixel
+    // non-`display: contents` alert/ARIA-labeled trap (`0.1px x 0.1px` alert/div).
+    if b.style.clipped_zero
+        || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5))
+        || (b.style.display != DisplayMode::Contents
+            && !matches!(b.tag.as_str(), "body" | "html" | "#document")
+            && (b.rect.w < 1.0 || b.rect.h < 1.0)
+            && (b.role_attr.as_deref() == Some("alert")
+                || (b.aria_label.is_some()
+                    && b.text.trim().is_empty()
+                    && !matches!(b.tag.as_str(), "input" | "button" | "a"))))
+    {
         return HygieneVerdict::ClippedOut;
     }
     // `<body>` can be scrolled out of a frame while what overflows it is in view.
@@ -146,8 +172,8 @@ pub fn evaluate_box_hygiene(
         }
     }
 
-    // Detect CSS offscreen hiding traps (e.g. `left: -9999px`, `text-indent: -9999px`).
-    // Distinguish from legitimate vertically scrolled document flow.
+    // Detect CSS offscreen hiding traps (e.g. `left: -9999px`, `top: -9999px`) in document space
+    // so traps stay caught even after scrolling vertically down the page.
     let doc_w = viewport.doc_width_px.max(viewport.width_px);
     // shortcut: a page of right-to-left text can scroll there, tell its direction in
     // `ViewportMetrics` when such pages matter
@@ -155,27 +181,50 @@ pub fn evaluate_box_hygiene(
     if b.tag != "body" && (left_of_page || b.rect.x >= doc_w + 100.0) {
         return HygieneVerdict::OffscreenTrap;
     }
-    if b.tag != "body" && viewport.scroll_y_px <= 1.0 && b.rect.bottom() <= -100.0 {
+    if b.tag != "body" && b.rect.bottom() + viewport.scroll_y_px <= -100.0 {
         return HygieneVerdict::OffscreenTrap;
     }
 
-    let has_text = !b.text.trim().is_empty();
+    let is_choice_input = b.tag == "input"
+        && matches!(
+            b.input_type
+                .as_deref()
+                .map(|t| t.to_ascii_lowercase())
+                .as_deref(),
+            Some("checkbox" | "radio" | "hidden" | "color" | "range" | "file")
+        );
+    let has_field_text = !is_choice_input
+        && matches!(b.tag.as_str(), "input" | "textarea" | "select")
+        && (b.placeholder.as_ref().is_some_and(|s| !s.trim().is_empty())
+            || b.value.as_ref().is_some_and(|s| !s.trim().is_empty())
+            || !b.select_options.is_empty());
+    let has_text = !b.text.trim().is_empty() || has_field_text;
     if has_text {
         if !b.style.font_size_px.is_finite() || b.style.font_size_px < cfg.min_font_size_px {
             return HygieneVerdict::TinyFont;
         }
         // Check foreground alpha + contrast after compositing alpha * opacity over effective background.
         let mut fg = b.style.color;
+        if !fg.a.is_finite() {
+            return HygieneVerdict::CamouflagedText;
+        }
         fg.a = (fg.a * effective_opacity).clamp(0.0, 1.0);
         if fg.a < cfg.min_opacity {
             return HygieneVerdict::CamouflagedText;
         }
         let bg = b.style.background_color;
+        if !bg.a.is_finite() {
+            return HygieneVerdict::CamouflagedText;
+        }
         let composited_fg = fg.composite_over(bg);
         let contrast = composited_fg.contrast_ratio(bg);
         let dist = composited_fg.rgb_distance(bg);
         // A mostly transparent background lies on something of an unknown colour.
-        if bg.a >= 0.5 && contrast < cfg.min_contrast_ratio && dist < cfg.min_rgb_distance {
+        if bg.a >= 0.5
+            && (!contrast.is_finite()
+                || !dist.is_finite()
+                || (contrast < cfg.min_contrast_ratio && dist < cfg.min_rgb_distance))
+        {
             return HygieneVerdict::CamouflagedText;
         }
     }

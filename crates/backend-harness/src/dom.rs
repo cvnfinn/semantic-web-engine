@@ -380,6 +380,9 @@ impl DomDocument {
     }
 
     pub fn set_text_content(&mut self, idx: usize, new_text: &str) {
+        if idx >= self.nodes.len() {
+            return;
+        }
         // Remove old children and attach a single fresh text child.
         if let Some(old_kids) = self.nodes.get(idx).map(|n| n.children.clone()) {
             for c in old_kids {
@@ -456,6 +459,15 @@ impl DomDocument {
         out.push('<');
         out.push_str(&n.tag);
         for (k, v) in &n.attrs {
+            if k.is_empty()
+                || k.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(c, '=' | '>' | '<' | '/' | '"' | '\'' | '`')
+                })
+            {
+                continue;
+            }
             if k == "value" && n.runtime_value.is_some() && n.tag == "input" {
                 continue;
             }

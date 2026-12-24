@@ -386,10 +386,12 @@ dependencies = [
  "serde",
  "serde_json",
  "shorthand",
+ "tempfile",
  "tiktoken-rs",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

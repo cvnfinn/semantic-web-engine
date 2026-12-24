@@ -3,6 +3,7 @@ use semantic_ir::LoadingMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +29,7 @@ pub struct ProfileData {
 
 #[derive(Debug, Error)]
 pub enum ProfileError {
-    #[error("invalid profile name `{0}`: must be 1..=64 ASCII alphanumeric, `-`, or `_` chars")]
+    #[error("invalid profile name `{0}`: must be 1..=64 lowercase ASCII alphanumeric, `-`, or `_` chars and not a reserved device name")]
     InvalidName(String),
     #[error("profile I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -40,12 +41,14 @@ pub enum ProfileError {
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
     root_dir: PathBuf,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl ProfileStore {
     pub fn new(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
+            io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -54,11 +57,52 @@ impl ProfileStore {
             || name.len() > 64
             || !name
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
         {
             return Err(ProfileError::InvalidName(name.to_string()));
         }
+        // Reject Windows reserved device names so cross-platform profile/flow paths stay safe.
+        if matches!(
+            name,
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        ) {
+            return Err(ProfileError::InvalidName(name.to_string()));
+        }
         Ok(())
+    }
+
+    fn reject_symlink(path: &Path) -> Result<(), ProfileError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink at `{}`", path.display()),
+            )
+            .into()),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn path_for(&self, name: &str) -> Result<PathBuf, ProfileError> {
@@ -67,23 +111,40 @@ impl ProfileStore {
     }
 
     pub fn load_or_create(&self, name: &str) -> Result<ProfileData, ProfileError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path_for(name)?;
-        if path.exists() {
-            let text = std::fs::read_to_string(&path)?;
-            let mut data: ProfileData = serde_json::from_str(&text)?;
-            data.name = name.to_string();
-            Ok(data)
-        } else {
-            Ok(ProfileData {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        Self::reject_symlink(&self.root_dir)?;
+        Self::reject_symlink(parent)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("profile path `{}` must be a regular file", path.display()),
+                    )
+                    .into());
+                }
+                let text = std::fs::read_to_string(&path)?;
+                let mut data: ProfileData = serde_json::from_str(&text)?;
+                data.name = name.to_string();
+                Ok(data)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProfileData {
                 name: name.to_string(),
                 ..Default::default()
-            })
+            }),
+            Err(e) => Err(e.into()),
         }
     }
 
     pub fn save(&self, data: &ProfileData) -> Result<(), ProfileError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path_for(&data.name)?;
         let parent = path.parent().unwrap_or(Path::new("."));
+        Self::reject_symlink(&self.root_dir)?;
+        Self::reject_symlink(parent)?;
+        Self::reject_symlink(&path)?;
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
@@ -117,6 +178,10 @@ impl ProfileStore {
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
+        }
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -166,5 +231,43 @@ mod tests {
             Some(&LoadingMode::Full)
         );
         assert_eq!(loaded.cookies.get("bank.example").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_uppercase_reserved_names_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(tmp.path());
+
+        assert!(matches!(
+            ProfileStore::validate_name("Work"),
+            Err(ProfileError::InvalidName(_))
+        ));
+        for bad in ["con", "prn", "aux", "nul", "com1", "lpt9"] {
+            assert!(
+                matches!(
+                    ProfileStore::validate_name(bad),
+                    Err(ProfileError::InvalidName(_))
+                ),
+                "expected reserved name `{bad}` to be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let profiles_dir = tmp.path().join("profiles");
+            std::fs::create_dir_all(&profiles_dir).unwrap();
+            let outside = tmp.path().join("outside.json");
+            std::fs::write(&outside, "{}").unwrap();
+            std::os::unix::fs::symlink(&outside, profiles_dir.join("sym.json")).unwrap();
+            assert!(matches!(
+                store.load_or_create("sym"),
+                Err(ProfileError::Io(_))
+            ));
+            let p = ProfileData {
+                name: "sym".into(),
+                ..Default::default()
+            };
+            assert!(matches!(store.save(&p), Err(ProfileError::Io(_))));
+        }
     }
 }

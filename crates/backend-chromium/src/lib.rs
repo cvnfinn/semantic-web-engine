@@ -78,23 +78,25 @@ impl ChromiumBackend {
         let vh = pool.config().viewport_height.max(240);
 
         // For ephemeral tabs (`profile == None`), isolate cookies & storage in a disposable
-        // incognito BrowserContext so ephemeral tabs never leak state to each other.
+        // incognito BrowserContext — fail closed instead of silently sharing state if creation fails.
         let browser_context_id = if profile.is_none() && !browser.attached_external {
-            browser
-                .cdp
-                .send(
-                    None,
-                    "Target.createBrowserContext",
-                    // On a Chrome we launched, disposing on detach races with its exit and can cancel it.
-                    json!({ "disposeOnDetach": browser.attached_external }),
-                    Duration::from_secs(5),
-                )
-                .ok()
-                .and_then(|v| {
-                    v.get("browserContextId")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s.to_string())
-                })
+            let ctx = browser.cdp.send(
+                None,
+                "Target.createBrowserContext",
+                // On a Chrome we launched, disposing on detach races with its exit and can cancel it.
+                json!({ "disposeOnDetach": browser.attached_external }),
+                Duration::from_secs(5),
+            )?;
+            let ctx_id = ctx
+                .get("browserContextId")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BackendError::Unavailable(
+                        "Target.createBrowserContext returned no browserContextId".into(),
+                    )
+                })?;
+            Some(ctx_id.to_string())
         } else {
             None
         };
@@ -437,8 +439,16 @@ impl ChromiumBackend {
                 width_px,
                 height_px,
             } => {
-                let w = width_px.max(320.0).round() as u32;
-                let h = height_px.max(240.0).round() as u32;
+                let w = if width_px.is_finite() {
+                    width_px.clamp(320.0, 7680.0).round() as u32
+                } else {
+                    self.viewport_w as u32
+                };
+                let h = if height_px.is_finite() {
+                    height_px.clamp(240.0, 4320.0).round() as u32
+                } else {
+                    self.viewport_h as u32
+                };
                 self.viewport_w = w as f32;
                 self.viewport_h = h as f32;
                 if let Ok(mut vp) = self.event_state.viewport.lock() {
@@ -678,6 +688,11 @@ impl EngineBackend for ChromiumBackend {
         };
         self.sync_fetch_interception(target_mode);
         self.event_state.reset_network_tracking();
+        *self
+            .event_state
+            .expected_dialog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.logical_url_override = None;
         self.inline_html = None;
 
@@ -741,6 +756,11 @@ impl EngineBackend for ChromiumBackend {
         };
         self.sync_fetch_interception(target_mode);
         self.event_state.reset_network_tracking();
+        *self
+            .event_state
+            .expected_dialog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         // Ensure we have a clean frameId on about:blank before setting content natively.
         if self.main_frame_id.is_empty() {
@@ -796,6 +816,11 @@ impl EngineBackend for ChromiumBackend {
     }
 
     fn take_dialog(&mut self) -> Option<PageDialog> {
+        *self
+            .event_state
+            .expected_dialog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let last = &self.event_state.last_dialog;
         last.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -916,6 +941,16 @@ impl EngineBackend for ChromiumBackend {
     }
 
     fn set_site_loading_mode(&mut self, host_or_url: &str, mode: LoadingMode) {
+        let live_url = self.event_state.current_url();
+        let active_url = if self.logical_url_override.is_none()
+            && !live_url.is_empty()
+            && live_url != "about:blank"
+        {
+            self.current_url = live_url.clone();
+            live_url
+        } else {
+            self.current_url.clone()
+        };
         let new_effective = {
             let mut f = self
                 .event_state
@@ -924,7 +959,7 @@ impl EngineBackend for ChromiumBackend {
                 .unwrap_or_else(|e| e.into_inner());
             f.policy.set_site_mode(host_or_url, mode);
             let target_host = LeanLoaderPolicy::extract_host(host_or_url);
-            let cur_host = LeanLoaderPolicy::extract_host(&self.current_url);
+            let cur_host = LeanLoaderPolicy::extract_host(&active_url);
             if !self.takeover_active && !target_host.is_empty() && cur_host == target_host {
                 f.page_mode = mode;
                 Some(mode)

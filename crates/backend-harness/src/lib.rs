@@ -292,10 +292,13 @@ impl EngineBackend for HarnessBackend {
                             && !b.style.pointer_events_none
                             && modal_min_order.is_none_or(|m| b.style.stacking_order >= m)
                             && b.rect.contains_point(x_px, y_px)
+                    })
+                    .max_by_key(|b| b.style.stacking_order)
+                    .filter(|b| {
+                        !b.interactivity.disabled
                             && (b.interactivity.has_click_listener
                                 || matches!(b.tag.as_str(), "button" | "a" | "canvas"))
                     })
-                    .max_by_key(|b| b.style.stacking_order)
                     .map(|b| (b.key, b.tag.clone()));
                 if let Some((key, tag)) = hit {
                     if tag != "canvas" {
@@ -352,12 +355,23 @@ impl EngineBackend for HarnessBackend {
                             .and_then(|(i, _)| self.doc.nodes[idx].select_options.get(i).cloned())
                     })
                     .or_else(|| {
+                        if value.is_empty() {
+                            return None;
+                        }
                         let lv = value.to_ascii_lowercase();
                         self.doc.nodes[idx]
                             .select_options
                             .iter()
-                            .find(|o| o.to_ascii_lowercase().contains(&lv))
-                            .cloned()
+                            .enumerate()
+                            .find(|(i, o)| {
+                                !self.doc.nodes[idx]
+                                    .select_option_disabled
+                                    .get(*i)
+                                    .copied()
+                                    .unwrap_or(false)
+                                    && o.to_ascii_lowercase().contains(&lv)
+                            })
+                            .map(|(_, o)| o.clone())
                     });
                 let chosen = matched.ok_or_else(|| BackendError::InvalidAction {
                     key: target,
@@ -407,6 +421,12 @@ impl EngineBackend for HarnessBackend {
                 dx_px,
                 dy_px,
             } => {
+                if !dx_px.is_finite() || !dy_px.is_finite() {
+                    return Err(BackendError::InvalidAction {
+                        key: target.unwrap_or(backend_trait::RawNodeKey(0)),
+                        reason: "scroll deltas must be finite".into(),
+                    });
+                }
                 if let Some(target_key) = target {
                     let idx = self
                         .doc

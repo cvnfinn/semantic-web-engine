@@ -92,7 +92,16 @@ pub fn row_text(raw: &RawLayoutFrame, control: RawNodeKey) -> String {
         return String::new();
     };
     let inside = (row..boxes.len()).filter(|&i| common(boxes, i, row) == Some(row));
-    inside.map(|i| boxes[i].text.as_str()).collect()
+    let mut out = String::new();
+    for i in inside {
+        if !boxes[i].text.is_empty() {
+            if !out.is_empty() {
+                out.push('\u{1f}');
+            }
+            out.push_str(&boxes[i].text);
+        }
+    }
+    out
 }
 
 /// Text as it is compared. Without spaces, because a page may build `INV-2` from several texts.
@@ -793,25 +802,36 @@ fn is_cell(b: &RawLayoutBox) -> bool {
 /// Box `i` itself or its nearest ancestor that `fits`.
 fn closest(boxes: &[RawLayoutBox], i: usize, fits: fn(&RawLayoutBox) -> bool) -> Option<usize> {
     let mut at = Some(i);
-    while let Some(i) = at {
-        if fits(&boxes[i]) {
-            return at;
+    let mut steps = 0usize;
+    while let Some(idx) = at {
+        if steps >= boxes.len() {
+            break;
         }
-        at = boxes[i].parent;
+        steps += 1;
+        let b = boxes.get(idx)?;
+        if fits(b) {
+            return Some(idx);
+        }
+        at = b.parent;
     }
     None
 }
 
 /// The innermost box around both `a` and `b`. A box comes after the ones around it.
 fn common(boxes: &[RawLayoutBox], mut a: usize, mut b: usize) -> Option<usize> {
+    let mut steps = 0usize;
     while a != b {
+        if steps >= boxes.len() * 2 {
+            return None;
+        }
+        steps += 1;
         if a > b {
-            a = boxes[a].parent?;
+            a = boxes.get(a)?.parent?;
         } else {
-            b = boxes[b].parent?;
+            b = boxes.get(b)?.parent?;
         }
     }
-    Some(a)
+    (a < boxes.len()).then_some(a)
 }
 
 /// The same page with everything that is scrolled out of its container moved back inside it, so
@@ -820,10 +840,17 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
     let mut page = raw.clone();
     let (raw, boxes) = (&raw.boxes, &mut page.boxes);
     for i in 0..raw.len() {
-        boxes[i].clip_rect = None;
+        // Never unclip CSS `clipped_zero` traps or extreme offscreen `-9999px` hiding traps.
+        let is_offscreen_trap =
+            raw[i].rect.x <= -5000.0 || raw[i].rect.y <= -5000.0 || raw[i].rect.x >= 500_000.0;
         let mut up = raw[i].parent;
         let mut scrolled = false;
+        let mut steps = 0usize;
         while let Some(p) = up {
+            if steps >= raw.len() || p >= raw.len() {
+                break;
+            }
+            steps += 1;
             up = raw[p].parent;
             let frame = raw[p].tag == "iframe";
             let mut x = raw[p].interactivity.scrollable_x || frame;
@@ -847,6 +874,9 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
                 }
             }
             scrolled |= x || y;
+            if is_offscreen_trap || raw[i].style.clipped_zero {
+                continue;
+            }
             // A box comes after the ones around it, so that one is already in its place.
             let view = boxes[p].rect;
             let r = &mut boxes[i].rect;
@@ -856,6 +886,15 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
             if x {
                 r.x = r.x.min(view.right() - r.w).max(view.x);
             }
+        }
+        // Clear `clip_rect` for boxes brought into view from a scrollable/iframe ancestor OR
+        // Chrome `content-visibility: auto` unlaid-out sentinels (`Some(Rect::default())`),
+        // never for CSS-clipped (`clipped_zero`), non-scrollable `overflow:hidden`, or offscreen traps.
+        if (scrolled || raw[i].clip_rect == Some(Rect::default()))
+            && !is_offscreen_trap
+            && !raw[i].style.clipped_zero
+        {
+            boxes[i].clip_rect = None;
         }
     }
     page

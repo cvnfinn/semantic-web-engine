@@ -95,7 +95,9 @@ impl LeanFetchState {
                 self.stats.images_deferred = self.stats.images_deferred.saturating_add(1);
                 self.stats.estimated_bytes_saved =
                     self.stats.estimated_bytes_saved.saturating_add(120_000);
-                self.deferred_image_urls.insert(url.to_string());
+                if self.deferred_image_urls.len() < 4096 {
+                    self.deferred_image_urls.insert(url.to_string());
+                }
                 false
             }
             ResourceDecision::Block => {
@@ -160,12 +162,18 @@ pub fn build_fetch_patterns(
         if norm.is_empty() {
             continue;
         }
+        // Broad patterns cover subdomains, userinfo (`x@host`), explicit ports (`:443`), and
+        // trailing-dot FQDNs (`host.`); `should_continue` applies exact host matching.
         patterns.push(json!({
-            "urlPattern": format!("*://{norm}/*"),
+            "urlPattern": format!("*://*{norm}/*"),
             "requestStage": "Request"
         }));
         patterns.push(json!({
-            "urlPattern": format!("*://*.{norm}/*"),
+            "urlPattern": format!("*://*{norm}:*/*"),
+            "requestStage": "Request"
+        }));
+        patterns.push(json!({
+            "urlPattern": format!("*://*{norm}.*/*"),
             "requestStage": "Request"
         }));
     }
