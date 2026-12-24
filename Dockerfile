@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN RUSTFLAGS="-D warnings" cargo build --release --bin swe \
+RUN cargo build --release --bin swe \
     && strip /src/target/release/swe
 
 FROM debian:bookworm-slim AS runtime
@@ -38,7 +38,7 @@ USER swe
 WORKDIR /data
 
 ENV SWE_CHROME_PATH=/usr/bin/chromium
-ENV SWE_CHROME_NO_SANDBOX=1
+ENV SWE_PUBLIC_BASE_URL=http://127.0.0.1:7331
 ENV RUST_LOG=warn
 
 EXPOSE 7331

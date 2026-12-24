@@ -74,6 +74,10 @@ export function parseSwe1Frame(bytes: Uint8Array | ArrayBuffer): SweBinaryFrame;
 export interface SweClientOptions {
   authToken?: string;
   auth_token?: string;
+  /** Per-request timeout in milliseconds (defaults to 15000). */
+  timeoutMs?: number;
+  /** Optional parent AbortSignal applied to all requests from this client. */
+  signal?: AbortSignal;
 }
 
 export class SweClient {

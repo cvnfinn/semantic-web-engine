@@ -526,6 +526,8 @@ def main() -> None:
                     client.health()
                     break
                 time.sleep(0.05)
+            else:
+                raise RuntimeError("swe daemon failed to become healthy")
 
             total_native = 0
             total_attempted = 0
@@ -649,7 +651,11 @@ def main() -> None:
 
             pct_all = (100.0 * total_correct / total_native) if total_native else 0.0
             pct_att = (100.0 * total_correct / total_attempted) if total_attempted else 0.0
-            gate_pass = total_wrong == 0 and pct_all >= 85.0
+            gate_pass = (
+                total_wrong == 0
+                and pct_all >= 85.0
+                and refusals_passed == refusals_total
+            )
             print("\n" + "=" * 72)
             print(f"12-REAL-FORMS `fill_form` GATE SUMMARY (§8.3)")
             print(f"  Native controls set correctly : {total_correct}/{total_native} ({pct_all:.1f}%) [gate >= 85.0%]")
@@ -681,7 +687,11 @@ def main() -> None:
                 sys.exit(1)
         finally:
             proc.terminate()
-            proc.wait(10)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(5)
 
 
 if __name__ == "__main__":

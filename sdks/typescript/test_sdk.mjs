@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SweClient } from "./src/index.mjs";
+import { parseSwe1Frame, SweClient } from "./src/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -94,6 +94,15 @@ async function main() {
 
     // Security: file:// MUST be rejected!
     await assert.rejects(() => client.openTab({ url: "file:///etc/hosts" }), /HTTP 400/);
+
+    // Client-side SDK validation (non-http baseUrl, path traversal, peek handle, SWE1 frame)
+    assert.throws(() => new SweClient("file:///etc/passwd"), /http/);
+    await assert.rejects(() => client.snapshot(".."), /Invalid tabId/);
+    await assert.rejects(() => client.snapshot("t1/../health"), /Invalid tabId/);
+    await assert.rejects(() => client.peek(snap.tab_id, /** @type {any} */ ("../../t2/snapshot#")), /Invalid handle/);
+    await assert.rejects(() => client.peek(snap.tab_id, -1), /Invalid handle/);
+    assert.throws(() => parseSwe1Frame(new Uint8Array([0x53, 0x57, 0x45, 0x31, 99, 0, 0, 0, 0, 0])), /Unknown SWE1 frame kind/);
+    assert.throws(() => parseSwe1Frame(new Uint8Array([0x53, 0x57, 0x45, 0x31, 1, 0, 2, 0, 0, 0])), /exceeds maximum/);
 
     await client.closeTab(snap.tab_id);
     assert.deepEqual(await client.listTabs(), []);

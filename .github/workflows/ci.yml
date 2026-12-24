@@ -46,7 +46,7 @@ jobs:
             fi
           done
           if [ -z "$found" ]; then
-            echo "No working system Chrome/Chromium found; building swe and installing pinned chrome-headless-shell..."
+            echo "No working system Chrome/Chromium found; building swe and installing latest Stable chrome-headless-shell..."
             cargo build --release --bin swe
             ./target/release/swe setup --force --variant chrome-headless-shell
           fi
@@ -73,7 +73,7 @@ jobs:
       - name: Run TypeScript/JS SDK E2E tests & declaration typecheck
         run: |
           node sdks/typescript/test_sdk.mjs
-          npx --yes -p typescript@5.8.3 tsc --noEmit --strict --allowJs --checkJs sdks/typescript/src/index.d.ts
+          npx --yes -p typescript@5.8.3 tsc --noEmit --strict --allowJs --checkJs --target es2022 --module nodenext --moduleResolution nodenext sdks/typescript/src/index.mjs sdks/typescript/src/index.d.ts
 
       - name: Verify npx MCP launcher
         run: |
