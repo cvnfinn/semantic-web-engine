@@ -593,6 +593,7 @@ fn scrollable_container_scroll_and_live_dom_serialization_and_file_url_block() {
         .execute(EngineCommand::Fill {
             target: ta_key,
             value: "Updated review note".into(),
+            redact: false,
         })
         .unwrap();
     backend

@@ -11,8 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN RUSTFLAGS="-D warnings" cargo build --release --bin swe \
-    && strip /src/target/release/swe
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --bin swe \
+    && strip /src/target/release/swe \
+    && cp /src/target/release/swe /usr/local/bin/swe
 
 FROM debian:bookworm-slim AS runtime
 
@@ -32,13 +35,13 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin swe \
     && mkdir -p /data \
     && chown -R swe:swe /data
 
-COPY --from=builder /src/target/release/swe /usr/local/bin/swe
+COPY --from=builder /usr/local/bin/swe /usr/local/bin/swe
 
 USER swe
 WORKDIR /data
 
 ENV SWE_CHROME_PATH=/usr/bin/chromium
-ENV SWE_CHROME_NO_SANDBOX=1
+ENV SWE_PUBLIC_BASE_URL=http://127.0.0.1:7331
 ENV RUST_LOG=warn
 
 EXPOSE 7331

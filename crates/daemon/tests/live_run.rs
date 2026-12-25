@@ -100,7 +100,7 @@ impl Desk {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         let site_name = base.replace("http://", "").replace(['.', ':'], "_");
-        std::env::set_var(format!("SWE_SECRET_{site_name}_PIN"), "804417");
+        std::env::set_var(format!("SWE_SECRET_{site_name}__PIN"), "804417");
 
         let dir = tempfile::tempdir().unwrap();
         let tabs = Self::engine(&dir);
@@ -733,15 +733,15 @@ async fn a_secret_stays_on_its_site_and_in_its_field() {
         json!({"run_id": stop["run_id"], "from": 4, "patch": {"target": {"label": "Amount"}}});
     refused(&desk.run(ask), "secret");
 
-    // Another port is another site.
+    // Another port is another site: strict origin allowlisting blocks step 1 before loading the wrong port.
     let mut flow = good.clone();
     flow["origin"] = json!("http://127.0.0.1:1");
     std::fs::write(&file, flow.to_string()).unwrap();
-    refused(&desk.replay("", "B-3"), "SWE_SECRET_127_0_0_1_1_PIN");
-    std::env::set_var("SWE_SECRET_127_0_0_1_1_PIN", "804417");
+    refused(&desk.replay("", "B-3"), "SWE_SECRET_127_0_0_1_1__PIN");
+    std::env::set_var("SWE_SECRET_127_0_0_1_1__PIN", "804417");
     let stop = desk.replay("", "B-3");
     assert!(
-        stop["stopped_at"] == 4 && stop["reason"].as_str().unwrap().contains("another site"),
+        stop["stopped_at"] == 1 && stop["reason"].as_str().unwrap().contains("allowed_domains"),
         "{stop}"
     );
 

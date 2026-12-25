@@ -17,6 +17,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cvnfinn/semantic-web-engine"
 description = "Zero-overhead semantic web engine and MCP browser that streams compressed, occlusion-culled layout graphs and settled diffs to AI agents"
@@ -24,16 +25,16 @@ keywords = ["mcp", "browser", "llm", "cdp", "semantic-graph"]
 categories = ["web-programming", "command-line-utilities"]
 
 [workspace.dependencies]
-semantic-ir = { path = "crates/semantic-ir" }
-backend-trait = { path = "crates/backend-trait" }
-extractor = { path = "crates/extractor" }
-diff-engine = { path = "crates/diff-engine" }
-shorthand = { path = "crates/shorthand" }
-action-policy = { path = "crates/action-policy" }
-backend-harness = { path = "crates/backend-harness" }
-backend-chromium = { path = "crates/backend-chromium" }
-backend-servo = { path = "crates/backend-servo" }
-daemon = { path = "crates/daemon" }
+semantic-ir = { path = "crates/semantic-ir", version = "0.1.0" }
+backend-trait = { path = "crates/backend-trait", version = "0.1.0" }
+extractor = { path = "crates/extractor", version = "0.1.0" }
+diff-engine = { path = "crates/diff-engine", version = "0.1.0" }
+shorthand = { path = "crates/shorthand", version = "0.1.0" }
+action-policy = { path = "crates/action-policy", version = "0.1.0" }
+backend-harness = { path = "crates/backend-harness", version = "0.1.0" }
+backend-chromium = { path = "crates/backend-chromium", version = "0.1.0" }
+backend-servo = { path = "crates/backend-servo", version = "0.1.0" }
+daemon = { path = "crates/daemon", version = "0.1.0" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -56,4 +57,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3.20"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+ring = "0.17"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[profile.release]
+strip = "symbols"

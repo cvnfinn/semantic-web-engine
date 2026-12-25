@@ -9,6 +9,7 @@ import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from semantic_web_engine import SweClient
+from semantic_web_engine.client import parse_swe1_header
 
 
 def find_handle(shorthand: str, needle: str) -> int:
@@ -70,10 +71,15 @@ def main() -> None:
             tab_id = snap["tab_id"]
             assert "Checkout — Acme Store" in snap["shorthand"]
 
-            # Layer 1 SWE1 binary frame check
+            # Layer 1 SWE1 binary frame + plain text shorthand + WS URL helpers
             bin_frame = client.snapshot_binary(tab_id)
             assert bin_frame.kind == 1
             assert bin_frame.payload_len > 100
+            txt = client.snapshot_text(tab_id, timeout_s=5.0)
+            assert "Checkout — Acme Store" in txt
+            ws_u = client.ws_url(tab_id, binary=True, subscribe=True)
+            assert ws_u == f"ws://127.0.0.1:{port}/ws/{tab_id}?binary=true&subscribe=true", ws_u
+            assert "token=" not in ws_u
 
             # Surgical peek PNG check
             img_id = find_handle(snap["shorthand"], "coffee-grinder.jpg")
@@ -126,12 +132,58 @@ def main() -> None:
                 assert e.code == 400
                 assert "file" in str(e) and b"file" in e.read(), e
 
+            # Client-side SDK validation (non-http base_url, path traversal, peek handle, SWE1 frame)
+            for bad_url in ("file:///etc/passwd", "ftp://127.0.0.1:21", "not-a-url"):
+                try:
+                    SweClient(bad_url)
+                    raise AssertionError(f"expected ValueError for {bad_url!r}")
+                except ValueError:
+                    pass
+            for bad_id in ("..", ".", "t1/../../health", "t1?x=1"):
+                try:
+                    client.snapshot(bad_id)
+                    raise AssertionError(f"expected ValueError for tab_id={bad_id!r}")
+                except ValueError:
+                    pass
+            for bad_h in (-1, True, "../../t2/snapshot#"):
+                try:
+                    client.peek(tab_id, bad_h)  # type: ignore[arg-type]
+                    raise AssertionError(f"expected ValueError for handle={bad_h!r}")
+                except ValueError:
+                    pass
+            try:
+                parse_swe1_header(b"SWE1\x99\x00\x00\x00\x00\x00")
+                raise AssertionError("expected ValueError for unknown SWE1 kind")
+            except ValueError:
+                pass
+            try:
+                parse_swe1_header(b"SWE1\x01\x00\x02\x00\x00\x00")
+                raise AssertionError("expected ValueError for oversized SWE1 frame")
+            except ValueError:
+                pass
+
+            # `from_` keyword alias, positional dict payload, None stripping, and per-call timeout_s
+            try:
+                client.run(run_id="r_missing", from_=1, patch=None, timeout_s=5.0)
+                raise AssertionError("expected HTTP 409 for unknown run_id")
+            except urllib.error.HTTPError as e:
+                assert e.code == 409, e
+            try:
+                client.run({"run_id": "r_missing", "from": 1, "dismiss": None}, timeout_s=5.0)
+                raise AssertionError("expected HTTP 409 for dict run_id payload")
+            except urllib.error.HTTPError as e:
+                assert e.code == 409, e
+
             client.close_tab(tab_id)
             assert client.list_tabs() == []
             print("Python SDK live daemon E2E test: PASS")
         finally:
             proc.terminate()
-            proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

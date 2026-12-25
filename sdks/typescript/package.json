@@ -1,5 +1,5 @@
 {
-  "name": "@swe/client",
+  "name": "@semantic-web-engine/client",
   "version": "0.1.0",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -11,5 +11,19 @@
   "type": "module",
   "description": "Zero-dependency TypeScript/JavaScript client for the Semantic Web Engine daemon (shorthand + SWE1 binary IR)",
   "main": "./src/index.mjs",
-  "types": "./src/index.d.ts"
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/index.mjs",
+    "src/index.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.17.0"
+  }
 }

@@ -7,12 +7,17 @@ services:
     container_name: semantic-web-engine
     restart: unless-stopped
     shm_size: "1gb"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./docker/chrome-seccomp.json
     ports:
-      - "7331:7331"
+      - "127.0.0.1:7331:7331"
     environment:
-      # Set SWE_AUTH_TOKEN in your environment or .env file for bearer protection on remote hosts.
-      SWE_AUTH_TOKEN: "${SWE_AUTH_TOKEN:-}"
-      SWE_CHROME_NO_SANDBOX: "1"
+      # Required: set SWE_AUTH_TOKEN in your environment or .env file before starting.
+      SWE_AUTH_TOKEN: "${SWE_AUTH_TOKEN:?Set SWE_AUTH_TOKEN before starting Docker daemon}"
+      SWE_PUBLIC_BASE_URL: "${SWE_PUBLIC_BASE_URL:-http://127.0.0.1:7331}"
     volumes:
       - swe_data:/data
     healthcheck:

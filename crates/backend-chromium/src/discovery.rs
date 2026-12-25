@@ -29,6 +29,38 @@ pub struct ManagedBrowserManifest {
     pub executable_path: PathBuf,
 }
 
+/// Default user-private data directory (never CWD-relative `.swe-data`).
+pub fn default_user_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("semantic-web-engine");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("semantic-web-engine");
+        }
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(h)
+                .join(".local")
+                .join("state")
+                .join("semantic-web-engine");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(d).join("semantic-web-engine");
+        }
+    }
+    std::env::temp_dir().join("semantic-web-engine")
+}
+
 /// Default directory for `swe setup` managed Chrome-for-Testing binaries.
 pub fn default_browsers_dir(data_dir: Option<&Path>) -> PathBuf {
     if let Ok(env_dir) = std::env::var("SWE_BROWSERS_DIR") {
@@ -43,13 +75,13 @@ pub fn default_browsers_dir(data_dir: Option<&Path>) -> PathBuf {
     if let Some(cache) = user_cache_browsers_dir() {
         return cache;
     }
-    PathBuf::from(".swe-data").join("browsers")
+    default_user_data_dir().join("browsers")
 }
 
 pub fn user_cache_browsers_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
             PathBuf::from(h)
                 .join("Library")
                 .join("Caches")
@@ -60,13 +92,15 @@ pub fn user_cache_browsers_dir() -> Option<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-            return Some(
-                PathBuf::from(xdg)
-                    .join("semantic-web-engine")
-                    .join("browsers"),
-            );
+            if !xdg.is_empty() {
+                return Some(
+                    PathBuf::from(xdg)
+                        .join("semantic-web-engine")
+                        .join("browsers"),
+                );
+            }
         }
-        std::env::var_os("HOME").map(|h| {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
             PathBuf::from(h)
                 .join(".cache")
                 .join("semantic-web-engine")
@@ -75,11 +109,13 @@ pub fn user_cache_browsers_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA").map(|d| {
-            PathBuf::from(d)
-                .join("semantic-web-engine")
-                .join("browsers")
-        })
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                PathBuf::from(d)
+                    .join("semantic-web-engine")
+                    .join("browsers")
+            })
     }
 }
 
@@ -143,8 +179,68 @@ pub fn discover_browser(
 
 pub fn read_managed_manifest(browsers_dir: &Path) -> Option<ManagedBrowserManifest> {
     let manifest_path = browsers_dir.join("current.json");
-    let raw = std::fs::read_to_string(manifest_path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let manifest_lmeta = std::fs::symlink_metadata(&manifest_path).ok()?;
+    if manifest_lmeta.file_type().is_symlink() || !manifest_lmeta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if is_untrusted_unix_path(browsers_dir) || is_untrusted_unix_path(&manifest_path) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&manifest_path).ok()?;
+    let manifest: ManagedBrowserManifest = serde_json::from_str(&raw).ok()?;
+    let canon_root = std::fs::canonicalize(browsers_dir).ok()?;
+    let canon_exe = std::fs::canonicalize(&manifest.executable_path).ok()?;
+    if !canon_exe.starts_with(&canon_root) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        // Verify executable AND every intermediate directory from `canon_root` down to `canon_exe`.
+        let mut cur = canon_exe.as_path();
+        loop {
+            if is_untrusted_unix_path(cur) {
+                return None;
+            }
+            if cur == canon_root {
+                break;
+            }
+            cur = cur.parent()?;
+        }
+    }
+    Some(ManagedBrowserManifest {
+        executable_path: canon_exe,
+        ..manifest
+    })
+}
+
+#[cfg(unix)]
+fn current_process_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        tempfile::NamedTempFile::new()
+            .ok()
+            .and_then(|f| f.as_file().metadata().ok())
+            .map(|m| m.uid())
+    })
+}
+
+#[cfg(unix)]
+fn is_untrusted_unix_path(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true; // Fail closed on metadata error.
+    };
+    if (meta.permissions().mode() & 0o002) != 0 {
+        return true;
+    }
+    if let Some(euid) = current_process_uid() {
+        if meta.uid() != euid && meta.uid() != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn discover_system_browser() -> Option<DetectedBrowser> {
@@ -336,15 +432,38 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn probe_browser_version(path: &Path) -> Option<String> {
-    let out = Command::new(path).arg("--version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(out) = child.stdout.take() {
+                    let _ = out.take(4096).read_to_string(&mut stdout);
+                }
+                let s = stdout.trim().to_string();
+                return (!s.is_empty()).then_some(s);
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 }
 
@@ -377,6 +496,73 @@ mod tests {
         assert_eq!(
             probe_browser_version(&good_chrome).as_deref(),
             Some("Google Chrome 131.0.6778.85")
+        );
+    }
+
+    #[test]
+    fn managed_manifest_rejects_executable_outside_browsers_dir_and_world_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browsers_dir = tmp.path().join("browsers");
+        std::fs::create_dir_all(&browsers_dir).unwrap();
+        std::fs::set_permissions(&browsers_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outside_bin = tmp.path().join("evil-bin");
+        std::fs::write(&outside_bin, "#!/bin/sh\necho pwned\n").unwrap();
+        std::fs::set_permissions(&outside_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = ManagedBrowserManifest {
+            variant: "chrome".into(),
+            version: "131.0.0.0".into(),
+            platform: "mac-arm64".into(),
+            executable_path: outside_bin.clone(),
+        };
+        std::fs::write(
+            browsers_dir.join("current.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_managed_manifest(&browsers_dir).is_none(),
+            "manifest pointing outside browsers_dir MUST be rejected"
+        );
+
+        // Symlink inside browsers_dir pointing outside MUST also be rejected after canonicalize.
+        let escape_link = browsers_dir.join("chrome-link");
+        std::os::unix::fs::symlink(&outside_bin, &escape_link).unwrap();
+        let sym_manifest = ManagedBrowserManifest {
+            executable_path: escape_link,
+            ..manifest.clone()
+        };
+        std::fs::write(
+            browsers_dir.join("current.json"),
+            serde_json::to_string(&sym_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_managed_manifest(&browsers_dir).is_none(),
+            "manifest symlink escaping browsers_dir MUST be rejected"
+        );
+
+        // Valid contained non-world-writable binary succeeds.
+        let inside_bin = browsers_dir.join("chrome-inside");
+        std::fs::write(&inside_bin, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&inside_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_manifest = ManagedBrowserManifest {
+            executable_path: inside_bin.clone(),
+            ..manifest
+        };
+        std::fs::write(
+            browsers_dir.join("current.json"),
+            serde_json::to_string(&ok_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(read_managed_manifest(&browsers_dir).is_some());
+
+        // World-writable binary is rejected.
+        std::fs::set_permissions(&inside_bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            read_managed_manifest(&browsers_dir).is_none(),
+            "world-writable executable MUST be rejected"
         );
     }
 }

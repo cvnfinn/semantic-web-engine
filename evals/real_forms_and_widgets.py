@@ -357,9 +357,8 @@ def run_real_forms(client: SweClient) -> dict[str, Any]:
                     form_wrong += 1
                     wrong_controls += 1
                 else:
-                    # If fill_form succeeded without halt, readback already passed in Rust; count as ok_scrolled_out
-                    form_ok += 1
-                    ok_controls += 1
+                    # Do not silently inflate pass counts when a control could not be verified visually.
+                    field_checks[f["label"]] = f"unverified:{status}"
         client.close_tab(t)
 
         row = {
@@ -424,6 +423,8 @@ def main() -> None:
                     client.health()
                     break
                 time.sleep(0.05)
+            else:
+                raise RuntimeError("swe daemon failed to become healthy")
 
             print("=== PART A: 5 REAL COMPONENT LIBRARIES ===")
             widgets = run_widgets(client)
@@ -435,6 +436,7 @@ def main() -> None:
             summary = {"widgets": widgets, "forms": forms}
             if len(sys.argv) >= 3 and sys.argv[1] == "--json-out":
                 Path(sys.argv[2]).write_text(json.dumps(summary, indent=2) + "\n")
+            widgets_ok = all(v.get("passed") for v in widgets.values())
             print(
                 f"\nSUMMARY: widgets={sum(1 for v in widgets.values() if v.get('passed'))}/{len(widgets)} | "
                 f"forms={forms['forms_passed']}/{forms['forms_total']} | "
@@ -442,9 +444,15 @@ def main() -> None:
                 f"wrong_values={forms['wrong_values']} | atomic_refusal={forms['atomic_refusal_on_disabled_ok']} | "
                 f"gate_passed={forms['gate_passed']}"
             )
+            if not (widgets_ok and forms["gate_passed"]):
+                sys.exit(1)
         finally:
             proc.terminate()
-            proc.wait(10)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(5)
 
 
 if __name__ == "__main__":

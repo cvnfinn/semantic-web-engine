@@ -37,6 +37,17 @@ pub enum Visibility {
     Collapse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CssPosition {
+    #[default]
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputedStyleSummary {
     pub display: DisplayMode,
@@ -54,9 +65,22 @@ pub struct ComputedStyleSummary {
     /// True when this element or its backdrop paints an opaque cover over lower layers.
     pub is_opaque_backdrop: bool,
     pub overflow_hidden: bool,
+    /// Per-axis overflow clipping flags (`overflow-x`/`overflow-y` hidden/clip/scroll/auto).
+    #[serde(default)]
+    pub clips_x: bool,
+    #[serde(default)]
+    pub clips_y: bool,
+    /// True when clipped to zero area via `clip: rect(0,0,0,0)` or `clip-path: inset(50%)`/`circle(0px)`.
+    #[serde(default)]
+    pub clipped_zero: bool,
     pub pointer_events_none: bool,
     pub cursor_pointer: bool,
     pub position_fixed_or_sticky: bool,
+    #[serde(default)]
+    pub position: CssPosition,
+    /// True for elements promoted to the browser top layer (e.g. `dialog.showModal()`).
+    #[serde(default)]
+    pub is_top_layer: bool,
 }
 
 impl Default for ComputedStyleSummary {
@@ -73,9 +97,14 @@ impl Default for ComputedStyleSummary {
             stacking_order: 0,
             is_opaque_backdrop: false,
             overflow_hidden: false,
+            clips_x: false,
+            clips_y: false,
+            clipped_zero: false,
             pointer_events_none: false,
             cursor_pointer: false,
             position_fixed_or_sticky: false,
+            position: CssPosition::Static,
+            is_top_layer: false,
         }
     }
 }
@@ -105,6 +134,7 @@ pub struct RawLayoutBox {
     pub tag: String,
     pub role_attr: Option<String>,
     pub aria_label: Option<String>,
+    pub ax_name: Option<String>,
     pub aria_labelledby: Option<String>,
     pub aria_hidden: bool,
     pub aria_modal: bool,
@@ -115,6 +145,7 @@ pub struct RawLayoutBox {
     pub id_attr: Option<String>,
     pub name_attr: Option<String>,
     pub for_attr: Option<String>,
+    pub form_attr: Option<String>,
     pub classes: Vec<String>,
     /// Direct text content belonging to this node.
     pub text: String,
@@ -122,10 +153,14 @@ pub struct RawLayoutBox {
     pub placeholder: Option<String>,
     pub href: Option<String>,
     pub src: Option<String>,
+    #[serde(default)]
+    pub srcset: Option<String>,
     pub alt: Option<String>,
     pub title_attr: Option<String>,
     pub select_options: Vec<String>,
     pub select_option_values: Vec<String>,
+    #[serde(default)]
+    pub select_option_disabled: Vec<bool>,
     /// Exact CSS pixel box in viewport coordinates (`y` already offset by `scroll_y_px`).
     pub rect: Rect,
     /// Effective clipping rectangle inherited from `overflow: hidden/scroll/clip` ancestors.
@@ -133,6 +168,9 @@ pub struct RawLayoutBox {
     pub style: ComputedStyleSummary,
     pub interactivity: InteractivitySignals,
     pub frame_origin: Option<String>,
+    /// Shadow root scope id (`0` = light DOM of the enclosing document; `> 0` = distinct ShadowRoot).
+    #[serde(default)]
+    pub shadow_scope: u32,
     /// True when the Smart Lean Loader skipped fetching the media/image bytes.
     pub is_skipped_asset: bool,
 }
@@ -145,6 +183,7 @@ impl Default for RawLayoutBox {
             tag: "div".to_string(),
             role_attr: None,
             aria_label: None,
+            ax_name: None,
             aria_labelledby: None,
             aria_hidden: false,
             aria_modal: false,
@@ -155,21 +194,25 @@ impl Default for RawLayoutBox {
             id_attr: None,
             name_attr: None,
             for_attr: None,
+            form_attr: None,
             classes: Vec::new(),
             text: String::new(),
             value: None,
             placeholder: None,
             href: None,
             src: None,
+            srcset: None,
             alt: None,
             title_attr: None,
             select_options: Vec::new(),
             select_option_values: Vec::new(),
+            select_option_disabled: Vec::new(),
             rect: Rect::default(),
             clip_rect: None,
             style: ComputedStyleSummary::default(),
             interactivity: InteractivitySignals::default(),
             frame_origin: None,
+            shadow_scope: 0,
             is_skipped_asset: false,
         }
     }
@@ -197,6 +240,9 @@ pub struct RawLayoutFrame {
     pub pending_mutations: u32,
     pub active_animations: u32,
     pub last_mutation_ms: u64,
+    /// Document identity that changes on top-level navigation / reload, used to invalidate stale `#id` handles.
+    #[serde(default)]
+    pub document_id: Option<String>,
 }
 
 /// Resource classification for the Smart Lean Loader.
@@ -313,7 +359,13 @@ impl LeanLoaderPolicy {
     }
 
     pub fn is_tracker_url(&self, resource_url: &str) -> bool {
-        let Ok(parsed) = url::Url::parse(resource_url) else {
+        let trimmed = resource_url.trim();
+        let normalized = if trimmed.starts_with("//") {
+            format!("https:{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        let Ok(parsed) = url::Url::parse(&normalized) else {
             return false;
         };
         let Some(host) = parsed.host_str() else {
@@ -373,6 +425,8 @@ pub enum EngineCommand {
     Fill {
         target: RawNodeKey,
         value: String,
+        #[serde(default)]
+        redact: bool,
     },
     Select {
         target: RawNodeKey,
@@ -507,6 +561,10 @@ pub trait TakeoverBridge: Send + Sync {
     fn latest_frame(&self) -> Option<TakeoverFrame>;
     fn send_input(&self, event: TakeoverInputEvent) -> Result<(), BackendError>;
     fn viewport_size(&self) -> (u32, u32);
+    /// Ref-counted screencast viewer registration (starts screencast on 0 -> 1).
+    fn acquire_screencast_viewer(&self) {}
+    /// Ref-counted screencast viewer release (stops screencast on 1 -> 0).
+    fn release_screencast_viewer(&self) {}
 }
 
 #[derive(Debug, Error)]
@@ -522,6 +580,9 @@ pub enum BackendError {
     #[error("backend unavailable: {0}")]
     Unavailable(String),
 }
+
+/// Thread-safe callback used to validate navigation URLs at the network layer (CDP `Fetch`).
+pub type UrlGuard = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Clean swap boundary between Phase 1 (`backend-harness`) and Phase 2 (`backend-servo`).
 ///
@@ -587,6 +648,14 @@ pub trait EngineBackend: Send {
     fn set_takeover_active(&mut self, active: bool);
 
     fn is_takeover_active(&self) -> bool;
+
+    /// Install a network-layer URL guard checked on `Document` navigations/redirects.
+    fn set_url_guard(&mut self, _guard: Option<UrlGuard>) {}
+
+    /// True when the current document was injected via `load_html` with a logical URL override.
+    fn is_inline_html(&self) -> bool {
+        false
+    }
 
     /// Optional HTML representation for human Live Takeover preview / debugging.
     fn current_html(&self) -> Option<String> {

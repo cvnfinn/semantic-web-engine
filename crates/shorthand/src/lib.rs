@@ -47,6 +47,7 @@ impl CompactGridEncoder {
         Self { config }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn format_node_tree(
         &self,
         nodes: &[SemanticNode],
@@ -54,8 +55,12 @@ impl CompactGridEncoder {
         vp: &ViewportMetrics,
         indent: usize,
         prefix: &str,
+        visited: &mut std::collections::HashSet<u32>,
         out: &mut String,
     ) {
+        if indent > 128 || !visited.insert(node_idx) {
+            return;
+        }
         let Some(node) = nodes.get(node_idx as usize) else {
             return;
         };
@@ -121,7 +126,7 @@ impl CompactGridEncoder {
                 } else {
                     out.push_str(" {\n");
                     for &cid in &node.children {
-                        self.format_node_tree(nodes, cid, vp, indent + 1, "", out);
+                        self.format_node_tree(nodes, cid, vp, indent + 1, "", visited, out);
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
@@ -212,10 +217,15 @@ impl CompactGridEncoder {
                 }
                 if let Some(ref val) = node.value {
                     if !val.is_empty() {
+                        let shown = if kind == semantic_ir::InputKind::Password {
+                            "[redacted]"
+                        } else {
+                            val.as_str()
+                        };
                         let _ = write!(
                             out,
                             " val={}",
-                            escape_quoted(val, self.config.max_value_chars)
+                            escape_quoted(shown, self.config.max_value_chars)
                         );
                     }
                 }
@@ -296,7 +306,7 @@ impl CompactGridEncoder {
                 } else {
                     let _ = writeln!(out, " @{},{} {}x{} {{", g.x, g.y, g.w, g.h);
                     for &cid in &node.children {
-                        self.format_node_tree(nodes, cid, vp, indent + 1, "", out);
+                        self.format_node_tree(nodes, cid, vp, indent + 1, "", visited, out);
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
@@ -333,7 +343,16 @@ impl CompactGridEncoder {
 
     fn format_added_subtree(&self, subtree: &NodeSubtree, vp: &ViewportMetrics, out: &mut String) {
         let mut buf = String::new();
-        self.format_node_tree(&subtree.nodes, subtree.root_index, vp, 0, "", &mut buf);
+        let mut visited = std::collections::HashSet::new();
+        self.format_node_tree(
+            &subtree.nodes,
+            subtree.root_index,
+            vp,
+            0,
+            "",
+            &mut visited,
+            &mut buf,
+        );
         for (idx, line) in buf.lines().enumerate() {
             if idx == 0 {
                 let _ = writeln!(out, "+ {line}");
@@ -411,10 +430,15 @@ impl CompactGridEncoder {
                 }
                 if let Some(ref val) = node.value {
                     if !val.is_empty() {
+                        let shown = if kind == semantic_ir::InputKind::Password {
+                            "[redacted]"
+                        } else {
+                            val.as_str()
+                        };
                         let _ = write!(
                             out,
                             " val={}",
-                            escape_quoted(val, self.config.max_value_chars)
+                            escape_quoted(shown, self.config.max_value_chars)
                         );
                     }
                 }
@@ -536,8 +560,17 @@ impl ShorthandEncoder for CompactGridEncoder {
             }
         }
 
+        let mut visited = std::collections::HashSet::new();
         for &root_idx in &frame.roots {
-            self.format_node_tree(&frame.nodes, root_idx, &frame.viewport, 0, "", &mut out);
+            self.format_node_tree(
+                &frame.nodes,
+                root_idx,
+                &frame.viewport,
+                0,
+                "",
+                &mut visited,
+                &mut out,
+            );
         }
 
         if !frame.offscreen.below.is_empty() || frame.offscreen.below_count > 0 {
@@ -572,7 +605,7 @@ impl ShorthandEncoder for CompactGridEncoder {
                     " [batch: {}/{} halted — {}]",
                     b.completed,
                     b.total,
-                    sanitize_bare_label(reason)
+                    sanitize_halt_reason(reason)
                 );
             } else {
                 let _ = write!(out, " [batch: {}/{} ok]", b.completed, b.total);
@@ -623,22 +656,59 @@ impl ShorthandEncoder for CompactGridEncoder {
                                     escape_quoted(new, self.config.max_text_chars)
                                 );
                             }
-                            NodeFieldDelta::Checked { new } => {
-                                if let Some(b) = new {
-                                    let _ = write!(out, " checked={b}");
+                            NodeFieldDelta::Role { new } => {
+                                let _ = write!(out, " role={new:?}");
+                            }
+                            NodeFieldDelta::Href { new } => match new {
+                                Some(h) => {
+                                    let _ = write!(out, " href={}", escape_quoted(h, 96));
+                                }
+                                None => out.push_str(" href=none"),
+                            },
+                            NodeFieldDelta::Placeholder { new } => match new {
+                                Some(p) => {
+                                    let _ = write!(
+                                        out,
+                                        " placeholder={}",
+                                        escape_quoted(p, self.config.max_value_chars)
+                                    );
+                                }
+                                None => out.push_str(" placeholder=none"),
+                            },
+                            NodeFieldDelta::Clues { new } => {
+                                if new.is_empty() {
+                                    out.push_str(" clues=none");
+                                } else {
+                                    let _ = write!(out, " (clues: {})", format_clues(new, 48));
                                 }
                             }
+                            NodeFieldDelta::Checked { new } => match new {
+                                Some(b) => {
+                                    let _ = write!(out, " checked={b}");
+                                }
+                                None => out.push_str(" checked=none"),
+                            },
                             NodeFieldDelta::Disabled { new } => {
                                 let _ = write!(out, " disabled={new}");
                             }
                             NodeFieldDelta::Readonly { new } => {
                                 let _ = write!(out, " readonly={new}");
                             }
-                            NodeFieldDelta::Expanded { new } => {
-                                if let Some(b) = new {
+                            NodeFieldDelta::Focused { new } => {
+                                let _ = write!(out, " focused={new}");
+                            }
+                            NodeFieldDelta::Required { new } => {
+                                let _ = write!(out, " required={new}");
+                            }
+                            NodeFieldDelta::SkippedAsset { new } => {
+                                let _ = write!(out, " skipped_asset={new}");
+                            }
+                            NodeFieldDelta::Expanded { new } => match new {
+                                Some(b) => {
                                     let _ = write!(out, " expanded={b}");
                                 }
-                            }
+                                None => out.push_str(" expanded=none"),
+                            },
                             NodeFieldDelta::Selected { new } => {
                                 let _ = write!(out, " selected={new}");
                             }
@@ -652,6 +722,13 @@ impl ShorthandEncoder for CompactGridEncoder {
                                 }
                                 out.push(']');
                             }
+                            NodeFieldDelta::Reparented { new_parent_path } => match new_parent_path
+                            {
+                                Some(p) => {
+                                    let _ = write!(out, " in={}", sanitize_bare_label(p));
+                                }
+                                None => out.push_str(" in=root"),
+                            },
                             NodeFieldDelta::Moved { new_rect_px } => {
                                 let g = new_rect_px
                                     .quantize_grid(diff.viewport.width_px, diff.viewport.height_px);
@@ -805,8 +882,8 @@ pub fn escape_quoted(input: &str, max_chars: usize) -> String {
                     count += 1;
                 }
             }
-            c if c.is_control() => {
-                // Drop remaining ASCII/Unicode control chars silently.
+            c if c.is_control() || is_invisible_format_char(c) => {
+                // Drop remaining ASCII/Unicode control & invisible format chars silently.
             }
             c => {
                 out.push(c);
@@ -825,10 +902,33 @@ pub fn escape_quoted(input: &str, max_chars: usize) -> String {
     out
 }
 
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F..=0x1160
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xE0000..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
 /// Sanitizes URLs emitted unquoted in headers so whitespace/newlines can never inject DSL lines.
 pub fn escape_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len().min(200));
     for ch in url.chars().take(200) {
+        if is_invisible_format_char(ch) {
+            continue;
+        }
         if ch.is_control() || ch.is_whitespace() || ch == '\u{2028}' || ch == '\u{2029}' {
             out.push_str(&format!("%{:02X}", ch as u32));
         } else {
@@ -838,10 +938,13 @@ pub fn escape_url(url: &str) -> String {
     out
 }
 
-fn sanitize_bare_label(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(80));
+fn sanitize_halt_reason(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(120));
     let mut prev_ws = false;
-    for ch in s.chars().take(80) {
+    for ch in s.chars().take(120) {
+        if is_invisible_format_char(ch) {
+            continue;
+        }
         if ch == '\n'
             || ch == '\r'
             || ch == '\t'
@@ -853,7 +956,35 @@ fn sanitize_bare_label(s: &str) -> String {
                 out.push(' ');
                 prev_ws = true;
             }
-        } else if !ch.is_control() && !matches!(ch, '[' | ']' | '(' | ')') {
+        } else if !ch.is_control() && !matches!(ch, '[' | ']') {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn sanitize_bare_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(80));
+    let mut prev_ws = false;
+    for ch in s.chars().take(80) {
+        if is_invisible_format_char(ch) {
+            continue;
+        }
+        if ch == '\n'
+            || ch == '\r'
+            || ch == '\t'
+            || ch == ' '
+            || ch == '\u{2028}'
+            || ch == '\u{2029}'
+        {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else if !ch.is_control()
+            && !matches!(ch, '[' | ']' | '(' | ')' | '"' | '\\' | ',' | '=' | '#')
+        {
             out.push(ch);
             prev_ws = false;
         }
@@ -1318,6 +1449,116 @@ mod tests {
         assert!(
             !encoded.contains("lnk \"\""),
             "should never emit opaque empty link quotes:\n{encoded}"
+        );
+    }
+
+    #[test]
+    fn redacts_password_inputs_and_guards_against_cycles_and_dags() {
+        let frame = SemanticFrame {
+            version: 1,
+            timestamp_ms: 1,
+            url: "https://auth.example/login".into(),
+            title: "Login".into(),
+            origin: "https://auth.example".into(),
+            viewport: ViewportMetrics::default(),
+            loading_mode: LoadingMode::Lean,
+            nodes: vec![
+                SemanticNode {
+                    ir_id: 0,
+                    stable_key: 1,
+                    handle: None,
+                    role: SemanticRole::Region(RegionKind::Form),
+                    label: "Login".into(),
+                    value: None,
+                    placeholder: None,
+                    options: vec![],
+                    clues: vec![],
+                    rect_px: Rect::new(0.0, 0.0, 400.0, 200.0),
+                    z_index: 0,
+                    stacking_layer: 1,
+                    state: NodeState::default(),
+                    href: None,
+                    frame_origin: None,
+                    parent: None,
+                    // Intentional cycle (0) + duplicate child (1, 1) to test visited guard.
+                    children: vec![0, 1, 1, 2],
+                },
+                SemanticNode {
+                    ir_id: 1,
+                    stable_key: 2,
+                    handle: Some(1),
+                    role: SemanticRole::Input(InputKind::Password),
+                    label: "Password".into(),
+                    value: Some("hunter2-secret".into()),
+                    placeholder: None,
+                    options: vec![],
+                    clues: vec![],
+                    rect_px: Rect::new(10.0, 20.0, 200.0, 32.0),
+                    z_index: 0,
+                    stacking_layer: 2,
+                    state: NodeState::default(),
+                    href: None,
+                    frame_origin: None,
+                    parent: Some(0),
+                    children: vec![],
+                },
+                SemanticNode {
+                    ir_id: 2,
+                    stable_key: 3,
+                    handle: None,
+                    role: SemanticRole::Region(RegionKind::Row),
+                    label: String::new(),
+                    value: None,
+                    placeholder: None,
+                    options: vec![],
+                    clues: vec![],
+                    rect_px: Rect::new(10.0, 70.0, 300.0, 32.0),
+                    z_index: 0,
+                    stacking_layer: 3,
+                    state: NodeState::default(),
+                    href: None,
+                    frame_origin: None,
+                    parent: Some(0),
+                    children: vec![3],
+                },
+                SemanticNode {
+                    ir_id: 3,
+                    stable_key: 4,
+                    handle: Some(2),
+                    role: SemanticRole::Input(InputKind::Password),
+                    label: "PIN".into(),
+                    value: Some("987654".into()),
+                    placeholder: None,
+                    options: vec![],
+                    clues: vec![],
+                    rect_px: Rect::new(10.0, 70.0, 100.0, 32.0),
+                    z_index: 0,
+                    stacking_layer: 4,
+                    state: NodeState::default(),
+                    href: None,
+                    frame_origin: None,
+                    parent: Some(2),
+                    children: vec![],
+                },
+            ],
+            roots: vec![0],
+            occluded_regions: vec![],
+            offscreen: OffscreenSummary::default(),
+            hygiene: HygieneReport::default(),
+        };
+        let encoded = CompactGridEncoder::default().encode_frame(&frame);
+        assert!(
+            !encoded.contains("hunter2-secret"),
+            "leaked password:\n{encoded}"
+        );
+        assert!(
+            !encoded.contains("987654"),
+            "leaked inline password:\n{encoded}"
+        );
+        assert_eq!(
+            encoded.matches("val=\"[redacted]\"").count(),
+            2,
+            "expected two redacted password values (with duplicate child suppressed):\n{encoded}"
         );
     }
 }

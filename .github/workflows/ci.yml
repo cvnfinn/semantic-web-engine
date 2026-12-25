@@ -9,26 +9,29 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
+permissions:
+  contents: read
+
 jobs:
   rust-core-and-live-chrome:
     name: Rust fmt, clippy, unit & live Chromium tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo registry & build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Ensure Chrome / Chromium is available for live CDP tests
         run: |
@@ -43,7 +46,7 @@ jobs:
             fi
           done
           if [ -z "$found" ]; then
-            echo "No working system Chrome/Chromium found; building swe and installing pinned chrome-headless-shell..."
+            echo "No working system Chrome/Chromium found; building swe and installing latest Stable chrome-headless-shell..."
             cargo build --release --bin swe
             ./target/release/swe setup --force --variant chrome-headless-shell
           fi
@@ -59,39 +62,47 @@ jobs:
       - name: Verify swe setup --check-only
         run: ./target/release/swe setup --check-only
 
-      - name: Run Python SDK E2E tests
-        run: python3 sdks/python/test_sdk.py
+      - name: Run Python SDK E2E tests & verify pyproject.toml
+        run: |
+          python3 -c "import tomllib; d = tomllib.load(open('sdks/python/pyproject.toml','rb')); assert d['project']['name'] == 'semantic-web-engine'"
+          python3 sdks/python/test_sdk.py
+
+      - name: Run saved-task flow eval suite (56 cases)
+        env:
+          SWE_CHROME_NO_SANDBOX: "1"
+        run: python3 evals/run_flows.py
 
       - name: Setup Node.js for TS SDK & MCP launcher checks
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
 
       - name: Run TypeScript/JS SDK E2E tests & declaration typecheck
         run: |
           node sdks/typescript/test_sdk.mjs
-          npx --yes -p typescript tsc --noEmit --strict --allowJs --checkJs sdks/typescript/src/index.d.ts
+          npx --yes -p typescript@5.8.3 tsc --noEmit --strict --allowJs --checkJs --target es2022 --module nodenext --moduleResolution nodenext sdks/typescript/src/index.mjs sdks/typescript/src/index.d.ts
 
       - name: Verify npx MCP launcher
         run: |
           node --check packages/mcp-launcher/bin/swe-mcp.mjs
+          node --test packages/mcp-launcher/test/swe-mcp.test.mjs
           node packages/mcp-launcher/bin/swe-mcp.mjs --print-bin
 
   deterministic-local-eval:
     name: Head-to-Head Local Eval (SWE vs Playwright)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build release swe
         run: cargo build --release --bin swe
 
       - name: Install Python Playwright + Chromium
         run: |
-          python3 -m pip install --upgrade playwright
+          python3 -m pip install "playwright==1.51.0"
           python3 -m playwright install --with-deps chromium
 
       - name: Run deterministic local head-to-head eval pack
@@ -101,16 +112,49 @@ jobs:
           ./target/release/swe setup --variant chrome-headless-shell
           python3 evals/run_eval.py --mode deterministic --category local
 
+  macos-build-and-unit-tests:
+    name: macOS build & unit tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run Rust unit & integration tests (non-Chrome)
+        run: cargo test --workspace --lib
+
+      - name: Build release binary on macOS
+        run: cargo build --release --locked --bin swe
+
   docker-build-check:
-    name: Docker image build check
+    name: Docker image build & smoke test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: false
-          load: false
+          load: true
+          tags: swe:ci-smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke-test daemon container (/health + bearer auth)
+        run: |
+          set -euo pipefail
+          cid="$(docker run -d --rm -p 127.0.0.1:17339:7331 -e SWE_AUTH_TOKEN=ci-smoke-token swe:ci-smoke)"
+          trap 'docker stop "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:17339/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:17339/health | grep -q '"status":"ok"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17339/tabs)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-smoke-token' http://127.0.0.1:17339/tabs)" = "200"

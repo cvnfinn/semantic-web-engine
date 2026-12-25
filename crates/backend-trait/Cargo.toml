@@ -2,6 +2,7 @@
 name = "backend-trait"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -9,5 +10,5 @@ repository.workspace = true
 semantic-ir.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true }
+tokio = { version = "1.50", default-features = false, features = ["sync"] }
 url.workspace = true

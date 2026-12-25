@@ -29,7 +29,9 @@ use takeover::ChromiumTakeoverBridge;
 pub use discovery::{discover_browser, BrowserSource, DetectedBrowser};
 pub use input::is_same;
 pub use launcher::{ChromiumConfig as Config, ChromiumPool as Pool};
-pub use setup::{install_chrome_for_testing, SetupResult, SetupVariant};
+pub use setup::{
+    install_chrome_for_testing, install_chrome_for_testing_with_sha256, SetupResult, SetupVariant,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendMode {
@@ -61,7 +63,6 @@ pub struct ChromiumBackend {
     logical_url_override: Option<String>,
     inline_html: Option<String>,
     takeover_active: bool,
-    fetch_enabled: bool,
     targets: HashMap<RawNodeKey, NodeTargetInfo>,
 }
 
@@ -76,23 +77,25 @@ impl ChromiumBackend {
         let vh = pool.config().viewport_height.max(240);
 
         // For ephemeral tabs (`profile == None`), isolate cookies & storage in a disposable
-        // incognito BrowserContext so ephemeral tabs never leak state to each other.
+        // incognito BrowserContext — fail closed instead of silently sharing state if creation fails.
         let browser_context_id = if profile.is_none() && !browser.attached_external {
-            browser
-                .cdp
-                .send(
-                    None,
-                    "Target.createBrowserContext",
-                    // On a Chrome we launched, disposing on detach races with its exit and can cancel it.
-                    json!({ "disposeOnDetach": browser.attached_external }),
-                    Duration::from_secs(5),
-                )
-                .ok()
-                .and_then(|v| {
-                    v.get("browserContextId")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s.to_string())
-                })
+            let ctx = browser.cdp.send(
+                None,
+                "Target.createBrowserContext",
+                // On a Chrome we launched, disposing on detach races with its exit and can cancel it.
+                json!({ "disposeOnDetach": browser.attached_external }),
+                Duration::from_secs(5),
+            )?;
+            let ctx_id = ctx
+                .get("browserContextId")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BackendError::Unavailable(
+                        "Target.createBrowserContext returned no browserContextId".into(),
+                    )
+                })?;
+            Some(ctx_id.to_string())
         } else {
             None
         };
@@ -165,13 +168,28 @@ impl ChromiumBackend {
                 return Err(e);
             }
         };
-        let session_id = attached
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                BackendError::Unavailable("Target.attachToTarget returned no sessionId".into())
-            })?
-            .to_string();
+        let session_id = match attached.get("sessionId").and_then(|v| v.as_str()) {
+            Some(sid) if !sid.is_empty() => sid.to_string(),
+            _ => {
+                let _ = browser.cdp.send(
+                    None,
+                    "Target.closeTarget",
+                    json!({ "targetId": target_id }),
+                    Duration::from_secs(2),
+                );
+                if let Some(ref ctx_id) = browser_context_id {
+                    let _ = browser.cdp.send(
+                        None,
+                        "Target.disposeBrowserContext",
+                        json!({ "browserContextId": ctx_id }),
+                        Duration::from_secs(2),
+                    );
+                }
+                return Err(BackendError::Unavailable(
+                    "Target.attachToTarget returned no sessionId".into(),
+                ));
+            }
+        };
 
         let initial_mode = lean_policy.default_mode;
         let event_state = Arc::new(SessionEventState::new(
@@ -284,7 +302,6 @@ impl ChromiumBackend {
             logical_url_override: None,
             inline_html: None,
             takeover_active: false,
-            fetch_enabled: false,
             targets: HashMap::new(),
         };
 
@@ -299,30 +316,40 @@ impl ChromiumBackend {
             .into_iter()
             .map(|c| c.session_id)
             .collect();
-        if mode == LoadingMode::Lean && !self.takeover_active {
-            let patterns = {
-                let f = self
-                    .event_state
-                    .fetch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                build_fetch_patterns(&f.policy)
-            };
+        let lean_on = mode == LoadingMode::Lean && !self.takeover_active;
+        let (patterns, want_fetch) = {
+            let f = self
+                .event_state
+                .fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let guard_on = f.url_guard.is_some();
+            (
+                build_fetch_patterns(&f.policy, lean_on, guard_on),
+                lean_on || guard_on,
+            )
+        };
+        if want_fetch {
             let res = self.browser.cdp.send(
                 Some(&self.session_id),
                 "Fetch.enable",
                 json!({ "patterns": patterns }),
                 Duration::from_secs(5),
             );
-            self.fetch_enabled = res.is_ok();
-            for csid in child_sids {
-                let _ = self.browser.cdp.send_fire_and_forget(
-                    Some(&csid),
-                    "Fetch.enable",
-                    json!({ "patterns": patterns }),
-                );
+            let enabled = res.is_ok();
+            self.event_state
+                .fetch_enabled
+                .store(enabled, Ordering::SeqCst);
+            if enabled {
+                for csid in child_sids {
+                    let _ = self.browser.cdp.send_fire_and_forget(
+                        Some(&csid),
+                        "Fetch.enable",
+                        json!({ "patterns": patterns }),
+                    );
+                }
             }
-        } else if self.fetch_enabled {
+        } else if self.event_state.fetch_enabled.load(Ordering::SeqCst) {
             let _ = self.browser.cdp.send(
                 Some(&self.session_id),
                 "Fetch.disable",
@@ -335,7 +362,9 @@ impl ChromiumBackend {
                         .cdp
                         .send_fire_and_forget(Some(&csid), "Fetch.disable", json!({}));
             }
-            self.fetch_enabled = false;
+            self.event_state
+                .fetch_enabled
+                .store(false, Ordering::SeqCst);
         }
     }
 
@@ -428,8 +457,16 @@ impl ChromiumBackend {
                 width_px,
                 height_px,
             } => {
-                let w = width_px.max(320.0).round() as u32;
-                let h = height_px.max(240.0).round() as u32;
+                let w = if width_px.is_finite() {
+                    width_px.clamp(320.0, 7680.0).round() as u32
+                } else {
+                    self.viewport_w as u32
+                };
+                let h = if height_px.is_finite() {
+                    height_px.clamp(240.0, 4320.0).round() as u32
+                } else {
+                    self.viewport_h as u32
+                };
                 self.viewport_w = w as f32;
                 self.viewport_h = h as f32;
                 if let Ok(mut vp) = self.event_state.viewport.lock() {
@@ -475,7 +512,11 @@ impl ChromiumBackend {
                 input::dispatch_click_at(&self.browser.cdp, &self.session_id, x_px, y_px)?;
                 self.wait_for_action_settle(prev_load, prev_nav);
             }
-            EngineCommand::Fill { target, value } => {
+            EngineCommand::Fill {
+                target,
+                value,
+                redact,
+            } => {
                 let info = self.resolve_target(target)?;
                 if !input::dispatch_fill_target(
                     &self.browser.cdp,
@@ -485,6 +526,7 @@ impl ChromiumBackend {
                     self.viewport_w,
                     self.viewport_h,
                     expected,
+                    redact,
                 )? {
                     return Ok(false);
                 }
@@ -595,6 +637,12 @@ impl ChromiumBackend {
 
 impl Drop for ChromiumBackend {
     fn drop(&mut self) {
+        self.event_state
+            .takeover_active
+            .store(false, Ordering::SeqCst);
+        if let Ok(mut latest) = self.event_state.latest_frame.lock() {
+            *latest = None;
+        }
         if self.takeover_active {
             let _ = self.browser.cdp.send_fire_and_forget(
                 Some(&self.session_id),
@@ -602,16 +650,18 @@ impl Drop for ChromiumBackend {
                 json!({}),
             );
         }
-        for child in self.event_state.child_sessions_snapshot() {
-            self.browser.cdp.unregister_session(&child.session_id);
-        }
-        self.browser.cdp.unregister_session(&self.session_id);
+        // Close the target BEFORE unregistering session handlers so any `beforeunload` dialog
+        // fired during `Target.closeTarget` is still auto-accepted instead of hanging teardown.
         let _ = self.browser.cdp.send(
             None,
             "Target.closeTarget",
             json!({ "targetId": self.target_id }),
             Duration::from_secs(2),
         );
+        for child in self.event_state.child_sessions_snapshot() {
+            self.browser.cdp.unregister_session(&child.session_id);
+        }
+        self.browser.cdp.unregister_session(&self.session_id);
         if let Some(ref ctx_id) = self.browser_context_id {
             let _ = self.browser.cdp.send(
                 None,
@@ -634,6 +684,24 @@ impl EngineBackend for ChromiumBackend {
             return self.load_html(canonical, &html);
         }
 
+        // Enforce strict scheme hygiene directly at the backend boundary so `javascript:`,
+        // `file://`, `chrome://`, and `data:` cannot bypass the zero-JS invariant or read local files.
+        let parsed = url::Url::parse(url).map_err(|_| BackendError::NavigationFailed {
+            url: url.to_string(),
+            reason: "invalid navigation URL".into(),
+        })?;
+        let scheme_ok = matches!(parsed.scheme(), "http" | "https")
+            || (parsed.scheme() == "about" && parsed.as_str() == "about:blank");
+        if !scheme_ok {
+            return Err(BackendError::NavigationFailed {
+                url: url.to_string(),
+                reason: format!(
+                    "URL scheme `{}` is not permitted by Chromium backend (only http, https, about:blank)",
+                    parsed.scheme()
+                ),
+            });
+        }
+
         let target_mode = {
             let mut f = self
                 .event_state
@@ -645,6 +713,11 @@ impl EngineBackend for ChromiumBackend {
         };
         self.sync_fetch_interception(target_mode);
         self.event_state.reset_network_tracking();
+        *self
+            .event_state
+            .expected_dialog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.logical_url_override = None;
         self.inline_html = None;
 
@@ -672,6 +745,19 @@ impl EngineBackend for ChromiumBackend {
         }
 
         self.wait_for_navigation_settle(prev_load_seq, Duration::from_secs(12));
+        if let Some((blocked_url, reason)) = self
+            .event_state
+            .fetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_blocked_document
+            .clone()
+        {
+            return Err(BackendError::NavigationFailed {
+                url: blocked_url,
+                reason,
+            });
+        }
         let live_url = self.event_state.current_url();
         self.current_url = if !live_url.is_empty() && live_url != "about:blank" {
             live_url
@@ -695,6 +781,11 @@ impl EngineBackend for ChromiumBackend {
         };
         self.sync_fetch_interception(target_mode);
         self.event_state.reset_network_tracking();
+        *self
+            .event_state
+            .expected_dialog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
 
         // Ensure we have a clean frameId on about:blank before setting content natively.
         if self.main_frame_id.is_empty() {
@@ -727,6 +818,7 @@ impl EngineBackend for ChromiumBackend {
         )?;
 
         self.wait_for_navigation_settle(prev_load_seq, Duration::from_secs(3));
+        self.event_state.nav_gen.fetch_add(1, Ordering::SeqCst);
         self.current_url = url.to_string();
         self.logical_url_override = Some(url.to_string());
         self.inline_html = Some(html.to_string());
@@ -750,6 +842,11 @@ impl EngineBackend for ChromiumBackend {
     }
 
     fn take_dialog(&mut self) -> Option<PageDialog> {
+        *self
+            .event_state
+            .expected_dialog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let last = &self.event_state.last_dialog;
         last.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -765,6 +862,11 @@ impl EngineBackend for ChromiumBackend {
         };
         let last_mut = self.event_state.last_mutation_ms.load(Ordering::SeqCst);
         let child_sessions = self.event_state.child_sessions_snapshot();
+        let nav_gen = self.event_state.nav_gen.load(Ordering::SeqCst);
+        let doc_id = self
+            .document_id()
+            .map(|loader| format!("{loader}:{nav_gen}"))
+            .or_else(|| Some(format!("gen:{nav_gen}")));
 
         let snap = capture_native_snapshot(
             &self.browser.cdp,
@@ -777,7 +879,24 @@ impl EngineBackend for ChromiumBackend {
             &deferred_urls,
             self.logical_url_override.as_deref(),
             last_mut,
+            doc_id,
+            nav_gen,
         )?;
+        if snap.actual_url.starts_with("chrome-error://") {
+            if let Some((blocked_url, reason)) = self
+                .event_state
+                .fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_blocked_document
+                .clone()
+            {
+                return Err(BackendError::NavigationFailed {
+                    url: blocked_url,
+                    reason,
+                });
+            }
+        }
         self.targets = snap.targets;
         self.current_url = snap.actual_url.clone();
         self.event_state.set_current_url(&snap.actual_url);
@@ -855,6 +974,16 @@ impl EngineBackend for ChromiumBackend {
     }
 
     fn set_site_loading_mode(&mut self, host_or_url: &str, mode: LoadingMode) {
+        let live_url = self.event_state.current_url();
+        let active_url = if self.logical_url_override.is_none()
+            && !live_url.is_empty()
+            && live_url != "about:blank"
+        {
+            self.current_url = live_url.clone();
+            live_url
+        } else {
+            self.current_url.clone()
+        };
         let new_effective = {
             let mut f = self
                 .event_state
@@ -863,7 +992,7 @@ impl EngineBackend for ChromiumBackend {
                 .unwrap_or_else(|e| e.into_inner());
             f.policy.set_site_mode(host_or_url, mode);
             let target_host = LeanLoaderPolicy::extract_host(host_or_url);
-            let cur_host = LeanLoaderPolicy::extract_host(&self.current_url);
+            let cur_host = LeanLoaderPolicy::extract_host(&active_url);
             if !self.takeover_active && !target_host.is_empty() && cur_host == target_host {
                 f.page_mode = mode;
                 Some(mode)
@@ -881,6 +1010,9 @@ impl EngineBackend for ChromiumBackend {
             return;
         }
         self.takeover_active = active;
+        self.event_state
+            .takeover_active
+            .store(active, Ordering::SeqCst);
         if active {
             {
                 let mut f = self
@@ -891,33 +1023,45 @@ impl EngineBackend for ChromiumBackend {
                 f.page_mode = LoadingMode::Full;
             }
             self.sync_fetch_interception(LoadingMode::Full);
-            let (vw, vh) = (self.viewport_w as u32, self.viewport_h as u32);
-            let _ = self.browser.cdp.send(
-                Some(&self.session_id),
-                "Page.startScreencast",
-                json!({
-                    "format": "jpeg",
-                    "quality": 75,
-                    "maxWidth": vw,
-                    "maxHeight": vh,
-                    "everyNthFrame": 1
-                }),
-                Duration::from_secs(5),
-            );
-            // Prime an immediate visual frame so static pages render instantaneously on connect.
+            // Prime one immediate visual frame so newly attached viewers see the page right away;
+            // continuous `Page.startScreencast` starts only when a viewer attaches via
+            // `TakeoverBridge::acquire_screencast_viewer` and stops when the last viewer drops.
             self.takeover_bridge.prime_initial_frame();
+            if self.event_state.screencast_viewers.load(Ordering::SeqCst) > 0 {
+                let (vw, vh) = (self.viewport_w as u32, self.viewport_h as u32);
+                let _ = self.browser.cdp.send(
+                    Some(&self.session_id),
+                    "Page.startScreencast",
+                    json!({
+                        "format": "jpeg",
+                        "quality": 75,
+                        "maxWidth": vw,
+                        "maxHeight": vh,
+                        "everyNthFrame": 1
+                    }),
+                    Duration::from_secs(5),
+                );
+            }
         } else {
+            self.event_state
+                .screencast_viewers
+                .store(0, Ordering::SeqCst);
             let _ = self.browser.cdp.send(
                 Some(&self.session_id),
                 "Page.stopScreencast",
                 json!({}),
                 Duration::from_secs(5),
             );
+            if let Ok(mut latest) = self.event_state.latest_frame.lock() {
+                *latest = None;
+            }
             // Refresh `self.current_url` from live CDP navigation state (in case the human navigated
             // across hosts during Live Takeover!) so per-site loading overrides apply accurately.
             let live_url = self.event_state.current_url();
-            if !live_url.is_empty() && live_url != "about:blank" {
+            if !live_url.is_empty() && live_url != "about:blank" && live_url != self.current_url {
                 self.current_url = live_url;
+                self.inline_html = None;
+                self.logical_url_override = None;
             }
             let restored = {
                 let mut f = self
@@ -935,6 +1079,23 @@ impl EngineBackend for ChromiumBackend {
 
     fn is_takeover_active(&self) -> bool {
         self.takeover_active
+    }
+
+    fn set_url_guard(&mut self, guard: Option<backend_trait::UrlGuard>) {
+        let mode = {
+            let mut f = self
+                .event_state
+                .fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            f.url_guard = guard;
+            f.page_mode
+        };
+        self.sync_fetch_interception(mode);
+    }
+
+    fn is_inline_html(&self) -> bool {
+        self.logical_url_override.is_some()
     }
 
     fn current_html(&self) -> Option<String> {
@@ -965,6 +1126,7 @@ pub struct RouterBackend {
     lean_policy: LeanLoaderPolicy,
     viewport_w: f32,
     viewport_h: f32,
+    url_guard: Option<backend_trait::UrlGuard>,
     active: Box<dyn EngineBackend>,
     active_is_chromium: bool,
 }
@@ -1029,6 +1191,7 @@ impl RouterBackend {
             lean_policy,
             viewport_w: vw,
             viewport_h: vh,
+            url_guard: None,
             active,
             active_is_chromium,
         })
@@ -1056,6 +1219,9 @@ impl RouterBackend {
             if self.active.is_takeover_active() {
                 next.set_takeover_active(true);
             }
+            if let Some(ref g) = self.url_guard {
+                next.set_url_guard(Some(Arc::clone(g)));
+            }
             self.active = Box::new(next);
             self.active_is_chromium = true;
         } else if !want_chromium && self.active_is_chromium && url.starts_with("fixture://") {
@@ -1063,6 +1229,9 @@ impl RouterBackend {
                 HarnessBackend::new(self.viewport_w, self.viewport_h, self.lean_policy.clone());
             if self.active.is_takeover_active() {
                 next.set_takeover_active(true);
+            }
+            if let Some(ref g) = self.url_guard {
+                next.set_url_guard(Some(Arc::clone(g)));
             }
             self.active = Box::new(next);
             self.active_is_chromium = false;
@@ -1164,6 +1333,15 @@ impl EngineBackend for RouterBackend {
 
     fn is_takeover_active(&self) -> bool {
         self.active.is_takeover_active()
+    }
+
+    fn set_url_guard(&mut self, guard: Option<backend_trait::UrlGuard>) {
+        self.url_guard = guard.clone();
+        self.active.set_url_guard(guard);
+    }
+
+    fn is_inline_html(&self) -> bool {
+        self.active.is_inline_html()
     }
 
     fn current_html(&self) -> Option<String> {

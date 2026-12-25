@@ -160,9 +160,9 @@ pub fn run_benchmarks(iterations: usize) -> BenchmarkSuiteReport {
     }
 
     // Benchmark 100 live tabs creation, extraction & real process RSS memory delta
-    let tmp_dir = std::env::temp_dir().join("swe_bench_profiles");
+    let tmp_dir = tempfile::tempdir().expect("create temp bench dir");
     let rss_before_kb = read_process_rss_kb();
-    let mut mgr = TabManager::new(&tmp_dir, 100);
+    let mut mgr = TabManager::new(tmp_dir.path(), 100);
     let t_tabs = Instant::now();
     for i in 0..100 {
         let url = targets[i % targets.len()].1;
@@ -177,7 +177,7 @@ pub fn run_benchmarks(iterations: usize) -> BenchmarkSuiteReport {
     // Keep `mgr` alive until after RSS measurement!
     assert_eq!(mgr.tab_count(), 100);
     drop(mgr);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir);
 
     BenchmarkSuiteReport {
         iterations: iters,

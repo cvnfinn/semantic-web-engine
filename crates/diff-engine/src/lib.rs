@@ -46,6 +46,7 @@ pub enum IngestOutcome {
 pub struct SettleDiffEngine {
     pub config: DiffConfig,
     baseline: Option<SemanticFrame>,
+    pending_meaningful: Option<SemanticFrame>,
     pending_latest: Option<SemanticFrame>,
     burst_start_ms: Option<u64>,
     last_meaningful_ms: Option<u64>,
@@ -57,6 +58,7 @@ impl SettleDiffEngine {
         Self {
             config,
             baseline: None,
+            pending_meaningful: None,
             pending_latest: None,
             burst_start_ms: None,
             last_meaningful_ms: None,
@@ -70,6 +72,7 @@ impl SettleDiffEngine {
 
     pub fn reset(&mut self) {
         self.baseline = None;
+        self.pending_meaningful = None;
         self.pending_latest = None;
         self.burst_start_ms = None;
         self.last_meaningful_ms = None;
@@ -91,6 +94,7 @@ impl SettleDiffEngine {
         let mut diff = compute_semantic_diff(&prev, &frame, settled_ms, batch, &self.config);
         diff.suppressed_noise_events += self.suppressed_noise_events;
         self.suppressed_noise_events = 0;
+        self.pending_meaningful = None;
         self.pending_latest = None;
         self.burst_start_ms = None;
         self.last_meaningful_ms = None;
@@ -123,6 +127,7 @@ impl SettleDiffEngine {
             );
             diff.suppressed_noise_events += self.suppressed_noise_events;
             self.suppressed_noise_events = 0;
+            self.pending_meaningful = None;
             self.pending_latest = None;
             self.burst_start_ms = None;
             self.last_meaningful_ms = None;
@@ -130,8 +135,9 @@ impl SettleDiffEngine {
             return IngestOutcome::Urgent(diff);
         }
 
-        // Compare incoming tick against most recent observed frame (or baseline if idle) to detect noise.
-        let reference = self.pending_latest.as_ref().unwrap_or(baseline);
+        // Compare incoming tick against most recent meaningful frame (or baseline if idle) so
+        // cumulative micro-shifts aren't masked while keeping `pending_latest` fresh.
+        let reference = self.pending_meaningful.as_ref().unwrap_or(baseline);
         let tick_diff = compute_semantic_diff(reference, &frame, 0, None, &self.config);
         let tick_meaningful = !tick_diff.ops.is_empty();
         self.suppressed_noise_events += tick_diff.suppressed_noise_events;
@@ -141,9 +147,13 @@ impl SettleDiffEngine {
                 self.burst_start_ms = Some(now_ms);
             }
             self.last_meaningful_ms = Some(now_ms);
+            self.pending_meaningful = Some(frame.clone());
             self.pending_latest = Some(frame);
         } else {
             self.suppressed_noise_events += 1;
+            if self.burst_start_ms.is_some() {
+                self.pending_latest = Some(frame);
+            }
         }
 
         // Check settle conditions: quiet window reached OR max_settle_wait_ms ceiling hit.
@@ -154,6 +164,7 @@ impl SettleDiffEngine {
             if quiet_elapsed >= self.config.quiet_window_ms
                 || total_elapsed >= self.config.max_settle_wait_ms
             {
+                self.pending_meaningful = None;
                 let latest = self.pending_latest.take().unwrap();
                 let mut net_diff =
                     compute_semantic_diff(baseline, &latest, total_elapsed, None, &self.config);
@@ -192,6 +203,7 @@ impl SettleDiffEngine {
         {
             return None;
         }
+        self.pending_meaningful = None;
         let latest = self.pending_latest.take()?;
         let mut net_diff =
             compute_semantic_diff(baseline, &latest, total_elapsed, None, &self.config);
@@ -258,14 +270,34 @@ fn compute_semantic_diff_with_alerts(
             continue;
         };
         let mut deltas = Vec::new();
-        if prev_node.value != next_node.value {
-            deltas.push(NodeFieldDelta::Value {
-                new: next_node.value.clone(),
-            });
+        let prev_val = redacted_value(prev_node.role, prev_node.value.as_ref());
+        let next_val = redacted_value(next_node.role, next_node.value.as_ref());
+        if prev_val != next_val {
+            deltas.push(NodeFieldDelta::Value { new: next_val });
         }
         if prev_node.label != next_node.label {
             deltas.push(NodeFieldDelta::Label {
                 new: next_node.label.clone(),
+            });
+        }
+        if prev_node.role != next_node.role {
+            deltas.push(NodeFieldDelta::Role {
+                new: next_node.role,
+            });
+        }
+        if prev_node.href != next_node.href {
+            deltas.push(NodeFieldDelta::Href {
+                new: next_node.href.clone(),
+            });
+        }
+        if prev_node.placeholder != next_node.placeholder {
+            deltas.push(NodeFieldDelta::Placeholder {
+                new: next_node.placeholder.clone(),
+            });
+        }
+        if prev_node.clues != next_node.clues {
+            deltas.push(NodeFieldDelta::Clues {
+                new: next_node.clues.clone(),
             });
         }
         if prev_node.state.checked != next_node.state.checked {
@@ -283,6 +315,21 @@ fn compute_semantic_diff_with_alerts(
                 new: next_node.state.readonly,
             });
         }
+        if prev_node.state.focused != next_node.state.focused {
+            deltas.push(NodeFieldDelta::Focused {
+                new: next_node.state.focused,
+            });
+        }
+        if prev_node.state.required != next_node.state.required {
+            deltas.push(NodeFieldDelta::Required {
+                new: next_node.state.required,
+            });
+        }
+        if prev_node.state.skipped_asset != next_node.state.skipped_asset {
+            deltas.push(NodeFieldDelta::SkippedAsset {
+                new: next_node.state.skipped_asset,
+            });
+        }
         if prev_node.state.expanded != next_node.state.expanded {
             deltas.push(NodeFieldDelta::Expanded {
                 new: next_node.state.expanded,
@@ -296,6 +343,19 @@ fn compute_semantic_diff_with_alerts(
         if prev_node.options != next_node.options {
             deltas.push(NodeFieldDelta::Options {
                 new: next_node.options.clone(),
+            });
+        }
+        let prev_parent_key = prev_node
+            .parent
+            .and_then(|pid| prev.node(pid))
+            .map(|p| p.stable_key);
+        let next_parent_key = next_node
+            .parent
+            .and_then(|pid| next.node(pid))
+            .map(|p| p.stable_key);
+        if prev_parent_key != next_parent_key {
+            deltas.push(NodeFieldDelta::Reparented {
+                new_parent_path: next_node.parent.map(|pid| next.semantic_path(pid)),
             });
         }
 
@@ -337,7 +397,8 @@ fn compute_semantic_diff_with_alerts(
                 }
             }
         }
-        // Skip noisy removal of top-level landmarks already explained by an exact occlusion notice!
+        // Skip noisy removal of top-level landmarks already explained by an occlusion notice
+        // (matching `region_stable_key` when present; exact region string fallback otherwise).
         if let SemanticRole::Region(kind) = prev_node.role {
             let exact_region = if prev_node.label.is_empty() {
                 kind.short_name().to_string()
@@ -347,7 +408,10 @@ fn compute_semantic_diff_with_alerts(
             if next
                 .occluded_regions
                 .iter()
-                .any(|o| o.region == exact_region)
+                .any(|o| match o.region_stable_key {
+                    Some(k) => k == prev_node.stable_key,
+                    None => o.region == exact_region,
+                })
             {
                 continue;
             }
@@ -408,7 +472,6 @@ fn compute_semantic_diff_with_alerts(
 
 pub fn detect_urgent_alerts(prev: &SemanticFrame, next: &SemanticFrame) -> Vec<SemanticAlert> {
     let mut alerts = Vec::new();
-    let prev_keys: HashSet<u64> = prev.nodes.iter().map(|n| n.stable_key).collect();
 
     if prev.url != next.url {
         alerts.push(SemanticAlert {
@@ -418,36 +481,39 @@ pub fn detect_urgent_alerts(prev: &SemanticFrame, next: &SemanticFrame) -> Vec<S
         });
     }
 
+    let prev_by_key: HashMap<u64, &SemanticNode> =
+        prev.nodes.iter().map(|n| (n.stable_key, n)).collect();
     for node in &next.nodes {
-        if prev_keys.contains(&node.stable_key) {
-            continue;
-        }
-        match node.role {
-            SemanticRole::Region(RegionKind::Dialog) => {
-                let msg = if node.label.is_empty() {
-                    "dialog opened".to_string()
-                } else {
-                    format!("dialog opened: {}", node.label)
-                };
-                alerts.push(SemanticAlert {
-                    kind: AlertKind::ModalOpened,
-                    message: msg,
-                    related_handle: node.handle,
-                });
-            }
-            SemanticRole::Region(RegionKind::Alert) => {
-                let msg = if node.label.is_empty() {
-                    "alert banner appeared".to_string()
-                } else {
-                    node.label.clone()
-                };
-                alerts.push(SemanticAlert {
-                    kind: AlertKind::ErrorBanner,
-                    message: msg,
-                    related_handle: node.handle,
-                });
-            }
-            _ => {}
+        let prev_node = prev_by_key.get(&node.stable_key).copied();
+        let became_dialog = node.role == SemanticRole::Region(RegionKind::Dialog)
+            && prev_node.is_none_or(|p| {
+                p.role != SemanticRole::Region(RegionKind::Dialog)
+                    || (!p.state.modal && node.state.modal)
+            });
+        let became_alert = node.role == SemanticRole::Region(RegionKind::Alert)
+            && prev_node.is_none_or(|p| p.role != SemanticRole::Region(RegionKind::Alert));
+        if became_dialog {
+            let msg = if node.label.is_empty() {
+                "dialog opened".to_string()
+            } else {
+                format!("dialog opened: {}", node.label)
+            };
+            alerts.push(SemanticAlert {
+                kind: AlertKind::ModalOpened,
+                message: msg,
+                related_handle: node.handle,
+            });
+        } else if became_alert {
+            let msg = if node.label.is_empty() {
+                "alert banner appeared".to_string()
+            } else {
+                node.label.clone()
+            };
+            alerts.push(SemanticAlert {
+                kind: AlertKind::ErrorBanner,
+                message: msg,
+                related_handle: node.handle,
+            });
         }
     }
 
@@ -478,17 +544,35 @@ fn rect_max_delta(a: Rect, b: Rect) -> f32 {
         .max((a.h - b.h).abs())
 }
 
+fn redacted_value(role: SemanticRole, value: Option<&String>) -> Option<String> {
+    if role == SemanticRole::Input(semantic_ir::InputKind::Password) {
+        value
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+            .map(|_| "[redacted]".to_string())
+    } else {
+        value.cloned()
+    }
+}
+
 fn extract_local_subtree(frame: &SemanticFrame, root_ir_id: u32) -> NodeSubtree {
     let mut local_nodes = Vec::new();
+    let mut visited = HashSet::new();
     fn clone_rec(
         frame: &SemanticFrame,
         ir_id: u32,
         local_parent: Option<u32>,
+        depth: usize,
+        visited: &mut HashSet<u32>,
         out: &mut Vec<SemanticNode>,
-    ) -> u32 {
-        let src = &frame.nodes[ir_id as usize];
+    ) -> Option<u32> {
+        if depth > 256 || !visited.insert(ir_id) {
+            return None;
+        }
+        let src = frame.nodes.get(ir_id as usize)?;
         let local_id = out.len() as u32;
         let mut cloned = src.clone();
+        cloned.value = redacted_value(cloned.role, cloned.value.as_ref());
         cloned.ir_id = local_id;
         cloned.parent = local_parent;
         cloned.children = Vec::new();
@@ -496,12 +580,17 @@ fn extract_local_subtree(frame: &SemanticFrame, root_ir_id: u32) -> NodeSubtree 
 
         let mut local_kids = Vec::with_capacity(src.children.len());
         for &cid in &src.children {
-            local_kids.push(clone_rec(frame, cid, Some(local_id), out));
+            if let Some(local_child) =
+                clone_rec(frame, cid, Some(local_id), depth + 1, visited, out)
+            {
+                local_kids.push(local_child);
+            }
         }
         out[local_id as usize].children = local_kids;
-        local_id
+        Some(local_id)
     }
-    let root_index = clone_rec(frame, root_ir_id, None, &mut local_nodes);
+    let root_index =
+        clone_rec(frame, root_ir_id, None, 0, &mut visited, &mut local_nodes).unwrap_or(0);
     NodeSubtree {
         nodes: local_nodes,
         root_index,
@@ -726,6 +815,7 @@ mod tests {
         f2.occluded_regions = vec![semantic_ir::OcclusionNotice {
             region: "sec \"Summary\"".into(),
             occluded_by: "banner".into(),
+            region_stable_key: Some(201),
         }];
 
         let diff = compute_semantic_diff(&f1, &f2, 10, None, &DiffConfig::default());
@@ -759,5 +849,88 @@ mod tests {
             !removed_paths.iter().any(|p| p.contains("Summary")),
             "removed: {removed_paths:?}"
         );
+    }
+
+    #[test]
+    fn redacts_password_values_and_matches_occlusion_by_stable_key() {
+        let mut f1 = make_frame(1, 50.0, "", false);
+        f1.nodes[0].role = SemanticRole::Input(InputKind::Password);
+        f1.nodes[0].value = Some("".into());
+        for (idx, key) in [(1u32, 301u64), (2u32, 302u64)] {
+            f1.nodes.push(SemanticNode {
+                ir_id: idx,
+                stable_key: key,
+                handle: None,
+                role: SemanticRole::Region(RegionKind::Section),
+                label: "Summary".into(),
+                value: None,
+                placeholder: None,
+                options: vec![],
+                clues: vec![],
+                rect_px: Rect::new(0.0, 200.0, 400.0, 100.0),
+                z_index: 0,
+                stacking_layer: 1,
+                state: NodeState::default(),
+                href: None,
+                frame_origin: None,
+                parent: None,
+                children: vec![],
+            });
+        }
+        f1.roots = vec![0, 1, 2];
+
+        let mut f2 = make_frame(2, 50.0, "super-secret-pw", false);
+        f2.nodes[0].role = SemanticRole::Input(InputKind::Password);
+        f2.nodes[0].value = Some("super-secret-pw".into());
+        f2.nodes.push(SemanticNode {
+            ir_id: 1,
+            stable_key: 400,
+            handle: Some(2),
+            role: SemanticRole::Input(InputKind::Password),
+            label: "Confirm".into(),
+            value: Some("added-secret-pw".into()),
+            placeholder: None,
+            options: vec![],
+            clues: vec![],
+            rect_px: Rect::new(50.0, 160.0, 200.0, 40.0),
+            z_index: 0,
+            stacking_layer: 1,
+            state: NodeState::default(),
+            href: None,
+            frame_origin: None,
+            parent: None,
+            children: vec![],
+        });
+        f2.roots = vec![0, 1];
+        f2.occluded_regions = vec![semantic_ir::OcclusionNotice {
+            region: "sec \"Summary\"".into(),
+            occluded_by: "banner".into(),
+            region_stable_key: Some(301),
+        }];
+
+        let diff = compute_semantic_diff(&f1, &f2, 10, None, &DiffConfig::default());
+        let rendered = format!("{diff:?}");
+        assert!(
+            !rendered.contains("super-secret-pw"),
+            "leaked updated password: {rendered}"
+        );
+        assert!(
+            !rendered.contains("added-secret-pw"),
+            "leaked added password: {rendered}"
+        );
+        assert!(
+            rendered.contains("[redacted]"),
+            "missing redacted sentinel: {rendered}"
+        );
+
+        let removed_keys: Vec<u64> = diff
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DiffOp::Removed { stable_key, .. } => Some(*stable_key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed_keys, vec![302]);
     }
 }

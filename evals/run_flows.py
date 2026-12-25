@@ -39,7 +39,7 @@ def engine(home: Path, base: str) -> Iterator[SweClient]:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     site_name = re.sub(r"\W", "_", base.split("//")[1])
-    env = os.environ | {f"SWE_SECRET_{site_name}_ENROLMENT_PIN": portal.FLOWS["benefits"]["values"]["pin"]}
+    env = os.environ | {f"SWE_SECRET_{site_name}__ENROLMENT_PIN": portal.FLOWS["benefits"]["values"]["pin"]}
     proc = subprocess.Popen([str(REPO / "target/release/swe"), "daemon", "--backend", "chromium", "--port", str(port),
                              "--data-dir", str(home / "data"), "--flows-dir", str(home / "flows")],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -50,10 +50,16 @@ def engine(home: Path, base: str) -> Iterator[SweClient]:
                 client.health()
                 break
             time.sleep(0.05)
+        else:
+            raise RuntimeError("swe daemon failed to become healthy")
         yield client
     finally:
         proc.terminate()
-        proc.wait(10)
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(5)
 
 
 def run(client: SweClient, **request: Any) -> dict[str, Any]:
@@ -124,8 +130,12 @@ def case(client: SweClient, site: portal.Portal, flow: str, change: str | None, 
     while "stopped_at" in reply and len(stops) < budget:
         stops.append([reply["stopped_at"], reply["step_state"], reply["reason"]])
         reply = fix(client, reply)
-    if "tab_id" in reply:
-        client.close_tab(reply["tab_id"])
+    tab_to_close = reply.get("tab_id") or (
+        reply.get("gave_up", {}).get("tab_id") if isinstance(reply.get("gave_up"), dict) else None
+    )
+    if tab_to_close:
+        with contextlib.suppress(Exception):
+            client.close_tab(tab_to_close)
     effects, want = site.effects(run_id), portal.expected_effects(flow)
     return {"flow": flow, "change": change or "none", "finished": reply.get("done") is True and effects == want,
             "claimed": reply.get("done") is True, "stops": stops, "seconds": round(time.monotonic() - began, 1),
