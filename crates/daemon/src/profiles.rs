@@ -110,8 +110,7 @@ impl ProfileStore {
         Ok(self.root_dir.join("profiles").join(format!("{name}.json")))
     }
 
-    pub fn load_or_create(&self, name: &str) -> Result<ProfileData, ProfileError> {
-        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    fn load_or_create_unlocked(&self, name: &str) -> Result<ProfileData, ProfileError> {
         let path = self.path_for(name)?;
         let parent = path.parent().unwrap_or(Path::new("."));
         Self::reject_symlink(&self.root_dir)?;
@@ -138,8 +137,12 @@ impl ProfileStore {
         }
     }
 
-    pub fn save(&self, data: &ProfileData) -> Result<(), ProfileError> {
+    pub fn load_or_create(&self, name: &str) -> Result<ProfileData, ProfileError> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_or_create_unlocked(name)
+    }
+
+    fn save_unlocked(&self, data: &ProfileData) -> Result<(), ProfileError> {
         let path = self.path_for(&data.name)?;
         let parent = path.parent().unwrap_or(Path::new("."));
         Self::reject_symlink(&self.root_dir)?;
@@ -184,6 +187,24 @@ impl ProfileStore {
             let _ = dir.sync_all();
         }
         Ok(())
+    }
+
+    pub fn save(&self, data: &ProfileData) -> Result<(), ProfileError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_unlocked(data)
+    }
+
+    /// Atomically reads, mutates, and persists a profile under `io_lock` so concurrent
+    /// updates to `site_loading_modes` and `safety_policy` never clobber each other.
+    pub fn update<F, R>(&self, name: &str, f: F) -> Result<R, ProfileError>
+    where
+        F: FnOnce(&mut ProfileData) -> R,
+    {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load_or_create_unlocked(name)?;
+        let res = f(&mut data);
+        self.save_unlocked(&data)?;
+        Ok(res)
     }
 
     pub fn root_dir(&self) -> &Path {

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSwe1Frame, SweClient } from "./src/index.mjs";
+import { parseSwe1Frame, SweClient, SweHttpError } from "./src/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -52,12 +52,25 @@ async function main() {
     }
     assert.ok(ready, "daemon failed to start");
 
-    // Protected routes MUST return 401 for missing or invalid bearer token
-    await assert.rejects(() => unauthClient.listTabs(), /HTTP 401/);
-    await assert.rejects(() => wrongClient.listTabs(), /HTTP 401/);
+    // Protected routes MUST return 401 SweHttpError for missing or invalid bearer token
+    await assert.rejects(
+      () => unauthClient.listTabs(),
+      (err) => err instanceof SweHttpError && err.status === 401,
+    );
+    await assert.rejects(
+      () => wrongClient.listTabs(),
+      (err) => err instanceof SweHttpError && err.status === 401,
+    );
 
     const snap = await client.openTab({ url: "fixture://saas-dashboard", profile: "ts-test" });
     assert.ok(snap.shorthand.includes("Billing & Usage — MetricFlow"));
+
+    const textSnap = await client.snapshotText(snap.tab_id, { timeoutMs: 5_000 });
+    assert.ok(textSnap.includes("Billing & Usage — MetricFlow"));
+
+    const wsUrl = client.wsUrl(snap.tab_id, { binary: true, subscribe: true });
+    assert.equal(wsUrl, `ws://127.0.0.1:${port}/ws/${snap.tab_id}?binary=true&subscribe=true`);
+    assert.ok(!wsUrl.includes("token="));
 
     const bin = await client.snapshotBinary(snap.tab_id);
     assert.equal(bin.kind, 1);
@@ -89,8 +102,11 @@ async function main() {
     const navSnap = await client.navigate(snap.tab_id, "fixture://github-pr");
     assert.ok(navSnap.shorthand.includes("Implement exact 2D occlusion culling"));
 
-    // A request that `run` refuses says why.
-    await assert.rejects(() => client.run({ name: "missing" }), /HTTP 409.*missing\.json/);
+    // A request that `run` refuses says why (and strips top-level nulls + supports per-call timeoutMs).
+    await assert.rejects(
+      () => client.run({ name: "missing", patch: /** @type {any} */ (null) }, { timeoutMs: 5_000 }),
+      (err) => err instanceof SweHttpError && err.status === 409 && /missing\.json/.test(err.body),
+    );
 
     // Security: file:// MUST be rejected!
     await assert.rejects(() => client.openTab({ url: "file:///etc/hosts" }), /HTTP 400/);

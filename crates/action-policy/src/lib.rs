@@ -262,6 +262,13 @@ pub enum PolicyDecision {
 }
 
 impl SafetyPolicy {
+    /// Returns true if a pending approval token has exceeded `APPROVAL_TTL`.
+    pub fn is_pending_expired(&self, token: &str) -> bool {
+        self.pending_created
+            .get(token)
+            .is_some_and(|created| created.elapsed() > APPROVAL_TTL)
+    }
+
     /// Drops any pending or approved tokens that have exceeded `APPROVAL_TTL`.
     pub fn prune_expired_approvals(&mut self) {
         let now = Instant::now();
@@ -551,16 +558,20 @@ impl SafetyPolicy {
     ) -> Option<(RiskCategory, String)> {
         let node = target?;
         let label = &node.label;
-        // An approval is for one record. A row says which, and unlike the `#id` it stays the same
-        // when the page redraws.
-        let mut name = match place
+        // An approval is for one record. A row or non-empty heading says which, and unlike the `#id`
+        // it stays the same when the page redraws.
+        let has_row = place
             .and_then(|p| p.row.as_ref())
-            .filter(|row| !row.is_empty())
-        {
-            Some(row) => format!("{label:?} in row {row:?}"),
-            None => format!("#{} \"{label}\"", node.handle.unwrap_or(0)),
+            .filter(|row| !row.is_empty());
+        let heading = place
+            .and_then(|p| p.under.as_ref())
+            .filter(|h| !h.is_empty());
+        let mut name = match (has_row, heading) {
+            (Some(row), _) => format!("{label:?} in row {row:?}"),
+            (None, Some(_)) => format!("{label:?}"),
+            (None, None) => format!("#{} \"{label}\"", node.handle.unwrap_or(0)),
         };
-        if let Some(heading) = place.and_then(|p| p.under.as_ref()) {
+        if let Some(heading) = heading {
             name += &format!(" under {heading:?}");
         }
         let label_lower = node.label.to_ascii_lowercase();
@@ -744,7 +755,20 @@ fn is_private_host(host: &str) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private_host(&v4.to_string());
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`) and NAT64 well-known prefix (`64:ff9b::/96`).
+            let is_v4_compat = segs[0..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified();
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
+            if is_v4_compat || is_nat64 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_private_host(&v4.to_string());
+            }
+            let seg0 = segs[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -771,6 +795,20 @@ fn url_matches_rule(parsed: &url::Url, rule: &str) -> bool {
         (u, true, true, true)
     } else {
         let cleaned = raw_rule.trim_start_matches('.');
+        let authority = cleaned.split('/').next().unwrap_or(cleaned);
+        let has_explicit_port = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split_once(']').is_some_and(|(_, after)| {
+                after.starts_with(':')
+                    && after.len() > 1
+                    && after[1..].chars().all(|c| c.is_ascii_digit())
+            })
+        } else if authority.matches(':').count() == 1 {
+            authority.rsplit_once(':').is_some_and(|(_, port_part)| {
+                !port_part.is_empty() && port_part.chars().all(|c| c.is_ascii_digit())
+            })
+        } else {
+            false
+        };
         let wrapped = if cleaned.parse::<std::net::Ipv6Addr>().is_ok() {
             format!("https://[{cleaned}]")
         } else {
@@ -779,7 +817,7 @@ fn url_matches_rule(parsed: &url::Url, rule: &str) -> bool {
         let Ok(u) = url::Url::parse(&wrapped) else {
             return false;
         };
-        let ep = u.port().is_some();
+        let ep = has_explicit_port || u.port().is_some();
         (u, false, ep, false)
     };
 
@@ -942,6 +980,10 @@ const SECRET_LABELS: &[&str] = &[
     "card number",
     "cvc",
     "cvv",
+    "secret key",
+    "api key",
+    "access token",
+    "private key",
 ];
 
 /// `op` with the name of its control in place of the `id`.
@@ -1086,6 +1128,7 @@ fn locate(
                 ..read
             });
         }
+        extractor.sync_document(raw);
         id = extractor.registry.get_or_assign(key);
         if let Some(scroll) = scroll_into_reach(extractor, raw, key).filter(|_| !scrolled) {
             // If the control is gone by now, the next look at the page shows it.
@@ -1164,11 +1207,104 @@ fn scroll_into_reach(
 
 fn mask_all(extractor: &SemanticExtractor, said: &mut serde_json::Value) {
     match said {
-        serde_json::Value::String(text) => extractor.mask(text),
+        serde_json::Value::String(text) => extractor.mask_sensitive_text(text),
         serde_json::Value::Array(all) => all.iter_mut().for_each(|v| mask_all(extractor, v)),
         serde_json::Value::Object(all) => all.values_mut().for_each(|v| mask_all(extractor, v)),
         _ => {}
     }
+}
+
+fn collect_visible_raw_label(raw: &RawLayoutFrame, root_idx: usize) -> String {
+    let b = &raw.boxes[root_idx];
+    for candidate in [
+        b.aria_label.as_deref(),
+        (!b.text.is_empty()).then_some(b.text.as_str()),
+        b.title_attr.as_deref(),
+        b.alt.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let mut children_by_parent: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, bx) in raw.boxes.iter().enumerate() {
+        if let Some(p) = bx.parent {
+            children_by_parent.entry(p).or_default().push(idx);
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut stack: Vec<usize> = children_by_parent
+        .get(&root_idx)
+        .map(|v| v.iter().rev().copied().collect())
+        .unwrap_or_default();
+    let mut visited = 0usize;
+    while let Some(idx) = stack.pop() {
+        if visited >= 64 {
+            break;
+        }
+        visited += 1;
+        let Some(child) = raw.boxes.get(idx) else {
+            continue;
+        };
+        if child.style.display == backend_trait::DisplayMode::None
+            || child.style.visibility != backend_trait::Visibility::Visible
+            || child.style.opacity < 0.05
+        {
+            continue;
+        }
+        if let Some(t) = child
+            .aria_label
+            .as_deref()
+            .or((!child.text.is_empty()).then_some(child.text.as_str()))
+            .or(child.alt.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(t);
+            if parts.len() >= 8 {
+                break;
+            }
+        }
+        if let Some(kids) = children_by_parent.get(&idx) {
+            for &grand in kids.iter().rev() {
+                stack.push(grand);
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn is_raw_box_visually_rendered(raw: &RawLayoutFrame, idx: usize) -> bool {
+    let mut cur = Some(idx);
+    let mut eff_opacity = 1.0_f32;
+    let mut own_visible = true;
+    let mut first = true;
+    while let Some(i) = cur {
+        let Some(b) = raw.boxes.get(i) else {
+            return false;
+        };
+        if b.style.display == backend_trait::DisplayMode::None {
+            return false;
+        }
+        if first {
+            if b.style.visibility != backend_trait::Visibility::Visible
+                || b.style.pointer_events_none
+            {
+                own_visible = false;
+            }
+            first = false;
+        }
+        eff_opacity *= b.style.opacity.clamp(0.0, 1.0);
+        if eff_opacity < 0.05 {
+            return false;
+        }
+        cur = b.parent;
+    }
+    own_visible
 }
 
 /// The controls that `op` clicks without naming them: what lies under a `click_at`, and what Enter
@@ -1200,6 +1336,78 @@ fn pressed(
                     n.handle = Some(extractor.registry.get_or_assign(RawNodeKey(n.stable_key)));
                     found.push(n.clone());
                 }
+            }
+            // Also hit-test raw rendered boxes directly so visually-rendered `aria-hidden`
+            // buttons or clickable containers with descendant text (e.g. `<div onclick><span>Pay</span></div>`)
+            // cannot bypass `click_at` approval gates.
+            for (idx, b) in raw.boxes.iter().enumerate() {
+                if !b.rect.contains_point(x, y)
+                    || found.iter().any(|e| e.stable_key == b.key.0)
+                    || !is_raw_box_visually_rendered(raw, idx)
+                {
+                    continue;
+                }
+                let tag = b.tag.as_str();
+                let aria_role = b.role_attr.as_deref().unwrap_or("");
+                let is_submit_input = tag == "input"
+                    && matches!(
+                        b.input_type
+                            .as_deref()
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("submit" | "button" | "image")
+                    );
+                let is_clickable_raw = matches!(tag, "button" | "a" | "summary")
+                    || is_submit_input
+                    || b.interactivity.has_click_listener
+                    || b.interactivity.is_focusable
+                    || b.style.cursor_pointer
+                    || matches!(aria_role, "button" | "link" | "menuitem");
+                if !is_clickable_raw {
+                    continue;
+                }
+                let label = collect_visible_raw_label(raw, idx);
+                if label.is_empty() {
+                    continue;
+                }
+                let role = if tag == "a" || aria_role == "link" {
+                    SemanticRole::Link
+                } else if aria_role == "menuitem" {
+                    SemanticRole::MenuItem
+                } else {
+                    SemanticRole::Button
+                };
+                let handle = extractor.registry.get_or_assign(b.key);
+                found.push(SemanticNode {
+                    ir_id: 0,
+                    stable_key: b.key.0,
+                    handle: Some(handle),
+                    role,
+                    label,
+                    value: b.value.clone(),
+                    placeholder: b.placeholder.clone(),
+                    href: b.href.clone(),
+                    frame_origin: b.frame_origin.clone(),
+                    rect_px: b.rect,
+                    z_index: b.style.z_index,
+                    stacking_layer: b.style.stacking_order,
+                    parent: None,
+                    children: Vec::new(),
+                    state: semantic_ir::NodeState {
+                        disabled: b.interactivity.disabled || b.aria_disabled,
+                        readonly: b.interactivity.readonly,
+                        checked: b.interactivity.checked.or(b.aria_checked),
+                        expanded: b.aria_expanded,
+                        selected: b.interactivity.selected,
+                        focused: b.interactivity.is_focused,
+                        required: b.interactivity.required,
+                        scrollable: b.interactivity.scrollable_x || b.interactivity.scrollable_y,
+                        has_js_listener: b.interactivity.has_click_listener,
+                        ..Default::default()
+                    },
+                    options: Vec::new(),
+                    clues: Vec::new(),
+                });
             }
             return found;
         }
@@ -1238,7 +1446,19 @@ fn pressed(
     // every button counts.
     nodes.retain(|n| n.role == SemanticRole::Button);
     let up = |i: usize| successors(Some(i), |&i| boxes[i].parent);
-    let form = at.and_then(|i| up(i).find(|&i| boxes[i].tag == "form"));
+    let form = at.and_then(|i| {
+        if let Some(ref fid) = boxes[i].form_attr {
+            if !fid.is_empty() {
+                if let Some(fi) = boxes
+                    .iter()
+                    .position(|b| b.tag == "form" && b.id_attr.as_deref() == Some(fid.as_str()))
+                {
+                    return Some(fi);
+                }
+            }
+        }
+        up(i).find(|&i| boxes[i].tag == "form")
+    });
     let form_id = form.and_then(|fi| boxes[fi].id_attr.as_deref());
     let in_form = |n: &&SemanticNode| {
         let i = boxes.iter().position(|b| b.key.0 == n.stable_key);
@@ -1332,6 +1552,7 @@ fn form_steps(
     let mut used = HashSet::new();
     let mut steps = Vec::new();
     let mut dry_policy = policy.clone();
+    let mut dry_mutated = false;
     for field in fields {
         let roles = [TargetRole::Input, TargetRole::Select, TargetRole::Switch];
         let target = |role| Target {
@@ -1446,8 +1667,10 @@ fn form_steps(
             op: Box::new(op),
         };
         // Pre-check safety policy (e.g., login approval gate on a later password field) before any
-        // field in the form is mutated.
-        match dry_policy.evaluate_action(&step_op, Some(node), &raw.url, approval_token) {
+        // field in the form is mutated. Never allow a pre-approved token to carry across an earlier
+        // mutating field in the same `fill_form` call.
+        let field_approval = if dry_mutated { None } else { approval_token };
+        match dry_policy.evaluate_action(&step_op, Some(node), &raw.url, field_approval) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny(message) => {
                 return Err(BatchHalt::PolicyDenied { message });
@@ -1455,11 +1678,27 @@ fn form_steps(
             PolicyDecision::RequireApproval(_) => {
                 // Record the pending approval on the real policy so the human can approve it.
                 if let PolicyDecision::RequireApproval(pending) =
-                    policy.evaluate_action(&step_op, Some(node), &raw.url, approval_token)
+                    policy.evaluate_action(&step_op, Some(node), &raw.url, field_approval)
                 {
                     return Err(BatchHalt::ApprovalRequired { pending });
                 }
             }
+        }
+        let field_would_mutate = match &step_op {
+            ActionOp::At { op, .. } => match &**op {
+                ActionOp::Check { checked, .. } => node.state.checked != Some(*checked),
+                ActionOp::Fill { value, .. } => {
+                    node.role == SemanticRole::Input(InputKind::Password)
+                        || node.value.as_deref() != Some(value.as_str())
+                }
+                ActionOp::Select { value, .. } => node.value.as_deref() != Some(value.as_str()),
+                _ => true,
+            },
+            _ => true,
+        };
+        if field_would_mutate {
+            dry_mutated = true;
+            dry_policy.invalidate_approvals();
         }
         steps.push(step_op);
     }
@@ -1537,6 +1776,7 @@ pub fn execute_batch(
             halt = None;
         }
         let mut raw = backend.layout_frame()?;
+        extractor.sync_document(&raw);
         if let ActionOp::FillForm { fields, under } = step {
             let form_approval = if had_mutation { None } else { approval_token };
             match form_steps(
@@ -1811,6 +2051,26 @@ pub fn execute_batch(
             }
         }
 
+        let is_secret = |n: &SemanticNode| {
+            n.role == SemanticRole::Input(InputKind::Password)
+                || contains_any_phrase(&n.label.to_lowercase(), SECRET_LABELS)
+        };
+        let step_is_secret = matches!(op, ActionOp::Fill { .. } | ActionOp::KeyPress { .. })
+            && effective_target_node.is_some_and(is_secret);
+        let value_is_masked_secret = match op {
+            ActionOp::Fill { value, .. } if !value.is_empty() => {
+                extractor
+                    .masks
+                    .iter()
+                    .any(|(_, s)| !s.is_empty() && value.contains(s.as_str()))
+                    || extractor
+                        .field_masks
+                        .iter()
+                        .any(|(_, s)| !s.is_empty() && value == s)
+            }
+            _ => false,
+        };
+
         // Translate to EngineCommand and execute.
         let cmd = match op {
             ActionOp::Click { .. } => EngineCommand::Click {
@@ -1823,6 +2083,7 @@ pub fn execute_batch(
             ActionOp::Fill { value, .. } => EngineCommand::Fill {
                 target: resolved_key.unwrap(),
                 value: value.clone(),
+                redact: step_is_secret || value_is_masked_secret,
             },
             ActionOp::Select { value, .. } => EngineCommand::Select {
                 target: resolved_key.unwrap(),
@@ -1854,12 +2115,6 @@ pub fn execute_batch(
             located.as_ref(),
             target_node_cloned.as_ref(),
         );
-        let is_secret = |n: &SemanticNode| {
-            n.role == SemanticRole::Input(InputKind::Password)
-                || contains_any_phrase(&n.label.to_lowercase(), SECRET_LABELS)
-        };
-        let step_is_secret = matches!(op, ActionOp::Fill { .. } | ActionOp::KeyPress { .. })
-            && effective_target_node.is_some_and(is_secret);
         let mut record = |dialog: Option<&str>| {
             done.push(DoneStep {
                 op: describe(op, dialog, named.clone()),
@@ -1868,10 +2123,25 @@ pub fn execute_batch(
                 before: before_it.clone(),
             });
         };
-        backend.expect_dialog(dialogs[idx]);
-        let ran = match &located {
-            Some(found) => backend.execute_if_same(cmd, &found.matched_by, &found.texts),
-            None => backend.execute(cmd).map(|()| true),
+        struct ExpectedDialogGuard<'a> {
+            backend: &'a mut dyn EngineBackend,
+        }
+        impl Drop for ExpectedDialogGuard<'_> {
+            fn drop(&mut self) {
+                self.backend.expect_dialog(None);
+            }
+        }
+        let (ran, observed_dialog) = {
+            backend.expect_dialog(dialogs[idx]);
+            let guard = ExpectedDialogGuard { backend };
+            let ran = match &located {
+                Some(found) => guard
+                    .backend
+                    .execute_if_same(cmd, &found.matched_by, &found.texts),
+                None => guard.backend.execute(cmd).map(|()| true),
+            };
+            let dialog = guard.backend.take_dialog();
+            (ran, dialog)
         };
         // A list can close as the mouse goes down on one of its options, and the button that opened
         // it can then show that option. In a list that uses its rows again, the same button of
@@ -1911,6 +2181,7 @@ pub fn execute_batch(
                 &ran,
                 Err(BackendError::InvalidAction { reason, .. })
                     if !reason.contains("holds `")
+                        && !reason.contains("did not accept the secret value")
                         && !reason.contains("was clicked, but is still")
                         && !reason.contains("was clicked, but is not selected")
             );
@@ -1918,7 +2189,7 @@ pub fn execute_batch(
             // An approval used up above was for an op that did not run.
             *policy = before;
         }
-        if let Some(dialog) = backend.take_dialog().filter(|d| !d.accepted) {
+        if let Some(dialog) = observed_dialog.filter(|d| !d.accepted) {
             let clean_msg = extractor::hygiene::sanitize_invisible_unicode(&dialog.message).0;
             // A message only tells. A question was answered with no.
             if dialog.kind == "alert" && matches!(ran, Ok(true)) {
@@ -2026,6 +2297,7 @@ pub fn execute_batch(
             final_frame.nodes.clear();
             final_frame.roots.clear();
             final_frame.occluded_regions.clear();
+            final_frame.offscreen = Default::default();
         }
     }
     if let Some(reason) = halt

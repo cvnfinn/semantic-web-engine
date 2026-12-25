@@ -4,6 +4,21 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const VALID_FRAME_KINDS = new Set([1, 2, 3, 4]);
 const DEFAULT_TIMEOUT_MS = 15_000;
 
+export class SweHttpError extends Error {
+  /**
+   * @param {number} status
+   * @param {string} statusText
+   * @param {string} body
+   */
+  constructor(status, statusText, body) {
+    super(`HTTP ${status}: ${body}`);
+    this.name = "SweHttpError";
+    this.status = status;
+    this.statusText = statusText;
+    this.body = body;
+  }
+}
+
 /**
  * @param {string} name
  * @param {string} value
@@ -123,29 +138,72 @@ export class SweClient {
 
   /**
    * @param {AbortSignal} [overrideSignal]
-   * @returns {AbortSignal}
+   * @param {number} [overrideTimeoutMs]
+   * @returns {{ signal: AbortSignal, cleanup: () => void }}
    */
-  _signal(overrideSignal = undefined) {
-    const timeoutSig = AbortSignal.timeout(this.timeoutMs);
-    const parent = overrideSignal ?? this.signal;
-    if (!parent) return timeoutSig;
-    if (typeof AbortSignal.any === "function") {
-      return AbortSignal.any([parent, timeoutSig]);
+  _signal(overrideSignal = undefined, overrideTimeoutMs = undefined) {
+    const ms = overrideTimeoutMs ?? this.timeoutMs;
+    if (!Number.isFinite(ms) || ms <= 0) {
+      throw new Error(`Invalid timeoutMs: ${String(ms)}`);
     }
-    return parent;
+    const parent = overrideSignal ?? this.signal;
+    if (!parent) {
+      return { signal: AbortSignal.timeout(ms), cleanup: () => {} };
+    }
+    if (typeof AbortSignal.any === "function") {
+      return {
+        signal: AbortSignal.any([parent, AbortSignal.timeout(ms)]),
+        cleanup: () => {},
+      };
+    }
+    // Node 18 fallback combining parent AbortSignal + timeout cleanly without leaks.
+    const ctrl = new AbortController();
+    if (parent.aborted) {
+      ctrl.abort(parent.reason);
+      return { signal: ctrl.signal, cleanup: () => {} };
+    }
+    const onAbort = () => ctrl.abort(parent.reason);
+    parent.addEventListener("abort", onAbort, { once: true });
+    /** @type {any} */
+    const timer = setTimeout(() => {
+      ctrl.abort(new Error(`Request timed out after ${ms}ms`));
+    }, ms);
+    if (typeof timer?.unref === "function") timer.unref();
+    return {
+      signal: ctrl.signal,
+      cleanup: () => {
+        clearTimeout(timer);
+        parent.removeEventListener("abort", onAbort);
+      },
+    };
   }
 
   /**
    * @param {string} url
-   * @param {RequestInit} [init]
+   * @param {RequestInit & { timeoutMs?: number }} [init]
    * @returns {Promise<Response>}
    */
   async _fetch(url, init = {}) {
-    return fetch(url, {
-      ...init,
-      redirect: "error",
-      signal: this._signal(init.signal ?? undefined),
-    });
+    const { timeoutMs, signal: overrideSignal, ...rest } = init;
+    const { signal, cleanup } = this._signal(overrideSignal ?? undefined, timeoutMs);
+    try {
+      return await fetch(url, {
+        ...rest,
+        redirect: "error",
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
+  }
+
+  /**
+   * @param {Response} res
+   * @returns {Promise<never>}
+   */
+  async _throwHttpError(res) {
+    const body = await res.text();
+    throw new SweHttpError(res.status, res.statusText || "", body);
   }
 
   /**
@@ -153,9 +211,10 @@ export class SweClient {
    * @param {string} path
    * @param {unknown} [body]
    * @param {boolean} [sendAuth]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    * @returns {Promise<any>}
    */
-  async _json(method, path, body = undefined, sendAuth = true) {
+  async _json(method, path, body = undefined, sendAuth = true, reqOpts = undefined) {
     const res = await this._fetch(`${this.baseUrl}${path}`, {
       method,
       headers: this._headers(
@@ -163,9 +222,11 @@ export class SweClient {
         sendAuth
       ),
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      timeoutMs: reqOpts?.timeoutMs,
+      signal: reqOpts?.signal,
     });
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+      await this._throwHttpError(res);
     }
     if (res.status === 204) {
       await res.body?.cancel?.();
@@ -174,84 +235,146 @@ export class SweClient {
     return res.json();
   }
 
-  health() {
-    return this._json("GET", "/health", undefined, false);
+  /** @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts] */
+  health(reqOpts = undefined) {
+    return this._json("GET", "/health", undefined, false, reqOpts);
   }
 
-  /** @param {Record<string, any>} [opts] */
-  openTab(opts = {}) {
-    return this._json("POST", "/tabs", opts);
+  /**
+   * @param {Record<string, any>} [opts]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  openTab(opts = {}, reqOpts = undefined) {
+    return this._json("POST", "/tabs", opts, true, reqOpts);
   }
 
-  listTabs() {
-    return this._json("GET", "/tabs");
+  /** @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts] */
+  listTabs(reqOpts = undefined) {
+    return this._json("GET", "/tabs", undefined, true, reqOpts);
   }
 
-  /** @param {string} tabId */
-  async closeTab(tabId) {
-    return this._json("DELETE", `/tabs/${encodeSegment("tabId", tabId)}`);
+  /**
+   * @param {string} tabId
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async closeTab(tabId, reqOpts = undefined) {
+    return this._json("DELETE", `/tabs/${encodeSegment("tabId", tabId)}`, undefined, true, reqOpts);
   }
 
-  /** @param {string} tabId */
-  async hibernateTab(tabId) {
-    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/hibernate`, {});
+  /**
+   * @param {string} tabId
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async hibernateTab(tabId, reqOpts = undefined) {
+    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/hibernate`, {}, true, reqOpts);
   }
 
-  /** @param {string} tabId */
-  async snapshot(tabId) {
-    return this._json("GET", `/tabs/${encodeSegment("tabId", tabId)}/snapshot`);
+  /**
+   * @param {string} tabId
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async snapshot(tabId, reqOpts = undefined) {
+    return this._json("GET", `/tabs/${encodeSegment("tabId", tabId)}/snapshot`, undefined, true, reqOpts);
   }
 
-  /** @param {string} tabId */
-  async snapshotBinary(tabId) {
+  /**
+   * @param {string} tabId
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async snapshotText(tabId, reqOpts = undefined) {
+    const res = await this._fetch(
+      `${this.baseUrl}/tabs/${encodeSegment("tabId", tabId)}/snapshot?format=text`,
+      { headers: this._headers(), timeoutMs: reqOpts?.timeoutMs, signal: reqOpts?.signal }
+    );
+    if (!res.ok) await this._throwHttpError(res);
+    return res.text();
+  }
+
+  /**
+   * @param {string} tabId
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async snapshotBinary(tabId, reqOpts = undefined) {
     const res = await this._fetch(
       `${this.baseUrl}/tabs/${encodeSegment("tabId", tabId)}/snapshot?format=binary`,
-      { headers: this._headers() }
+      { headers: this._headers(), timeoutMs: reqOpts?.timeoutMs, signal: reqOpts?.signal }
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    if (!res.ok) await this._throwHttpError(res);
     const arr = new Uint8Array(await res.arrayBuffer());
     return parseSwe1Frame(arr);
   }
 
   /**
+   * Build the WebSocket URL for `tabId` (pass bearer auth via `Authorization: Bearer` header).
+   * @param {string} tabId
+   * @param {{ binary?: boolean, subscribe?: boolean }} [opts]
+   * @returns {string}
+   */
+  wsUrl(tabId, opts = {}) {
+    const parsed = new URL(this.baseUrl);
+    parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    parsed.pathname = `${basePath}/ws/${encodeSegment("tabId", tabId)}`;
+    parsed.search = "";
+    if (opts.binary) parsed.searchParams.set("binary", "true");
+    if (opts.subscribe !== undefined) {
+      parsed.searchParams.set("subscribe", opts.subscribe ? "true" : "false");
+    }
+    return parsed.toString();
+  }
+
+  /**
    * @param {string} tabId
    * @param {string} url
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    */
-  async navigate(tabId, url) {
-    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/navigate`, { url });
+  async navigate(tabId, url, reqOpts = undefined) {
+    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/navigate`, { url }, true, reqOpts);
   }
 
   /**
    * @param {string} tabId
    * @param {any[]} batch
    * @param {string} [approvalToken]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    */
-  async act(tabId, batch, approvalToken = undefined) {
+  async act(tabId, batch, approvalToken = undefined, reqOpts = undefined) {
     /** @type {Record<string, any>} */
     const body = { batch };
     if (approvalToken) body.approval_token = approvalToken;
-    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/act`, body);
+    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/act`, body, true, reqOpts);
   }
 
-  /** @param {Record<string, any>} request */
-  async run(request) {
-    return this._json("POST", "/run", request);
+  /**
+   * @param {Record<string, any>} request
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async run(request, reqOpts = undefined) {
+    /** @type {Record<string, any>} */
+    const cleaned = {};
+    for (const [k, v] of Object.entries(request || {})) {
+      if (v !== undefined && v !== null) {
+        cleaned[k] = v;
+      }
+    }
+    return this._json("POST", "/run", cleaned, true, reqOpts);
   }
 
   /**
    * @param {string} tabId
    * @param {number} handle
    * @param {number} [maxDim]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    */
-  async peek(tabId, handle, maxDim = 192) {
+  async peek(tabId, handle, maxDim = 192, reqOpts = undefined) {
     const tid = encodeSegment("tabId", tabId);
     const h = validateU32("handle", handle);
     const dim = validateU32("maxDim", maxDim);
     const res = await this._fetch(
       `${this.baseUrl}/tabs/${tid}/peek/${h}?max_dim=${dim}`,
-      { headers: this._headers() }
+      { headers: this._headers(), timeoutMs: reqOpts?.timeoutMs, signal: reqOpts?.signal }
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    if (!res.ok) await this._throwHttpError(res);
     return new Uint8Array(await res.arrayBuffer());
   }
 
@@ -259,69 +382,89 @@ export class SweClient {
    * @param {string} tabId
    * @param {string} hostOrUrl
    * @param {string} mode
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    */
-  async setSiteLoadingMode(tabId, hostOrUrl, mode) {
+  async setSiteLoadingMode(tabId, hostOrUrl, mode, reqOpts = undefined) {
     const res = await this._fetch(
       `${this.baseUrl}/tabs/${encodeSegment("tabId", tabId)}/loading_mode`,
       {
         method: "POST",
         headers: this._headers({ "Content-Type": "application/json" }),
         body: JSON.stringify({ host_or_url: hostOrUrl, mode }),
+        timeoutMs: reqOpts?.timeoutMs,
+        signal: reqOpts?.signal,
       }
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    if (!res.ok) await this._throwHttpError(res);
     await res.body?.cancel?.();
   }
 
   /**
    * @param {string} tabId
    * @param {Record<string, any>} policy
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    */
-  async configurePolicy(tabId, policy) {
+  async configurePolicy(tabId, policy, reqOpts = undefined) {
     const res = await this._fetch(
       `${this.baseUrl}/tabs/${encodeSegment("tabId", tabId)}/policy`,
       {
         method: "POST",
         headers: this._headers({ "Content-Type": "application/json" }),
         body: JSON.stringify(policy),
+        timeoutMs: reqOpts?.timeoutMs,
+        signal: reqOpts?.signal,
       }
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    if (!res.ok) await this._throwHttpError(res);
     await res.body?.cancel?.();
   }
 
   /**
    * @param {string} tabId
    * @param {string} token
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    */
-  async approvePolicy(tabId, token) {
-    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/policy/approve`, { token });
+  async approvePolicy(tabId, token, reqOpts = undefined) {
+    return this._json(
+      "POST",
+      `/tabs/${encodeSegment("tabId", tabId)}/policy/approve`,
+      { token },
+      true,
+      reqOpts
+    );
   }
 
-  /** @param {string} tabId */
-  async startTakeover(tabId) {
-    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/takeover`, {});
+  /**
+   * @param {string} tabId
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async startTakeover(tabId, reqOpts = undefined) {
+    return this._json("POST", `/tabs/${encodeSegment("tabId", tabId)}/takeover`, {}, true, reqOpts);
   }
 
-  /** @param {string} token */
-  async renderTakeoverHtml(token) {
+  /**
+   * @param {string} token
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
+   */
+  async renderTakeoverHtml(token, reqOpts = undefined) {
     const res = await this._fetch(
       `${this.baseUrl}/takeover/${encodeSegment("token", token)}`,
-      { headers: this._headers(undefined, false) }
+      { headers: this._headers(undefined, false), timeoutMs: reqOpts?.timeoutMs, signal: reqOpts?.signal }
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    if (!res.ok) await this._throwHttpError(res);
     return res.text();
   }
 
   /**
    * @param {string} token
    * @param {string} [formKey]
+   * @param {{ timeoutMs?: number, signal?: AbortSignal }} [reqOpts]
    */
-  async handbackTakeover(token, formKey = undefined) {
+  async handbackTakeover(token, formKey = undefined, reqOpts = undefined) {
     const tok = encodeSegment("token", token);
     let key = formKey;
     if (key === undefined) {
-      const html = await this.renderTakeoverHtml(token);
+      const html = await this.renderTakeoverHtml(token, reqOpts);
       const match = html.match(/name="key"\s+value="([^"]+)"/);
       key = match ? match[1] : "";
     }
@@ -329,8 +472,10 @@ export class SweClient {
       method: "POST",
       headers: this._headers({ "Content-Type": "application/x-www-form-urlencoded" }, false),
       body: new URLSearchParams({ key }).toString(),
+      timeoutMs: reqOpts?.timeoutMs,
+      signal: reqOpts?.signal,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    if (!res.ok) await this._throwHttpError(res);
     return res.text();
   }
 }

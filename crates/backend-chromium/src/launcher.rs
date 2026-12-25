@@ -36,7 +36,7 @@ impl Default for ChromiumConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
-            data_dir: PathBuf::from(".swe-data"),
+            data_dir: crate::discovery::default_user_data_dir(),
             headless: true,
             viewport_width: 1280,
             viewport_height: 800,
@@ -68,26 +68,45 @@ impl Drop for BrowserHandle {
         );
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
-                let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                let mut exited = false;
-                while std::time::Instant::now() < deadline {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {
-                            exited = true;
-                            break;
+                // Close fd 3 (`--remote-debugging-pipe`) immediately so Chrome starts exiting
+                // even if `Browser.close` timed out.
+                drop(child.stdin.take());
+                let pid = child.id();
+                let wait_until = |child: &mut Child, dur: Duration| -> bool {
+                    let deadline = std::time::Instant::now() + dur;
+                    while std::time::Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return true,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                            Err(_) => return false,
                         }
-                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                        Err(_) => break,
                     }
-                }
-                if !exited {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    false
+                };
+                if !wait_until(&mut child, Duration::from_secs(2)) {
+                    #[cfg(unix)]
+                    let _ = Command::new("/bin/kill")
+                        .args(["-TERM", "--", &format!("-{pid}")])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    if !wait_until(&mut child, Duration::from_secs(1)) {
+                        #[cfg(unix)]
+                        let _ = Command::new("/bin/kill")
+                            .args(["-KILL", "--", &format!("-{pid}")])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                 }
             }
         }
     }
 }
+
+const MAX_POOLED_IDLE_BROWSERS: usize = 4;
 
 /// Shared pool supervising one headless Chromium process per named profile (or one shared
 /// ephemeral process using isolated `Target.createBrowserContext` incognito contexts per tab).
@@ -133,8 +152,15 @@ impl ChromiumPool {
             map.get(&key).cloned()
         };
         if let Some(handle) = existing {
-            if is_browser_alive(&handle) {
-                return Ok(handle);
+            match check_browser_health(&handle) {
+                BrowserHealth::Alive => return Ok(handle),
+                BrowserHealth::Busy => {
+                    return Err(BackendError::Unavailable(
+                        "Chromium process for this profile is still running but unresponsive"
+                            .into(),
+                    ));
+                }
+                BrowserHealth::Dead => {}
             }
         }
 
@@ -155,12 +181,21 @@ impl ChromiumPool {
             map.get(&key).cloned()
         };
         if let Some(handle) = existing_after {
-            if is_browser_alive(&handle) {
-                return Ok(handle);
-            }
-            let mut map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
-                map.remove(&key);
+            match check_browser_health(&handle) {
+                BrowserHealth::Alive => return Ok(handle),
+                BrowserHealth::Busy => {
+                    // Never spawn a second Chrome against an active `--user-data-dir` lock.
+                    return Err(BackendError::Unavailable(
+                        "Chromium process for this profile is still running but unresponsive"
+                            .into(),
+                    ));
+                }
+                BrowserHealth::Dead => {
+                    let mut map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
+                        map.remove(&key);
+                    }
+                }
             }
         }
 
@@ -170,23 +205,66 @@ impl ChromiumPool {
             launch_managed_chrome(&self.config, key.as_deref())?
         };
         let arc = Arc::new(handle);
-        let mut map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(key, Arc::clone(&arc));
+        let mut evicted: Vec<Arc<BrowserHandle>> = Vec::new();
+        {
+            let mut map = self.browsers.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(key.clone(), Arc::clone(&arc));
+            // Bound idle browser retention so named profiles do not leak Chrome processes forever.
+            let idle_keys: Vec<Option<String>> = map
+                .iter()
+                .filter(|(k, h)| **k != key && Arc::strong_count(h) == 1)
+                .map(|(k, _)| k.clone())
+                .collect();
+            if idle_keys.len() > MAX_POOLED_IDLE_BROWSERS {
+                for evict_k in idle_keys
+                    .into_iter()
+                    .take(map.len().saturating_sub(MAX_POOLED_IDLE_BROWSERS + 1))
+                {
+                    if let Some(h) = map.remove(&evict_k) {
+                        evicted.push(h);
+                    }
+                }
+            }
+        }
+        // Prune unused per-profile launch locks so `launch_locks` stays bounded too.
+        {
+            let active_keys: std::collections::HashSet<Option<String>> = self
+                .browsers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+            let mut locks = self.launch_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|k, l| active_keys.contains(k) || Arc::strong_count(l) > 1);
+        }
+        // Drop evicted handles outside pool locks.
+        drop(evicted);
         Ok(arc)
     }
 }
 
-fn is_browser_alive(handle: &BrowserHandle) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserHealth {
+    Alive,
+    Busy,
+    Dead,
+}
+
+fn check_browser_health(handle: &BrowserHandle) -> BrowserHealth {
+    let mut process_alive = false;
     if !handle.attached_external {
         if let Ok(mut guard) = handle.child.lock() {
             if let Some(ref mut child) = *guard {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return false;
+                match child.try_wait() {
+                    Ok(Some(_)) => return BrowserHealth::Dead,
+                    Ok(None) => process_alive = true,
+                    Err(_) => return BrowserHealth::Dead,
                 }
             }
         }
     }
-    handle
+    if handle
         .cdp
         .send(
             None,
@@ -195,6 +273,33 @@ fn is_browser_alive(handle: &BrowserHandle) -> bool {
             Duration::from_secs(2),
         )
         .is_ok()
+    {
+        return BrowserHealth::Alive;
+    }
+    if process_alive {
+        // Retry once with a longer timeout before reporting Busy; never spawn a duplicate Chrome
+        // while the existing managed child is still running on the same `--user-data-dir`.
+        if handle
+            .cdp
+            .send(
+                None,
+                "Browser.getVersion",
+                serde_json::json!({}),
+                Duration::from_secs(3),
+            )
+            .is_ok()
+        {
+            return BrowserHealth::Alive;
+        }
+        if let Ok(mut guard) = handle.child.lock() {
+            if let Some(ref mut child) = *guard {
+                if matches!(child.try_wait(), Ok(None)) {
+                    return BrowserHealth::Busy;
+                }
+            }
+        }
+    }
+    BrowserHealth::Dead
 }
 
 #[derive(Deserialize)]
@@ -321,7 +426,9 @@ fn launch_managed_chrome(
                 "invalid profile name `{prof}`: only lowercase [a-z0-9_-] allowed"
             )));
         }
-        let dir = config.data_dir.join("profiles").join(prof).join("chrome");
+        let profiles_dir = config.data_dir.join("profiles");
+        let prof_dir = profiles_dir.join(prof);
+        let dir = prof_dir.join("chrome");
         std::fs::create_dir_all(&dir).map_err(|e| {
             BackendError::Unavailable(format!(
                 "failed to create profile dir {}: {e}",
@@ -331,7 +438,9 @@ fn launch_managed_chrome(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            for p in [&config.data_dir, &profiles_dir, &prof_dir, &dir] {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            }
         }
         (dir, None)
     } else {
@@ -347,11 +456,15 @@ fn launch_managed_chrome(
 
     #[cfg(unix)]
     let mut cmd = {
+        use std::os::unix::process::CommandExt;
         // Chrome quits when the pipe on its fd 3 closes. Our end is `child.stdin`, which the OS
         // closes however this process dies, so Chrome cannot outlive a killed daemon.
+        // Place Chrome in its own process group so `BrowserHandle::drop` can cleanly terminate
+        // the whole process group (renderers/GPU helpers included) without using `unsafe`.
         let mut c = Command::new("/bin/sh");
         c.args(["-c", r#"exec "$0" "$@" 3<&0 4>/dev/null </dev/null"#]);
         c.arg(&detected.path);
+        c.process_group(0);
         c
     };
     #[cfg(not(unix))]
@@ -441,19 +554,27 @@ fn launch_managed_chrome(
     std::thread::Builder::new()
         .name("swe-chrome-stderr".into())
         .spawn(move || {
-            let reader = BufReader::new(stderr);
+            let mut reader = BufReader::new(stderr);
             let mut sent = false;
             let mut recent_lines = Vec::new();
-            for line in reader.lines().map_while(Result::ok) {
-                if !sent {
-                    if let Some(pos) = line.find("DevTools listening on ") {
-                        let url = line[pos + "DevTools listening on ".len()..]
-                            .trim()
-                            .to_string();
-                        let _ = ws_tx.send(Ok(url));
-                        sent = true;
-                    } else if recent_lines.len() < 20 {
-                        recent_lines.push(line);
+            let mut raw_buf = Vec::new();
+            loop {
+                raw_buf.clear();
+                match reader.read_until(b'\n', &mut raw_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !sent {
+                            let line = String::from_utf8_lossy(&raw_buf);
+                            if let Some(pos) = line.find("DevTools listening on ") {
+                                let url = line[pos + "DevTools listening on ".len()..]
+                                    .trim()
+                                    .to_string();
+                                let _ = ws_tx.send(Ok(url));
+                                sent = true;
+                            } else if recent_lines.len() < 20 {
+                                recent_lines.push(line.trim_end().to_string());
+                            }
+                        }
                     }
                 }
             }

@@ -28,13 +28,28 @@ pub fn execute_surgical_peek(
         info.session_id.as_str()
     };
 
-    // 1. If this <img> was deferred under Lean mode, allowlist ONLY its URL and reload natively!
+    // 1. If this <img> (via `src` or `srcset`) was deferred under Lean mode, allowlist its URLs
+    //    and reload natively via DOM attribute mutation (ZERO JS injected!).
     if info.tag == "img" {
+        let mut candidate_urls: Vec<String> = Vec::new();
         if let Some(ref abs_src) = info.src {
+            candidate_urls.push(abs_src.clone());
+        }
+        for u in &info.srcset_urls {
+            if !candidate_urls.contains(u) {
+                candidate_urls.push(u.clone());
+            }
+        }
+        if !candidate_urls.is_empty() {
             let was_deferred = {
                 let mut f = event_state.fetch.lock().unwrap_or_else(|e| e.into_inner());
-                if f.deferred_image_urls.contains(abs_src) {
-                    f.peek_allowlist.insert(abs_src.clone());
+                let any_deferred = candidate_urls
+                    .iter()
+                    .any(|u| f.deferred_image_urls.contains(u));
+                if any_deferred {
+                    for u in &candidate_urls {
+                        f.peek_allowlist.insert(u.clone());
+                    }
                     true
                 } else {
                     false
@@ -42,12 +57,20 @@ pub fn execute_surgical_peek(
             };
             if was_deferred && info.backend_node_id > 0 {
                 fetched_lazy_asset = true;
-                let _ =
-                    reload_image_natively(cdp, dom_sid, event_state, info.backend_node_id, abs_src);
-                // Mark this image as no longer deferred so subsequent snapshots clear `[skipped]`
-                // and repeated peeks do not re-fetch from the network.
+                let _ = reload_image_natively(
+                    cdp,
+                    dom_sid,
+                    event_state,
+                    info.backend_node_id,
+                    info.src.as_deref(),
+                    info.srcset.as_deref(),
+                    &candidate_urls,
+                );
+                // Mark deferred URLs as fetched so subsequent snapshots clear `[skipped]`.
                 let mut f = event_state.fetch.lock().unwrap_or_else(|e| e.into_inner());
-                f.deferred_image_urls.remove(abs_src);
+                for u in &candidate_urls {
+                    f.deferred_image_urls.remove(u);
+                }
             }
         }
     }
@@ -110,34 +133,74 @@ fn reload_image_natively(
     session_id: &str,
     event_state: &SessionEventState,
     backend_node_id: i64,
-    abs_src: &str,
+    abs_src: Option<&str>,
+    raw_srcset: Option<&str>,
+    candidate_urls: &[String],
 ) -> Result<(), BackendError> {
     let node_id = cdp.node_id(session_id, backend_node_id)?;
     if node_id <= 0 {
         return Ok(());
     }
 
-    // Clear and restore `src` via native CDP DOM attribute mutation (ZERO JS injected!).
-    let _ = cdp.send(
-        Some(session_id),
-        "DOM.setAttributeValue",
-        json!({ "nodeId": node_id, "name": "src", "value": "" }),
-        Duration::from_secs(3),
-    );
-    let _ = cdp.send(
-        Some(session_id),
-        "DOM.setAttributeValue",
-        json!({ "nodeId": node_id, "name": "src", "value": abs_src }),
-        Duration::from_secs(3),
-    );
+    // Clear and restore `src` and `srcset` via native CDP DOM attribute mutation (ZERO JS injected!).
+    if let Some(src) = abs_src {
+        let _ = cdp.send(
+            Some(session_id),
+            "DOM.setAttributeValue",
+            json!({ "nodeId": node_id, "name": "src", "value": "" }),
+            Duration::from_secs(3),
+        );
+        let _ = cdp.send(
+            Some(session_id),
+            "DOM.setAttributeValue",
+            json!({ "nodeId": node_id, "name": "src", "value": src }),
+            Duration::from_secs(3),
+        );
+    }
+    if let Some(srcset) = raw_srcset {
+        let _ = cdp.send(
+            Some(session_id),
+            "DOM.setAttributeValue",
+            json!({ "nodeId": node_id, "name": "srcset", "value": "" }),
+            Duration::from_secs(3),
+        );
+        let _ = cdp.send(
+            Some(session_id),
+            "DOM.setAttributeValue",
+            json!({ "nodeId": node_id, "name": "srcset", "value": srcset }),
+            Duration::from_secs(3),
+        );
+    }
 
-    // Wait up to 1.5s for the image URL to finish loading.
+    // Wait up to 1.5s for any candidate URL (or its 301/302 redirected target) to finish loading.
     let deadline = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < deadline {
+        let redirect_targets: Vec<String> = event_state
+            .fetch
+            .lock()
+            .map(|f| {
+                let mut out = Vec::new();
+                for u in candidate_urls {
+                    let mut cur = u.as_str();
+                    for _ in 0..8 {
+                        if let Some(next) = f.peek_redirect_map.get(cur) {
+                            out.push(next.clone());
+                            cur = next.as_str();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
         let done = event_state
             .loaded_urls
             .lock()
-            .map(|s| s.contains(abs_src))
+            .map(|s| {
+                candidate_urls.iter().any(|u| s.contains(u))
+                    || redirect_targets.iter().any(|u| s.contains(u))
+            })
             .unwrap_or(false);
         if done {
             // Brief frame settle so image decodes before capture.
@@ -308,7 +371,6 @@ fn downscale_png_if_needed(
     let info = reader.info();
     let src_w = info.width;
     let src_h = info.height;
-    let color_type = info.color_type;
 
     if src_w == 0 || src_h == 0 || src_w > 8192 || src_h > 8192 {
         return Err(BackendError::PeekFailed(format!(
@@ -334,7 +396,8 @@ fn downscale_png_if_needed(
         .next_frame(&mut buf)
         .map_err(|e| BackendError::PeekFailed(format!("PNG frame read error: {e}")))?;
     let bytes = &buf[..frame_info.buffer_size()];
-    let bpp = match color_type {
+    // Use post-expansion `frame_info.color_type` (Indexed / tRNS PNGs expand to Rgb/Rgba!).
+    let bpp = match frame_info.color_type {
         png::ColorType::Rgba => 4usize,
         png::ColorType::Rgb => 3usize,
         png::ColorType::GrayscaleAlpha => 2usize,

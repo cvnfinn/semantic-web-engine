@@ -68,6 +68,8 @@ async fn connect_takeover_ws(
         .unwrap();
     req.headers_mut()
         .insert("Cookie", cookie_pair.parse().unwrap());
+    req.headers_mut()
+        .insert("Origin", format!("http://{addr}").parse().unwrap());
     let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     ws
 }
@@ -1081,15 +1083,13 @@ async fn bearer_auth_enforces_401_on_http_and_ws_while_allowing_health_and_takeo
         Message::Text(_)
     ));
 
-    // 6. WebSocket with valid `?token=` query param also succeeds (for browser WS clients)
-    let (mut ws_q, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}?token={secret}"))
-            .await
-            .unwrap();
-    assert!(matches!(
-        ws_q.next().await.unwrap().unwrap(),
-        Message::Text(_)
-    ));
+    // 6. WebSocket `?token=` query auth is strictly rejected (tokens must never live in URLs)
+    let ws_q_res =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{tab_id}?token={secret}")).await;
+    assert!(
+        ws_q_res.is_err(),
+        "WS ?token= query auth MUST be rejected to avoid URL/log leakage"
+    );
 
     // 7. Takeover start requires bearer auth, while UUID-protected /takeover/{token}* remains accessible without bearer auth!
     let tk_unauth = raw_http_request(
@@ -2333,15 +2333,45 @@ async fn security_hardening_host_origin_cswsh_takeover_headers_and_policy_lock()
         "cross-origin GET /tabs must be 403: {xorig_resp}"
     );
 
-    let mut ws_xorig = format!("ws://{addr}/ws/{tab_id}?token=agent-tok")
+    let mut ws_xorig = format!("ws://{addr}/ws/{tab_id}")
         .into_client_request()
         .unwrap();
+    ws_xorig
+        .headers_mut()
+        .insert("Authorization", "Bearer agent-tok".parse().unwrap());
     ws_xorig
         .headers_mut()
         .insert("Origin", "https://evil.example".parse().unwrap());
     assert!(
         tokio_tungstenite::connect_async(ws_xorig).await.is_err(),
         "cross-origin WS /ws/{tab_id} must be rejected"
+    );
+
+    // Takeover WS without Origin header MUST be rejected (C3)
+    let tk_start_resp = raw_http_request(
+        addr,
+        "POST",
+        &format!("/tabs/{tab_id}/takeover"),
+        Some("Bearer agent-tok"),
+        Some("{}"),
+    )
+    .await;
+    let tk_json: Value =
+        serde_json::from_str(tk_start_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let tk_tok = tk_json["token"].as_str().unwrap();
+    let tk_page = raw_http_request(addr, "GET", &format!("/takeover/{tk_tok}"), None, None).await;
+    let tk_cookie = extract_takeover_ws_cookie(&tk_page);
+    let mut tk_no_origin = format!("ws://{addr}/takeover/{tk_tok}/ws")
+        .into_client_request()
+        .unwrap();
+    tk_no_origin
+        .headers_mut()
+        .insert("Cookie", tk_cookie.parse().unwrap());
+    assert!(
+        tokio_tungstenite::connect_async(tk_no_origin)
+            .await
+            .is_err(),
+        "takeover WS without Origin header must be rejected"
     );
 
     // Locked operator --policy refuses /tabs/{id}/policy and /tabs/{id}/policy/approve with 403!

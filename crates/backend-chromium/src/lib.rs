@@ -63,7 +63,6 @@ pub struct ChromiumBackend {
     logical_url_override: Option<String>,
     inline_html: Option<String>,
     takeover_active: bool,
-    fetch_enabled: bool,
     targets: HashMap<RawNodeKey, NodeTargetInfo>,
 }
 
@@ -169,13 +168,28 @@ impl ChromiumBackend {
                 return Err(e);
             }
         };
-        let session_id = attached
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                BackendError::Unavailable("Target.attachToTarget returned no sessionId".into())
-            })?
-            .to_string();
+        let session_id = match attached.get("sessionId").and_then(|v| v.as_str()) {
+            Some(sid) if !sid.is_empty() => sid.to_string(),
+            _ => {
+                let _ = browser.cdp.send(
+                    None,
+                    "Target.closeTarget",
+                    json!({ "targetId": target_id }),
+                    Duration::from_secs(2),
+                );
+                if let Some(ref ctx_id) = browser_context_id {
+                    let _ = browser.cdp.send(
+                        None,
+                        "Target.disposeBrowserContext",
+                        json!({ "browserContextId": ctx_id }),
+                        Duration::from_secs(2),
+                    );
+                }
+                return Err(BackendError::Unavailable(
+                    "Target.attachToTarget returned no sessionId".into(),
+                ));
+            }
+        };
 
         let initial_mode = lean_policy.default_mode;
         let event_state = Arc::new(SessionEventState::new(
@@ -288,7 +302,6 @@ impl ChromiumBackend {
             logical_url_override: None,
             inline_html: None,
             takeover_active: false,
-            fetch_enabled: false,
             targets: HashMap::new(),
         };
 
@@ -323,8 +336,11 @@ impl ChromiumBackend {
                 json!({ "patterns": patterns }),
                 Duration::from_secs(5),
             );
-            self.fetch_enabled = res.is_ok();
-            if self.fetch_enabled {
+            let enabled = res.is_ok();
+            self.event_state
+                .fetch_enabled
+                .store(enabled, Ordering::SeqCst);
+            if enabled {
                 for csid in child_sids {
                     let _ = self.browser.cdp.send_fire_and_forget(
                         Some(&csid),
@@ -333,7 +349,7 @@ impl ChromiumBackend {
                     );
                 }
             }
-        } else if self.fetch_enabled {
+        } else if self.event_state.fetch_enabled.load(Ordering::SeqCst) {
             let _ = self.browser.cdp.send(
                 Some(&self.session_id),
                 "Fetch.disable",
@@ -346,7 +362,9 @@ impl ChromiumBackend {
                         .cdp
                         .send_fire_and_forget(Some(&csid), "Fetch.disable", json!({}));
             }
-            self.fetch_enabled = false;
+            self.event_state
+                .fetch_enabled
+                .store(false, Ordering::SeqCst);
         }
     }
 
@@ -494,7 +512,11 @@ impl ChromiumBackend {
                 input::dispatch_click_at(&self.browser.cdp, &self.session_id, x_px, y_px)?;
                 self.wait_for_action_settle(prev_load, prev_nav);
             }
-            EngineCommand::Fill { target, value } => {
+            EngineCommand::Fill {
+                target,
+                value,
+                redact,
+            } => {
                 let info = self.resolve_target(target)?;
                 if !input::dispatch_fill_target(
                     &self.browser.cdp,
@@ -504,6 +526,7 @@ impl ChromiumBackend {
                     self.viewport_w,
                     self.viewport_h,
                     expected,
+                    redact,
                 )? {
                     return Ok(false);
                 }
@@ -627,16 +650,18 @@ impl Drop for ChromiumBackend {
                 json!({}),
             );
         }
-        for child in self.event_state.child_sessions_snapshot() {
-            self.browser.cdp.unregister_session(&child.session_id);
-        }
-        self.browser.cdp.unregister_session(&self.session_id);
+        // Close the target BEFORE unregistering session handlers so any `beforeunload` dialog
+        // fired during `Target.closeTarget` is still auto-accepted instead of hanging teardown.
         let _ = self.browser.cdp.send(
             None,
             "Target.closeTarget",
             json!({ "targetId": self.target_id }),
             Duration::from_secs(2),
         );
+        for child in self.event_state.child_sessions_snapshot() {
+            self.browser.cdp.unregister_session(&child.session_id);
+        }
+        self.browser.cdp.unregister_session(&self.session_id);
         if let Some(ref ctx_id) = self.browser_context_id {
             let _ = self.browser.cdp.send(
                 None,
@@ -793,6 +818,7 @@ impl EngineBackend for ChromiumBackend {
         )?;
 
         self.wait_for_navigation_settle(prev_load_seq, Duration::from_secs(3));
+        self.event_state.nav_gen.fetch_add(1, Ordering::SeqCst);
         self.current_url = url.to_string();
         self.logical_url_override = Some(url.to_string());
         self.inline_html = Some(html.to_string());
@@ -836,6 +862,11 @@ impl EngineBackend for ChromiumBackend {
         };
         let last_mut = self.event_state.last_mutation_ms.load(Ordering::SeqCst);
         let child_sessions = self.event_state.child_sessions_snapshot();
+        let nav_gen = self.event_state.nav_gen.load(Ordering::SeqCst);
+        let doc_id = self
+            .document_id()
+            .map(|loader| format!("{loader}:{nav_gen}"))
+            .or_else(|| Some(format!("gen:{nav_gen}")));
 
         let snap = capture_native_snapshot(
             &self.browser.cdp,
@@ -848,6 +879,8 @@ impl EngineBackend for ChromiumBackend {
             &deferred_urls,
             self.logical_url_override.as_deref(),
             last_mut,
+            doc_id,
+            nav_gen,
         )?;
         if snap.actual_url.starts_with("chrome-error://") {
             if let Some((blocked_url, reason)) = self
@@ -990,22 +1023,29 @@ impl EngineBackend for ChromiumBackend {
                 f.page_mode = LoadingMode::Full;
             }
             self.sync_fetch_interception(LoadingMode::Full);
-            let (vw, vh) = (self.viewport_w as u32, self.viewport_h as u32);
-            let _ = self.browser.cdp.send(
-                Some(&self.session_id),
-                "Page.startScreencast",
-                json!({
-                    "format": "jpeg",
-                    "quality": 75,
-                    "maxWidth": vw,
-                    "maxHeight": vh,
-                    "everyNthFrame": 1
-                }),
-                Duration::from_secs(5),
-            );
-            // Prime an immediate visual frame so static pages render instantaneously on connect.
+            // Prime one immediate visual frame so newly attached viewers see the page right away;
+            // continuous `Page.startScreencast` starts only when a viewer attaches via
+            // `TakeoverBridge::acquire_screencast_viewer` and stops when the last viewer drops.
             self.takeover_bridge.prime_initial_frame();
+            if self.event_state.screencast_viewers.load(Ordering::SeqCst) > 0 {
+                let (vw, vh) = (self.viewport_w as u32, self.viewport_h as u32);
+                let _ = self.browser.cdp.send(
+                    Some(&self.session_id),
+                    "Page.startScreencast",
+                    json!({
+                        "format": "jpeg",
+                        "quality": 75,
+                        "maxWidth": vw,
+                        "maxHeight": vh,
+                        "everyNthFrame": 1
+                    }),
+                    Duration::from_secs(5),
+                );
+            }
         } else {
+            self.event_state
+                .screencast_viewers
+                .store(0, Ordering::SeqCst);
             let _ = self.browser.cdp.send(
                 Some(&self.session_id),
                 "Page.stopScreencast",

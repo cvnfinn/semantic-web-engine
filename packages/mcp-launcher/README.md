@@ -37,8 +37,8 @@ Zero-compile Node MCP launcher for [**Semantic Web Engine**](https://github.com/
 
 - `--cdp-url http://127.0.0.1:9222` — attach to an already-running Chrome/Brave instance
 - `--chrome-path /path/to/chrome` — use a specific Chromium binary
-- `--data-dir ~/.swe-data` — persist saved login profiles and per-site settings
+- `--data-dir <dir>` — override the OS user-private data directory for login profiles, run ledgers, and per-site settings
 - `--policy policy.json` — which steps need the approval of a person
-- `--flows-dir .swe/flows` — where `run` keeps saved tasks
+- `--flows-dir <dir>` — override where `run` keeps saved tasks (defaults to `<data_dir>/flows`)
 - `--backend auto|chromium|harness` — select backend routing mode (default: `auto`)
 - `--setup` — run `swe setup` to install latest Stable Chrome-for-Testing on headless servers/CI

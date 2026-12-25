@@ -37,6 +37,17 @@ pub enum Visibility {
     Collapse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CssPosition {
+    #[default]
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputedStyleSummary {
     pub display: DisplayMode,
@@ -54,12 +65,22 @@ pub struct ComputedStyleSummary {
     /// True when this element or its backdrop paints an opaque cover over lower layers.
     pub is_opaque_backdrop: bool,
     pub overflow_hidden: bool,
+    /// Per-axis overflow clipping flags (`overflow-x`/`overflow-y` hidden/clip/scroll/auto).
+    #[serde(default)]
+    pub clips_x: bool,
+    #[serde(default)]
+    pub clips_y: bool,
     /// True when clipped to zero area via `clip: rect(0,0,0,0)` or `clip-path: inset(50%)`/`circle(0px)`.
     #[serde(default)]
     pub clipped_zero: bool,
     pub pointer_events_none: bool,
     pub cursor_pointer: bool,
     pub position_fixed_or_sticky: bool,
+    #[serde(default)]
+    pub position: CssPosition,
+    /// True for elements promoted to the browser top layer (e.g. `dialog.showModal()`).
+    #[serde(default)]
+    pub is_top_layer: bool,
 }
 
 impl Default for ComputedStyleSummary {
@@ -76,10 +97,14 @@ impl Default for ComputedStyleSummary {
             stacking_order: 0,
             is_opaque_backdrop: false,
             overflow_hidden: false,
+            clips_x: false,
+            clips_y: false,
             clipped_zero: false,
             pointer_events_none: false,
             cursor_pointer: false,
             position_fixed_or_sticky: false,
+            position: CssPosition::Static,
+            is_top_layer: false,
         }
     }
 }
@@ -128,6 +153,8 @@ pub struct RawLayoutBox {
     pub placeholder: Option<String>,
     pub href: Option<String>,
     pub src: Option<String>,
+    #[serde(default)]
+    pub srcset: Option<String>,
     pub alt: Option<String>,
     pub title_attr: Option<String>,
     pub select_options: Vec<String>,
@@ -141,6 +168,9 @@ pub struct RawLayoutBox {
     pub style: ComputedStyleSummary,
     pub interactivity: InteractivitySignals,
     pub frame_origin: Option<String>,
+    /// Shadow root scope id (`0` = light DOM of the enclosing document; `> 0` = distinct ShadowRoot).
+    #[serde(default)]
+    pub shadow_scope: u32,
     /// True when the Smart Lean Loader skipped fetching the media/image bytes.
     pub is_skipped_asset: bool,
 }
@@ -171,6 +201,7 @@ impl Default for RawLayoutBox {
             placeholder: None,
             href: None,
             src: None,
+            srcset: None,
             alt: None,
             title_attr: None,
             select_options: Vec::new(),
@@ -181,6 +212,7 @@ impl Default for RawLayoutBox {
             style: ComputedStyleSummary::default(),
             interactivity: InteractivitySignals::default(),
             frame_origin: None,
+            shadow_scope: 0,
             is_skipped_asset: false,
         }
     }
@@ -208,6 +240,9 @@ pub struct RawLayoutFrame {
     pub pending_mutations: u32,
     pub active_animations: u32,
     pub last_mutation_ms: u64,
+    /// Document identity that changes on top-level navigation / reload, used to invalidate stale `#id` handles.
+    #[serde(default)]
+    pub document_id: Option<String>,
 }
 
 /// Resource classification for the Smart Lean Loader.
@@ -390,6 +425,8 @@ pub enum EngineCommand {
     Fill {
         target: RawNodeKey,
         value: String,
+        #[serde(default)]
+        redact: bool,
     },
     Select {
         target: RawNodeKey,
@@ -524,6 +561,10 @@ pub trait TakeoverBridge: Send + Sync {
     fn latest_frame(&self) -> Option<TakeoverFrame>;
     fn send_input(&self, event: TakeoverInputEvent) -> Result<(), BackendError>;
     fn viewport_size(&self) -> (u32, u32);
+    /// Ref-counted screencast viewer registration (starts screencast on 0 -> 1).
+    fn acquire_screencast_viewer(&self) {}
+    /// Ref-counted screencast viewer release (stops screencast on 1 -> 0).
+    fn release_screencast_viewer(&self) {}
 }
 
 #[derive(Debug, Error)]

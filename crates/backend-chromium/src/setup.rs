@@ -180,21 +180,48 @@ pub async fn install_chrome_for_testing_with_sha256(
     let platform = current_cft_platform()?;
     let client = reqwest::Client::builder()
         .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let url = attempt.url().as_str().to_string();
+            if validate_cft_download_url(&url).is_ok()
+                || attempt
+                    .url()
+                    .host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("googlechromelabs.github.io"))
+            {
+                attempt.follow()
+            } else {
+                attempt.error(format!("blocked redirect to untrusted host `{url}`"))
+            }
+        }))
         .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(concat!("semantic-web-engine/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
-    let meta: CftResponse = client
+    let mut manifest_resp = client
         .get(CFT_API_URL)
         .timeout(MANIFEST_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("failed to fetch Chrome-for-Testing manifest: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("Chrome-for-Testing manifest HTTP error: {e}"))?
-        .json()
+        .map_err(|e| format!("Chrome-for-Testing manifest HTTP error: {e}"))?;
+    const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+    let mut manifest_buf = Vec::new();
+    while let Some(chunk) = manifest_resp
+        .chunk()
         .await
+        .map_err(|e| format!("failed to read Chrome-for-Testing manifest: {e}"))?
+    {
+        if manifest_buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err("Chrome-for-Testing manifest exceeded 16 MiB safety limit".into());
+        }
+        manifest_buf.extend_from_slice(&chunk);
+    }
+    let meta: CftResponse = serde_json::from_slice(&manifest_buf)
         .map_err(|e| format!("failed to parse Chrome-for-Testing manifest: {e}"))?;
 
     let version = meta.channels.stable.version;
@@ -523,7 +550,9 @@ pub(crate) fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), Str
     }
 
     // Pass 2: Create validated symlinks only after all real directories and files exist, ensuring
-    // no parent component is a symlink and no symlink target (even via chained links) escapes dest.
+    // no parent component is a symlink and no symlink target exceeds 4096 bytes.
+    #[cfg(unix)]
+    let mut created_symlinks: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(symlink_entries.len());
     #[cfg(unix)]
     for (rel, i) in symlink_entries {
         use std::io::Read;
@@ -532,12 +561,20 @@ pub(crate) fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), Str
             .map_err(|e| format!("zip entry read error: {e}"))?;
         ensure_no_symlink_components(dest, &rel)?;
         let out_path = dest.join(&rel);
-        let mut target_str = String::new();
+        let mut raw_target = Vec::new();
         entry
             .by_ref()
-            .take(4096)
-            .read_to_string(&mut target_str)
+            .take(4097)
+            .read_to_end(&mut raw_target)
             .map_err(|e| format!("read symlink entry {} failed: {e}", out_path.display()))?;
+        if raw_target.len() > 4096 {
+            return Err(format!(
+                "zip symlink `{}` target exceeds 4096-byte safety cap",
+                rel.display()
+            ));
+        }
+        let target_str = String::from_utf8(raw_target)
+            .map_err(|_| format!("zip symlink `{}` target is not valid UTF-8", rel.display()))?;
         let target_trimmed = target_str.trim_end_matches(['\0', '\r', '\n']);
         validate_symlink_target(dest, &out_path, Path::new(target_trimmed))?;
         if let Some(parent) = out_path.parent() {
@@ -565,20 +602,111 @@ pub(crate) fn extract_zip_safely(zip_path: &Path, dest: &Path) -> Result<(), Str
                 target_trimmed
             )
         })?;
-        // Verify the resolved target (if it exists) stays strictly within canon_dest.
-        if let Ok(resolved) = std::fs::canonicalize(&out_path) {
-            if !resolved.starts_with(&canon_dest) {
-                let _ = std::fs::remove_file(&out_path);
-                return Err(format!(
-                    "zip symlink `{}` resolves outside extraction root",
-                    rel.display()
-                ));
+        created_symlinks.push((rel, out_path));
+    }
+    // Pass 3: Re-resolve EVERY created symlink step-by-step (including dangling and reverse-ordered
+    // chained symlinks) so no chain can escape `canon_dest`.
+    #[cfg(unix)]
+    for (rel, out_path) in &created_symlinks {
+        if let Err(err) = verify_symlink_chain_contained(&canon_dest, out_path, 40) {
+            for (_, p) in &created_symlinks {
+                let _ = std::fs::remove_file(p);
             }
+            return Err(format!(
+                "zip symlink `{}` failed containment check: {err}",
+                rel.display()
+            ));
         }
     }
     #[cfg(not(unix))]
     let _ = (symlink_entries, canon_dest);
 
+    Ok(())
+}
+
+/// Resolves a path component-by-component following symlinks (even when the final target is
+/// dangling) and fails immediately if any intermediate or final path escapes `canon_root` or
+/// exceeds `max_hops` symlink dereferences.
+#[cfg(unix)]
+fn verify_symlink_chain_contained(
+    canon_root: &Path,
+    start_path: &Path,
+    max_hops: usize,
+) -> Result<(), String> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    let mut current = canon_root.to_path_buf();
+    let rel_start: PathBuf = match start_path.strip_prefix(canon_root) {
+        Ok(rel) => rel.to_path_buf(),
+        Err(_) => {
+            let parent = start_path
+                .parent()
+                .ok_or_else(|| "missing symlink parent".to_string())?;
+            let canon_p = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+            let rel_p = canon_p
+                .strip_prefix(canon_root)
+                .map_err(|_| "symlink parent escapes root".to_string())?;
+            rel_p.join(start_path.file_name().unwrap_or_default())
+        }
+    };
+
+    let mut queue: VecDeque<std::ffi::OsString> = rel_start
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut hops = 0usize;
+
+    while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if current == canon_root || !current.pop() || !current.starts_with(canon_root) {
+                return Err("symlink chain traverses above extraction root".into());
+            }
+            continue;
+        }
+        let next = current.join(&part);
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > max_hops {
+                    return Err("symlink loop or excessive chain depth".into());
+                }
+                let target =
+                    std::fs::read_link(&next).map_err(|e| format!("read_link failed: {e}"))?;
+                if target.is_absolute() {
+                    return Err(format!("absolute symlink target `{}`", target.display()));
+                }
+                let mut expanded = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => expanded.push(std::ffi::OsString::from("..")),
+                        Component::Normal(s) => expanded.push(s.to_os_string()),
+                        Component::RootDir | Component::Prefix(_) => {
+                            return Err("absolute symlink component".into());
+                        }
+                    }
+                }
+                for item in expanded.into_iter().rev() {
+                    queue.push_front(item);
+                }
+            }
+            Ok(_) | Err(_) => {
+                // Regular file, dir, or dangling leaf: advance `current` and continue checking
+                // any remaining `..` components!
+                current = next;
+            }
+        }
+        if !current.starts_with(canon_root) {
+            return Err("resolved path escaped extraction root".into());
+        }
+    }
     Ok(())
 }
 

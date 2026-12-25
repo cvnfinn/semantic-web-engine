@@ -11,8 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin swe \
-    && strip /src/target/release/swe
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --bin swe \
+    && strip /src/target/release/swe \
+    && cp /src/target/release/swe /usr/local/bin/swe
 
 FROM debian:bookworm-slim AS runtime
 
@@ -32,7 +35,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin swe \
     && mkdir -p /data \
     && chown -R swe:swe /data
 
-COPY --from=builder /src/target/release/swe /usr/local/bin/swe
+COPY --from=builder /usr/local/bin/swe /usr/local/bin/swe
 
 USER swe
 WORKDIR /data

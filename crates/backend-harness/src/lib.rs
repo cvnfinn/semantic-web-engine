@@ -23,6 +23,9 @@ pub struct HarnessBackend {
     loading_mode: LoadingMode,
     takeover_active: bool,
     doc: DomDocument,
+    doc_generation: u64,
+    inline_html: bool,
+    url_guard: Option<backend_trait::UrlGuard>,
     last_mutation_ms: u64,
     /// Security guardrail: `file://` navigation is disabled by default so daemon/MCP callers
     /// cannot read arbitrary local files off disk unless explicitly opted in.
@@ -55,6 +58,9 @@ impl HarnessBackend {
             loading_mode: mode,
             takeover_active: false,
             doc,
+            doc_generation: 1,
+            inline_html: false,
+            url_guard: None,
             last_mutation_ms: now_ms(),
             allow_file_urls: false,
             last_coordinate_click: None,
@@ -138,6 +144,14 @@ impl EngineBackend for HarnessBackend {
 
     fn navigate(&mut self, url: &str) -> Result<(), BackendError> {
         let trimmed = url.trim();
+        if let Some(ref guard) = self.url_guard {
+            if let Err(reason) = guard(trimmed) {
+                return Err(BackendError::NavigationFailed {
+                    url: trimmed.to_string(),
+                    reason,
+                });
+            }
+        }
 
         if let Some((canonical, html)) = fixtures::load_fixture(trimmed) {
             let mode = if self.takeover_active {
@@ -150,7 +164,15 @@ impl EngineBackend for HarnessBackend {
             self.loading_mode = mode;
             self.scroll_x = 0.0;
             self.scroll_y = 0.0;
-            self.doc = DomDocument::parse_html(canonical, &html, mode, &self.lean_policy);
+            self.doc_generation = self.doc_generation.saturating_add(1);
+            self.inline_html = false;
+            self.doc = DomDocument::parse_html_with_key_base(
+                canonical,
+                &html,
+                mode,
+                &self.lean_policy,
+                self.doc_generation,
+            );
             self.last_mutation_ms = now_ms();
             return Ok(());
         }
@@ -177,18 +199,29 @@ impl EngineBackend for HarnessBackend {
                 })?;
             self.scroll_x = 0.0;
             self.scroll_y = 0.0;
-            self.doc = DomDocument::parse_html(trimmed, &html, mode, &self.lean_policy);
+            self.doc_generation = self.doc_generation.saturating_add(1);
+            self.inline_html = false;
+            self.doc = DomDocument::parse_html_with_key_base(
+                trimmed,
+                &html,
+                mode,
+                &self.lean_policy,
+                self.doc_generation,
+            );
             self.last_mutation_ms = now_ms();
             return Ok(());
         }
         if trimmed == "about:blank" {
             self.scroll_x = 0.0;
             self.scroll_y = 0.0;
-            self.doc = DomDocument::parse_html(
+            self.doc_generation = self.doc_generation.saturating_add(1);
+            self.inline_html = false;
+            self.doc = DomDocument::parse_html_with_key_base(
                 "about:blank",
                 "<!DOCTYPE html><html><head><title>Blank</title></head><body></body></html>",
                 mode,
                 &self.lean_policy,
+                self.doc_generation,
             );
             self.last_mutation_ms = now_ms();
             return Ok(());
@@ -209,13 +242,21 @@ impl EngineBackend for HarnessBackend {
         self.loading_mode = mode;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
-        self.doc = DomDocument::parse_html(url, html, mode, &self.lean_policy);
+        self.doc_generation = self.doc_generation.saturating_add(1);
+        self.inline_html = true;
+        self.doc = DomDocument::parse_html_with_key_base(
+            url,
+            html,
+            mode,
+            &self.lean_policy,
+            self.doc_generation,
+        );
         self.last_mutation_ms = now_ms();
         Ok(())
     }
 
     fn layout_frame(&mut self) -> Result<RawLayoutFrame, BackendError> {
-        Ok(layout::compute_layout_frame(
+        let mut frame = layout::compute_layout_frame(
             &self.doc,
             self.viewport_w,
             self.viewport_h,
@@ -223,7 +264,21 @@ impl EngineBackend for HarnessBackend {
             self.scroll_y,
             self.loading_mode,
             self.last_mutation_ms,
-        ))
+        );
+        frame.document_id = self.document_id();
+        Ok(frame)
+    }
+
+    fn document_id(&self) -> Option<String> {
+        Some(format!("harness-doc-{}", self.doc_generation))
+    }
+
+    fn set_url_guard(&mut self, guard: Option<backend_trait::UrlGuard>) {
+        self.url_guard = guard;
+    }
+
+    fn is_inline_html(&self) -> bool {
+        self.inline_html
     }
 
     // Nothing changes a page here between two commands.
@@ -307,7 +362,7 @@ impl EngineBackend for HarnessBackend {
                 }
                 self.last_mutation_ms = now_ms();
             }
-            EngineCommand::Fill { target, value } => {
+            EngineCommand::Fill { target, value, .. } => {
                 let idx = self
                     .doc
                     .find_by_key(target)
@@ -340,18 +395,26 @@ impl EngineBackend for HarnessBackend {
                         reason: format!("cannot select on <{}>", self.doc.nodes[idx].tag),
                     });
                 }
-                // Match exact option text, option value, or case-insensitive substring
+                // Match exact option text, option value, or case-insensitive substring (ignoring disabled options)
+                let is_disabled = |i: usize| {
+                    self.doc.nodes[idx]
+                        .select_option_disabled
+                        .get(i)
+                        .copied()
+                        .unwrap_or(false)
+                };
                 let matched = self.doc.nodes[idx]
                     .select_options
                     .iter()
-                    .find(|o| o.eq_ignore_ascii_case(&value))
-                    .cloned()
+                    .enumerate()
+                    .find(|(i, o)| !is_disabled(*i) && o.eq_ignore_ascii_case(&value))
+                    .map(|(_, o)| o.clone())
                     .or_else(|| {
                         self.doc.nodes[idx]
                             .select_option_values
                             .iter()
                             .enumerate()
-                            .find(|(_, v)| v.eq_ignore_ascii_case(&value))
+                            .find(|(i, v)| !is_disabled(*i) && v.eq_ignore_ascii_case(&value))
                             .and_then(|(i, _)| self.doc.nodes[idx].select_options.get(i).cloned())
                     })
                     .or_else(|| {
@@ -363,14 +426,7 @@ impl EngineBackend for HarnessBackend {
                             .select_options
                             .iter()
                             .enumerate()
-                            .find(|(i, o)| {
-                                !self.doc.nodes[idx]
-                                    .select_option_disabled
-                                    .get(*i)
-                                    .copied()
-                                    .unwrap_or(false)
-                                    && o.to_ascii_lowercase().contains(&lv)
-                            })
+                            .find(|(i, o)| !is_disabled(*i) && o.to_ascii_lowercase().contains(&lv))
                             .map(|(_, o)| o.clone())
                     });
                 let chosen = matched.ok_or_else(|| BackendError::InvalidAction {

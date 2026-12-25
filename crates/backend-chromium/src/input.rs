@@ -112,9 +112,13 @@ fn in_tab(spots: &[Spot]) -> (f32, f32) {
         .map_or((0.0, 0.0), |s| (s.x as f32, s.y as f32))
 }
 
-/// Asks each process which node is at a place.
-fn start_hits(cdp: &CdpConnection, spots: &[Spot]) -> Result<Vec<PendingReply>, BackendError> {
-    let mut hits = Vec::new();
+/// Asks each process which node is at a place, rejecting off-viewport spots where Chromium's
+/// `Input.dispatchMouseEvent` would be dropped even though `DOM.getNodeForLocation` hits in document space.
+fn start_hits(
+    cdp: &CdpConnection,
+    spots: &[Spot],
+) -> Result<Vec<Option<PendingReply>>, BackendError> {
+    let mut hits = Vec::with_capacity(spots.len());
     for spot in spots {
         // `DOM.getNodeForLocation` takes a position on the page, not in the viewport.
         // `cssLayoutViewport` would be wrong on a page that scrolls to the left.
@@ -124,27 +128,72 @@ fn start_hits(cdp: &CdpConnection, spots: &[Spot]) -> Result<Vec<PendingReply>, 
             json!({}),
             INPUT_TIMEOUT,
         )?;
-        let scrolled = |axis: &str| metrics["cssVisualViewport"][axis].as_f64().unwrap_or(0.0);
-        hits.push(cdp.start(
+        let vp = &metrics["cssVisualViewport"];
+        let cw = vp["clientWidth"].as_f64().unwrap_or(0.0);
+        let ch = vp["clientHeight"].as_f64().unwrap_or(0.0);
+        if (cw > 0.0 && (spot.x < 0.0 || spot.x >= cw))
+            || (ch > 0.0 && (spot.y < 0.0 || spot.y >= ch))
+        {
+            hits.push(None);
+            continue;
+        }
+        let scrolled = |axis: &str| vp[axis].as_f64().unwrap_or(0.0);
+        hits.push(Some(cdp.start(
             Some(spot.session),
             "DOM.getNodeForLocation",
             json!({
                 "x": (spot.x + scrolled("pageX")).round() as i64,
                 "y": (spot.y + scrolled("pageY")).round() as i64
             }),
-        )?);
+        )?));
     }
     Ok(hits)
 }
 
-/// The node at a place, if nothing is in front of the frames it is in.
-fn node_hit(hits: Vec<PendingReply>, spots: &[Spot]) -> Option<i64> {
-    let nodes = hits
+/// The node at a place, if every spot lies inside its viewport and nothing is in front of the frames it is in.
+fn node_hit(hits: Vec<Option<PendingReply>>, spots: &[Spot]) -> Option<i64> {
+    if hits.is_empty() || hits.iter().any(Option::is_none) {
+        return None;
+    }
+    let nodes: Vec<Option<i64>> = hits
         .into_iter()
-        .map(|hit| hit.wait(INPUT_TIMEOUT).ok()?["backendNodeId"].as_i64());
-    let nodes: Vec<Option<i64>> = nodes.collect();
+        .map(|hit| hit?.wait(INPUT_TIMEOUT).ok()?["backendNodeId"].as_i64())
+        .collect();
     let in_front = |(spot, hit): (&Spot, &Option<i64>)| spot.frame.is_some() && spot.frame != *hit;
     (!spots.iter().zip(&nodes).any(in_front)).then_some(nodes[0])?
+}
+
+/// RAII guard ensuring `mouseReleased` is always sent (off-page at `(-1, -1)`) if any `?`
+/// early return or panic happens after `mousePressed`.
+struct MouseDownGuard<'a> {
+    cdp: &'a CdpConnection,
+    session_id: &'a str,
+    armed: bool,
+}
+
+impl<'a> MouseDownGuard<'a> {
+    fn arm(cdp: &'a CdpConnection, session_id: &'a str) -> Self {
+        Self {
+            cdp,
+            session_id,
+            armed: true,
+        }
+    }
+
+    fn release(mut self, x: f32, y: f32) -> Result<(), BackendError> {
+        self.armed = false;
+        dispatch_mouse(self.cdp, self.session_id, "mouseReleased", x, y)?.wait(INPUT_TIMEOUT)?;
+        Ok(())
+    }
+}
+
+impl Drop for MouseDownGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = dispatch_mouse(self.cdp, self.session_id, "mouseReleased", -1.0, -1.0)
+                .and_then(|r| r.wait(INPUT_TIMEOUT));
+        }
+    }
 }
 
 fn refuse<T>(info: &NodeTargetInfo, reason: impl Into<String>) -> Result<T, BackendError> {
@@ -241,11 +290,13 @@ pub fn dispatch_click_target(
     let (x, y) = resolve_target_center(cdp, info, viewport_w, viewport_h);
     dispatch_mouse(cdp, session_id, "mouseMoved", x, y)?.wait(INPUT_TIMEOUT)?;
     dispatch_mouse(cdp, session_id, "mousePressed", x, y)?.wait(INPUT_TIMEOUT)?;
+    let guard = MouseDownGuard::arm(cdp, session_id);
     // A field that loses the focus by that can show a message, which moves the control.
+    // Release off-page if the control vanished so a replacement button at `(x, y)` is never clicked.
     let now = find_spot(cdp, info, Place::Middle);
     let is_left = now.is_some();
-    let (x, y) = now.map_or((x, y), |spots| in_tab(&spots));
-    dispatch_mouse(cdp, session_id, "mouseReleased", x, y)?.wait(INPUT_TIMEOUT)?;
+    let (rx, ry) = now.map_or((-1.0, -1.0), |spots| in_tab(&spots));
+    guard.release(rx, ry)?;
     Ok(is_left)
 }
 
@@ -371,6 +422,7 @@ fn focused_field(
 /// Fills an `<input>`, `<textarea>`, or contenteditable element natively with ZERO JS:
 /// Focuses the control, selects any existing text via Blink's native `"selectAll"` editing
 /// command, then calls `Input.insertText` so React/Vue/HTML `input` events fire.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_fill_target(
     cdp: &CdpConnection,
     session_id: &str,
@@ -379,6 +431,7 @@ pub fn dispatch_fill_target(
     viewport_w: f32,
     viewport_h: f32,
     expected: Option<&Expected>,
+    redact: bool,
 ) -> Result<bool, BackendError> {
     // The box around a field cannot have the focus itself. After the click, `keys_go_to` looks again.
     let _ = dispatch_focus_target(cdp, session_id, info, viewport_w, viewport_h, expected);
@@ -423,13 +476,14 @@ pub fn dispatch_fill_target(
     // fields only let digits and shortcuts through. Masks like imask note the selection as a key
     // goes down, so in a field a second one tells them that all of it is selected.
     let keys = ["rawKeyDown", "keyUp", "rawKeyDown", "keyUp"];
+    let select_all_mod = if cdp.is_macos_browser() { 4 } else { 2 };
     for kind in keys
         .into_iter()
         .take(if is_field(&info.tag) { 4 } else { 2 })
     {
         let mut key = json!({
             "type": kind,
-            "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 },
+            "modifiers": select_all_mod,
             "key": "a",
             "code": "KeyA",
             "windowsVirtualKeyCode": 65,
@@ -482,6 +536,9 @@ pub fn dispatch_fill_target(
     if is_rest || is_same(&text, value) {
         return Ok(true);
     }
+    if redact {
+        return refuse(info, "the field did not accept the secret value");
+    }
     let text: String = text.chars().take(80).collect();
     refuse(info, format!("it holds `{text}` now"))
 }
@@ -495,17 +552,38 @@ pub fn is_same(text: &str, value: &str) -> bool {
     };
     let text_sig = |s: &str| {
         s.chars()
-            .filter(|c| c.is_alphabetic() || matches!(c, '@' | '.' | '/' | ':' | '_' | '+'))
+            .filter(|c| {
+                c.is_alphabetic()
+                    || matches!(
+                        c,
+                        '@' | '.' | '/' | ':' | '_' | '+' | '?' | '=' | '&' | '#' | '%' | '-'
+                    )
+            })
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
+    let has_structural_punct =
+        |s: &str| s.chars().any(|c| matches!(c, '@' | '/' | '?' | '=' | '&')) || s.contains("://");
     let runs = |s: &str| -> Vec<String> {
         let runs = s.split(|c: char| !c.is_numeric()).filter(|r| !r.is_empty());
         runs.map(String::from).collect()
     };
-    // Zeros can come in front, but not go away.
-    let padded =
-        |shown: &String, asked: &String| shown == asked || shown.trim_start_matches('0') == asked;
+    // Zeros can come in front (after any leading `-`), but not go away.
+    let padded = |shown: &String, asked: &String| {
+        if shown == asked {
+            return true;
+        }
+        let (s_neg, s_rest) = shown
+            .strip_prefix('-')
+            .map_or((false, shown.as_str()), |r| (true, r));
+        let (a_neg, a_rest) = asked
+            .strip_prefix('-')
+            .map_or((false, asked.as_str()), |r| (true, r));
+        s_neg == a_neg
+            && s_rest
+                .strip_suffix(a_rest)
+                .is_some_and(|zeros| zeros.bytes().all(|b| b == b'0'))
+    };
     let (word, shown, asked) = (letters(value), runs(text), runs(value));
     if text.trim() == value.trim() {
         return true;
@@ -513,8 +591,10 @@ pub fn is_same(text: &str, value: &str) -> bool {
     if word.is_empty() && asked.is_empty() || !word.is_empty() && word != letters(text) {
         return false;
     }
-    // For non-numeric text (emails, URLs, paths, identifiers), preserve structural punctuation.
-    if asked.is_empty() && shown.is_empty() && text_sig(value) != text_sig(text) {
+    // Preserve structural punctuation on non-numeric text AND alphanumeric emails/URLs/paths.
+    if ((asked.is_empty() && shown.is_empty()) || (!word.is_empty() && has_structural_punct(value)))
+        && text_sig(value) != text_sig(text)
+    {
         return false;
     }
     let allow_ambiguous_decimal = value.contains('.') || value.contains(',');
@@ -689,6 +769,115 @@ fn comes_true(
 /// The menu of a closed `<select>` is not part of the page, and keys only find an option by its first
 /// letters or step through all before it. In a list box, a click selects exactly one option and
 /// fires one `change`. So for that moment the control gets `size=2`, which makes it a list box.
+fn read_live_select_options(
+    cdp: &CdpConnection,
+    info: &NodeTargetInfo,
+) -> Option<Vec<SelectOptionInfo>> {
+    fn collect_node_text(node: &Value, out: &mut String) {
+        if node["nodeType"].as_i64() == Some(3) {
+            if let Some(v) = node["nodeValue"].as_str() {
+                out.push_str(v);
+            }
+        }
+        if let Some(children) = node["children"].as_array() {
+            for c in children {
+                collect_node_text(c, out);
+            }
+        }
+    }
+    fn walk_options(node: &Value, group_disabled: bool, out: &mut Vec<SelectOptionInfo>) {
+        let name = node["nodeName"].as_str().unwrap_or("").to_ascii_lowercase();
+        if name == "option" {
+            let bid = node["backendNodeId"].as_i64().unwrap_or(0);
+            if bid > 0 {
+                let mut text = String::new();
+                collect_node_text(node, &mut text);
+                let text = text.trim().to_string();
+                let value = attribute(node, "value").map(String::from);
+                let disabled = group_disabled || attribute(node, "disabled").is_some();
+                let selected = attribute(node, "selected").is_some();
+                let label = if text.is_empty() {
+                    value.clone().unwrap_or_default()
+                } else {
+                    text
+                };
+                out.push(SelectOptionInfo {
+                    backend_node_id: bid,
+                    text: label,
+                    value,
+                    selected,
+                    disabled,
+                });
+            }
+            return;
+        }
+        let next_group_disabled =
+            group_disabled || (name == "optgroup" && attribute(node, "disabled").is_some());
+        if let Some(children) = node["children"].as_array() {
+            for c in children {
+                walk_options(c, next_group_disabled, out);
+            }
+        }
+    }
+    let res = cdp
+        .send(
+            Some(&info.session_id),
+            "DOM.describeNode",
+            json!({ "backendNodeId": info.backend_node_id, "depth": 3 }),
+            INPUT_TIMEOUT,
+        )
+        .ok()?;
+    let mut out = Vec::new();
+    walk_options(&res["node"], false, &mut out);
+    (!out.is_empty()).then_some(out)
+}
+
+/// RAII guard restoring `<select size=...>` cleanly even on error or panic, re-resolving
+/// `node_id` fresh so DOM updates during option selection never leave a stale `nodeId`.
+struct SelectSizeGuard<'a> {
+    cdp: &'a CdpConnection,
+    session_id: &'a str,
+    backend_node_id: i64,
+    before: Option<String>,
+    mutated: bool,
+}
+
+impl Drop for SelectSizeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.mutated {
+            return;
+        }
+        let ask = |method: &str, params: Value| {
+            self.cdp
+                .send(Some(self.session_id), method, params, INPUT_TIMEOUT)
+        };
+        let cur = ask(
+            "DOM.describeNode",
+            json!({ "backendNodeId": self.backend_node_id }),
+        )
+        .ok()
+        .and_then(|res| attribute(&res["node"], "size").map(String::from));
+        if cur.as_deref() == Some("2") {
+            if let Ok(fresh_id) = self.cdp.node_id(self.session_id, self.backend_node_id) {
+                match self.before.as_deref() {
+                    Some(sz) => {
+                        let _ = ask(
+                            "DOM.setAttributeValue",
+                            json!({ "nodeId": fresh_id, "name": "size", "value": sz }),
+                        );
+                    }
+                    None => {
+                        let _ = ask(
+                            "DOM.removeAttribute",
+                            json!({ "nodeId": fresh_id, "name": "size" }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn dispatch_select_target(
     cdp: &CdpConnection,
     session_id: &str,
@@ -698,8 +887,31 @@ pub fn dispatch_select_target(
     viewport_h: f32,
     expected: Option<&Expected>,
 ) -> Result<bool, BackendError> {
+    let mut live_info_holder: Option<NodeTargetInfo> = None;
+    let mut already_focused = false;
+    let matched_opt_bid = match find_option(info, desired) {
+        Ok(opt) => opt.backend_node_id,
+        Err(first_err) => {
+            // Focus first in case the page lazily populates `<option>` elements on focus.
+            if !dispatch_focus_target(cdp, session_id, info, viewport_w, viewport_h, expected)? {
+                return Ok(false);
+            }
+            already_focused = true;
+            std::thread::sleep(Duration::from_millis(60));
+            if let Some(live_opts) = read_live_select_options(cdp, info) {
+                let mut refreshed = info.clone();
+                refreshed.select_options = live_opts;
+                let bid = find_option(&refreshed, desired)?.backend_node_id;
+                live_info_holder = Some(refreshed);
+                bid
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
+    let info = live_info_holder.as_ref().unwrap_or(info);
     let option = NodeTargetInfo {
-        backend_node_id: find_option(info, desired)?.backend_node_id,
+        backend_node_id: matched_opt_bid,
         ..info.clone()
     };
     let is_selected = || -> Result<Option<bool>, BackendError> {
@@ -708,14 +920,16 @@ pub fn dispatch_select_target(
     };
     // A list of several can have others selected as well (check live AX tree rather than stale snapshot).
     let is_other = |o: &SelectOptionInfo| o.backend_node_id != option.backend_node_id;
-    let is_multiple = cdp
+    let described = cdp
         .send(
             Some(&info.session_id),
             "DOM.describeNode",
             json!({ "backendNodeId": info.backend_node_id }),
             INPUT_TIMEOUT,
         )
-        .ok()
+        .ok();
+    let is_multiple = described
+        .as_ref()
         .is_some_and(|res| attribute(&res["node"], "multiple").is_some());
     let others = if is_multiple {
         ax_nodes(cdp, info).ok().is_some_and(|nodes| {
@@ -732,36 +946,45 @@ pub fn dispatch_select_target(
     if !others && is_selected()? == Some(true) {
         return expected.map_or(Ok(true), |e| e.holds(cdp));
     }
-    if !dispatch_focus_target(cdp, session_id, info, viewport_w, viewport_h, expected)? {
+    if !already_focused
+        && !dispatch_focus_target(cdp, session_id, info, viewport_w, viewport_h, expected)?
+    {
         return Ok(false);
     }
 
     let ask = |method: &str, params: Value| {
         cdp.send(Some(&info.session_id), method, params, INPUT_TIMEOUT)
     };
-    let size = || -> Result<Option<String>, BackendError> {
-        let node = json!({ "backendNodeId": info.backend_node_id });
-        let node = &ask("DOM.describeNode", node)?["node"];
-        Ok(attribute(node, "size").map(Into::into))
+    let before = {
+        let node = &ask(
+            "DOM.describeNode",
+            json!({ "backendNodeId": info.backend_node_id }),
+        )?["node"];
+        attribute(node, "size").map(String::from)
     };
-    let before = size()?;
-    let id = cdp.node_id(&info.session_id, info.backend_node_id)?;
-    let set_size = |size: Option<&str>| match size {
-        Some(size) => ask(
+    let existing_size = before
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    // Only temporarily set `size="2"` on single closed dropdowns; never clobber `<select multiple>`
+    // or listboxes that already render with `size > 1`.
+    let mut size_guard = SelectSizeGuard {
+        cdp,
+        session_id: &info.session_id,
+        backend_node_id: info.backend_node_id,
+        before,
+        mutated: false,
+    };
+    if !is_multiple && existing_size <= 1 {
+        let id = cdp.node_id(&info.session_id, info.backend_node_id)?;
+        ask(
             "DOM.setAttributeValue",
-            json!({ "nodeId": id, "name": "size", "value": size }),
-        ),
-        None => ask(
-            "DOM.removeAttribute",
-            json!({ "nodeId": id, "name": "size" }),
-        ),
-    };
-    set_size(Some("2"))?;
-    let clicked = click_option(cdp, session_id, &option, info, expected);
-    // The page can have removed the control by now, or have set a size of its own.
-    if size().is_ok_and(|now| now.as_deref() == Some("2")) {
-        let _ = set_size(before.as_deref());
+            json!({ "nodeId": id, "name": "size", "value": "2" }),
+        )?;
+        size_guard.mutated = true;
     }
+    let clicked = click_option(cdp, session_id, &option, info, expected);
+    drop(size_guard);
     if !clicked? {
         return Ok(false);
     }
@@ -822,11 +1045,15 @@ fn click_option(
                 return Ok(false);
             }
         }
-        // Both are under way before the page can run anything in between.
+        // Both are under way before the page can run anything in between, guarded by RAII release.
         let pressed = dispatch_mouse(cdp, session_id, "mousePressed", x, y)?;
+        let guard = MouseDownGuard::arm(cdp, session_id);
         let released = dispatch_mouse(cdp, session_id, "mouseReleased", end_x, end_y)?;
         pressed.wait(INPUT_TIMEOUT)?;
         released.wait(INPUT_TIMEOUT)?;
+        // Release already succeeded; disarm RAII fallback.
+        let mut guard = guard;
+        guard.armed = false;
         return Ok(true);
     }
     refuse(option, "something is in front of its options")
@@ -1304,7 +1531,7 @@ impl Expected<'_> {
                 continue;
             };
             let (x, y) = in_tab(&spots);
-            if x < 0.0 || y < 0.0 || x > viewport_w || y > viewport_h {
+            if x < 0.0 || y < 0.0 || x >= viewport_w || y >= viewport_h {
                 continue;
             }
             dispatch_mouse(cdp, session_id, "mouseMoved", x, y)?.wait(INPUT_TIMEOUT)?;
@@ -1353,18 +1580,16 @@ impl Expected<'_> {
             }
 
             dispatch_mouse(cdp, session_id, "mousePressed", x, y)?.wait(INPUT_TIMEOUT)?;
+            let mouse_guard = MouseDownGuard::arm(cdp, session_id);
 
-            // Once `mousePressed` is sent, guarantee `mouseReleased` always runs (releasing off-page
-            // at (-1, -1) on any error or vanished control so the left button is never stuck depressed
-            // and never releases onto a replacement button).
-            let post_press: Result<_, BackendError> = (|| {
-                let now = find_spot(cdp, at, place);
-                let live = match now {
-                    Some(_) => read_live(cdp, self.boxes)?,
-                    None => None,
-                };
-                // A cell that was empty and now has a text still says all that it said.
-                let same = now.is_none()
+            let now = find_spot(cdp, at, place);
+            let live = match now {
+                Some(_) => read_live(cdp, self.boxes)?,
+                None => None,
+            };
+            // A cell that was empty and now has a text still says all that it said.
+            let same =
+                now.is_none()
                     || live.as_ref().is_some_and(|live| {
                         live.texts.len() == self.texts.len()
                             && live.texts.iter().zip(self.texts).enumerate().all(
@@ -1374,49 +1599,38 @@ impl Expected<'_> {
                                 },
                             )
                     });
-                // Some lists open or close as the mouse goes down, and some tabs are chosen. More than
-                // that is not to be done.
-                let done = live.as_ref().is_some_and(|live| live.states != states);
-                // It can be out of the window or under a footer now. If it did not move, what is in front
-                // of it is a list that it opened.
-                let lost = match &now {
-                    Some(to)
-                        if same
-                            && !done
-                            && !(to.len() == spots.len() && to.iter().zip(&spots).all(near)) =>
-                    {
-                        let own = live.map(|live| live.control).unwrap_or_default();
-                        let at = node_hit(start_hits(cdp, to)?, to);
-                        !at.is_some_and(|at| at == hit || own.contains(&at))
-                    }
-                    _ => false,
-                };
-                // Chrome sends no click if the page took out what the mouse went down on.
-                let node = json!({ "nodeId": id });
-                let node = cdp.send(
-                    Some(first_spot.session),
-                    "DOM.describeNode",
-                    node,
-                    INPUT_TIMEOUT,
-                );
-                let taken_out = id != 0 && node.is_err_and(|e| is_gone(&e));
-                Ok((now, same, done, lost, taken_out))
-            })();
-
-            let (now, same, done, lost, taken_out) = match post_press {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = dispatch_mouse(cdp, session_id, "mouseReleased", -1.0, -1.0)
-                        .and_then(|r| r.wait(INPUT_TIMEOUT));
-                    return Err(err);
+            // Some lists open or close as the mouse goes down, and some tabs are chosen. More than
+            // that is not to be done.
+            let done = live.as_ref().is_some_and(|live| live.states != states);
+            // It can be out of the window or under a footer now. If it did not move, what is in front
+            // of it is a list that it opened.
+            let lost = match &now {
+                Some(to)
+                    if same
+                        && !done
+                        && !(to.len() == spots.len() && to.iter().zip(&spots).all(near)) =>
+                {
+                    let own = live.map(|live| live.control).unwrap_or_default();
+                    let at = node_hit(start_hits(cdp, to)?, to);
+                    !at.is_some_and(|at| at == hit || own.contains(&at))
                 }
+                _ => false,
             };
+            // Chrome sends no click if the page took out what the mouse went down on.
+            let node = json!({ "nodeId": id });
+            let node = cdp.send(
+                Some(first_spot.session),
+                "DOM.describeNode",
+                node,
+                INPUT_TIMEOUT,
+            );
+            let taken_out = id != 0 && node.is_err_and(|e| is_gone(&e));
 
             let (rx, ry) = match &now {
                 Some(spots) if same && !lost => in_tab(spots),
                 Some(_) | None => (-1.0, -1.0),
             };
-            dispatch_mouse(cdp, session_id, "mouseReleased", rx, ry)?.wait(INPUT_TIMEOUT)?;
+            mouse_guard.release(rx, ry)?;
             if now.is_none() || same && !done && taken_out {
                 return Err(BackendError::NodeNotFound(control.key));
             }
@@ -1443,6 +1657,7 @@ mod tests {
             ("$1,234.00", "1234"),
             ("Rs.500", "500"),
             ("-$5.00", "-5"),
+            ("-0.5", "-.5"),
             ("1.234,50", "1,234.50"),
             ("1\u{a0}234,5", "1234.50"),
             ("0.5", ".5"),

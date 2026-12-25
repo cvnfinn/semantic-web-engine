@@ -1,5 +1,5 @@
 use crate::tab_manager::{
-    constant_time_eq, html_escape, ActResponse, DaemonError, DaemonSharedState, RunRequest,
+    constant_time_eq, html_escape, parse_run_request, ActResponse, DaemonError, DaemonSharedState,
     TabEvent, TabEventKind, TabManager,
 };
 use action_policy::{ActionOp, SafetyPolicy};
@@ -28,15 +28,16 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, watch, Semaphore};
 
 static NEXT_WS_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+static BLOCKING_SEMAPHORE: Semaphore = Semaphore::const_new(64);
 const MAX_UNIX_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UNIX_CONNECTIONS: usize = 64;
 const MAX_WS_MESSAGE_BYTES: usize = 512 * 1024;
 const MAX_BATCH_OPS: usize = 128;
 const TAKEOVER_WS_COOKIE: &str = "swe_tk_ws";
-const TAKEOVER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const TAKEOVER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 #[derive(Clone)]
 pub struct DaemonState {
@@ -47,6 +48,12 @@ pub struct DaemonState {
     pub admin_token: Option<String>,
     allowed_hosts: Option<Arc<Vec<String>>>,
     shared: DaemonSharedState,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+fn never_shutdown() -> watch::Receiver<bool> {
+    static TX: std::sync::OnceLock<watch::Sender<bool>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| watch::channel(false).0).subscribe()
 }
 
 impl DaemonState {
@@ -57,6 +64,7 @@ impl DaemonState {
             (mgr.event_sender(), mgr.shared_state())
         };
         let allowed_hosts = allowed_hosts_from_base_url(&base_url).map(Arc::new);
+        let shutdown_rx = never_shutdown();
         Self {
             tabs,
             base_url,
@@ -65,6 +73,7 @@ impl DaemonState {
             admin_token: None,
             allowed_hosts,
             shared,
+            shutdown_rx,
         }
     }
 
@@ -79,6 +88,16 @@ impl DaemonState {
         self.admin_token = token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown_rx: watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = shutdown_rx;
+        self
+    }
+
+    pub fn with_allowed_hosts(mut self, allowed_hosts: Option<Vec<String>>) -> Self {
+        self.allowed_hosts = allowed_hosts.map(Arc::new);
         self
     }
 }
@@ -191,6 +210,30 @@ fn check_same_origin(headers: &HeaderMap) -> Result<(), Response> {
     Ok(())
 }
 
+fn check_same_origin_required(headers: &HeaderMap) -> Result<(), Response> {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "forbidden: Origin header required for takeover WebSocket"
+            })),
+        )
+            .into_response());
+    };
+    let origin_str = origin_val.to_str().unwrap_or("");
+    let host_str = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if !origin_matches_host(origin_str, host_str) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "forbidden: cross-origin takeover WebSocket rejected"
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 fn check_same_origin_post(headers: &HeaderMap) -> Result<(), Response> {
     check_same_origin(headers)?;
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
@@ -278,11 +321,21 @@ fn apply_takeover_security_headers(resp: &mut Response) {
     );
 }
 
-/// Spawns a background tokio task that periodically auto-throttles idle unsubscribed tabs.
+/// Spawns a background tokio task that periodically auto-throttles idle unsubscribed tabs
+/// and sweeps expired takeover tokens.
 pub fn spawn_idle_throttler(
     tabs: Arc<Mutex<TabManager>>,
     idle_threshold: Duration,
     sweep_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    spawn_idle_throttler_with_shutdown(tabs, idle_threshold, sweep_interval, never_shutdown())
+}
+
+pub fn spawn_idle_throttler_with_shutdown(
+    tabs: Arc<Mutex<TabManager>>,
+    idle_threshold: Duration,
+    sweep_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let threshold_ms = idle_threshold.as_millis() as u64;
     let interval_dur = sweep_interval.max(Duration::from_millis(10));
@@ -292,14 +345,24 @@ pub fn spawn_idle_throttler(
         // Skip the immediate t=0 tick.
         ticker.tick().await;
         loop {
-            ticker.tick().await;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let throttled = lock_tabs(&tabs).throttle_idle_tabs(threshold_ms, now);
-            if throttled > 0 {
-                tracing::debug!(throttled, "auto-throttled idle background tabs");
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let mut mgr = lock_tabs(&tabs);
+                    let throttled = mgr.throttle_idle_tabs(threshold_ms, now);
+                    let expired_tk = mgr.sweep_expired_takeovers();
+                    if throttled > 0 || expired_tk > 0 {
+                        tracing::debug!(throttled, expired_tk, "auto-throttled idle tabs / swept expired takeovers");
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
             }
         }
     })
@@ -308,17 +371,36 @@ pub fn spawn_idle_throttler(
 /// Closes the tabs of runs that nobody continues, dropping slow browser backends outside
 /// `Mutex<TabManager>` on a blocking thread so the Tokio runtime never stalls.
 pub fn spawn_run_sweeper(tabs: Arc<Mutex<TabManager>>) -> tokio::task::JoinHandle<()> {
+    spawn_run_sweeper_with_shutdown(tabs, never_shutdown())
+}
+
+pub fn spawn_run_sweeper_with_shutdown(
+    tabs: Arc<Mutex<TabManager>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
-            let removed = lock_tabs(&tabs).take_idle_run_entries(now);
-            if !removed.is_empty() {
-                let _ = tokio::task::spawn_blocking(move || drop(removed)).await;
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    let removed = {
+                        let mut mgr = lock_tabs(&tabs);
+                        mgr.sweep_expired_takeovers();
+                        mgr.take_idle_run_entries(now)
+                    };
+                    if !removed.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || drop(removed)).await;
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
             }
         }
     })
@@ -387,31 +469,47 @@ async fn validate_host_header(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(host_hdr) = req.headers().get(header::HOST) {
-        let Ok(host_str) = host_hdr.to_str() else {
+    let mut host_iter = req.headers().get_all(header::HOST).iter();
+    let Some(host_hdr) = host_iter.next() else {
+        if state.allowed_hosts.is_some() {
             return (
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "forbidden: malformed Host header" })),
+                Json(serde_json::json!({ "error": "forbidden: missing Host header" })),
             )
                 .into_response();
-        };
-        let Some((host, _)) = parse_host_and_port(host_str) else {
+        }
+        return next.run(req).await;
+    };
+    if host_iter.next().is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "forbidden: duplicate Host header" })),
+        )
+            .into_response();
+    }
+    let Ok(host_str) = host_hdr.to_str() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "forbidden: malformed Host header" })),
+        )
+            .into_response();
+    };
+    let Some((host, _)) = parse_host_and_port(host_str) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "forbidden: invalid Host header" })),
+        )
+            .into_response();
+    };
+    if let Some(ref allowed) = state.allowed_hosts {
+        if !allowed.iter().any(|h| h == &host) {
             return (
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "forbidden: invalid Host header" })),
+                Json(serde_json::json!({
+                    "error": "forbidden: Host header not allowed (DNS rebinding protection)"
+                })),
             )
                 .into_response();
-        };
-        if let Some(ref allowed) = state.allowed_hosts {
-            if !allowed.iter().any(|h| h == &host) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "error": "forbidden: Host header not allowed (DNS rebinding protection)"
-                    })),
-                )
-                    .into_response();
-            }
         }
     }
     next.run(req).await
@@ -433,30 +531,19 @@ async fn require_bearer_auth(
         return next.run(req).await;
     };
 
-    let header_token = req
+    let provided = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(extract_bearer_token);
 
-    let query_token = if header_token.is_none() && req.uri().path().starts_with("/ws/") {
-        req.uri().query().and_then(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .find(|(k, _)| k == "token")
-                .map(|(_, v)| v.into_owned())
-        })
-    } else {
-        None
-    };
-
-    let provided = header_token.or(query_token.as_deref());
     match provided {
         Some(tok) if constant_time_eq(expected.as_bytes(), tok.as_bytes()) => next.run(req).await,
         _ => (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
             Json(serde_json::json!({
-                "error": "unauthorized: valid bearer token required"
+                "error": "unauthorized: valid Authorization: Bearer token required"
             })),
         )
             .into_response(),
@@ -481,6 +568,10 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, DaemonError> + Send + 'static,
 {
+    let _permit = BLOCKING_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|e| DaemonError::InvalidArgument(format!("worker limiter closed: {e}")))?;
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| DaemonError::InvalidArgument(format!("worker task failed: {e}")))?
@@ -632,8 +723,9 @@ async fn act_tab(
 
 async fn run(
     State(st): State<DaemonState>,
-    Json(req): Json<RunRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let req = parse_run_request(raw).map_err(|e| ApiError(DaemonError::InvalidArgument(e)))?;
     let reply = run_blocking(move || TabManager::run_concurrent(&st.tabs, req)).await?;
     Ok(Json(reply))
 }
@@ -756,6 +848,10 @@ struct Answer {
     #[serde(default)]
     key: String,
     answer: String,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    step: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -793,6 +889,12 @@ async fn answer_approval(
     })
     .await?;
     let mut resp = Redirect::to(&page).into_response();
+    resp.headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     resp.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -827,8 +929,36 @@ async fn answer_run(
             other => Err(ApiError(other)),
         };
     }
-    run_blocking(move || TabManager::answer_run_concurrent(&st.tabs, &token, happened)).await?;
+    let expected_run_id = form
+        .run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expected_step = form.step;
+    if expected_run_id.is_none() || expected_step.is_none() {
+        return Err(ApiError(DaemonError::Refused(
+            "stale or incomplete takeover form (missing run_id/step); reload the takeover page"
+                .into(),
+        )));
+    }
+    run_blocking(move || {
+        TabManager::answer_run_checked_concurrent(
+            &st.tabs,
+            &token,
+            happened,
+            expected_run_id.as_deref(),
+            expected_step,
+        )
+    })
+    .await?;
     let mut resp = Redirect::to(&page).into_response();
+    resp.headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     resp.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -877,7 +1007,7 @@ async fn takeover_ws_upgrade(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
-    if let Err(resp) = check_same_origin(&headers) {
+    if let Err(resp) = check_same_origin_required(&headers) {
         return Ok(resp);
     }
     let ws_cookie = extract_cookie(&headers, TAKEOVER_WS_COOKIE).unwrap_or("");
@@ -919,6 +1049,19 @@ async fn handle_takeover_ws(
             ))
             .await;
         return;
+    };
+
+    struct ScreencastViewerGuard {
+        bridge: Arc<dyn backend_trait::TakeoverBridge>,
+    }
+    impl Drop for ScreencastViewerGuard {
+        fn drop(&mut self) {
+            self.bridge.release_screencast_viewer();
+        }
+    }
+    bridge.acquire_screencast_viewer();
+    let _viewer_guard = ScreencastViewerGuard {
+        bridge: Arc::clone(&bridge),
     };
 
     let (vw, vh) = bridge.viewport_size();
@@ -970,9 +1113,16 @@ async fn handle_takeover_ws(
     let mut frame_rx = bridge.subscribe_frames();
     let mut token_check = tokio::time::interval(Duration::from_millis(750));
     token_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut shutdown_rx = state.shutdown_rx.clone();
 
     loop {
         tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = sender.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             _ = token_check.tick() => {
                 if !state.shared.is_takeover_token_valid(&token) {
                     let _ = sender.send(Message::Close(None)).await;
@@ -1076,7 +1226,8 @@ async fn handle_takeover_ws(
                                     continue;
                                 }
                             }
-                            let send_res = if matches!(input_ev, TakeoverInputEvent::GoBack) {
+                            let is_go_back = matches!(input_ev, TakeoverInputEvent::GoBack);
+                            let send_res = if is_go_back {
                                 let b = Arc::clone(&bridge);
                                 tokio::task::spawn_blocking(move || b.send_input(input_ev))
                                     .await
@@ -1097,6 +1248,27 @@ async fn handle_takeover_ws(
                                         .into(),
                                     ))
                                     .await;
+                            } else if is_go_back {
+                                let tok_back = token.clone();
+                                let tabs_back = Arc::clone(&state.tabs);
+                                if let Err(err) = run_blocking(move || {
+                                    TabManager::check_takeover_current_url_concurrent(
+                                        &tabs_back, &tok_back,
+                                    )
+                                })
+                                .await
+                                {
+                                    let _ = sender
+                                        .send(Message::Text(
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "message": err.to_string()
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -1190,47 +1362,23 @@ pub(crate) fn encode_act_binary_response(act_res: &ActResponse) -> Result<Vec<u8
             alerts: Vec::new(),
             suppressed_noise_events: 0,
         }))
+    } else if let Some(ref frame) = act_res.latest_frame {
+        encode_frame(&WireMessage::Snapshot(frame.clone()))
     } else {
-        encode_frame(&WireMessage::Snapshot(
-            act_res.latest_frame.clone().unwrap(),
-        ))
-    }
-}
-
-struct WsSubscriberGuard {
-    tabs: Arc<Mutex<TabManager>>,
-    tab_id: String,
-    active: bool,
-}
-
-impl WsSubscriberGuard {
-    fn from_registered(tabs: Arc<Mutex<TabManager>>, tab_id: String, active: bool) -> Self {
-        Self {
-            tabs,
-            tab_id,
-            active,
-        }
-    }
-
-    fn set_active(&mut self, next: bool) {
-        if self.active == next {
-            return;
-        }
-        let mut mgr = lock_tabs(&self.tabs);
-        if next {
-            mgr.register_ws_subscriber(&self.tab_id);
-        } else {
-            mgr.unregister_ws_subscriber(&self.tab_id);
-        }
-        self.active = next;
-    }
-}
-
-impl Drop for WsSubscriberGuard {
-    fn drop(&mut self) {
-        if self.active {
-            lock_tabs(&self.tabs).unregister_ws_subscriber(&self.tab_id);
-        }
+        encode_frame(&WireMessage::Diff(SemanticDiff {
+            from_version: act_res.version,
+            to_version: act_res.version,
+            settled_ms: 0,
+            viewport: Default::default(),
+            batch: Some(BatchSummary {
+                completed: act_res.completed,
+                total: act_res.total,
+                halted_reason: act_res.halt.as_ref().map(|h| h.short_description()),
+            }),
+            ops: Vec::new(),
+            alerts: Vec::new(),
+            suppressed_noise_events: 0,
+        }))
     }
 }
 
@@ -1325,12 +1473,7 @@ async fn handle_ws(socket: WebSocket, state: DaemonState, tab_id: String, query:
     };
 
     let (mut subscribed, mut event_rx, mut sub_guard) = match initial {
-        Ok((snap, subscribed_init, rx)) => {
-            let guard = WsSubscriberGuard::from_registered(
-                Arc::clone(&state.tabs),
-                tab_id.clone(),
-                subscribed_init,
-            );
+        Ok((snap, subscribed_init, rx, guard)) => {
             let send_res =
                 if stream_binary {
                     match encode_frame(&WireMessage::Snapshot(snap.frame)) {
@@ -1374,8 +1517,15 @@ async fn handle_ws(socket: WebSocket, state: DaemonState, tab_id: String, query:
         }
     };
 
+    let mut shutdown_rx = state.shutdown_rx.clone();
     loop {
         tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = sender.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             maybe_msg = receiver.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
                     break;
@@ -1720,6 +1870,11 @@ pub fn bind_unix_socket(socket_path: &std::path::Path) -> std::io::Result<UnixLi
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
     }
     let listener = UnixListener::bind(socket_path)?;
@@ -1764,23 +1919,49 @@ pub async fn serve_unix_listener(
     tabs: Arc<Mutex<TabManager>>,
     auth_token: Option<String>,
 ) -> std::io::Result<()> {
+    serve_unix_listener_with_shutdown(listener, tabs, auth_token, never_shutdown()).await
+}
+
+pub async fn serve_unix_listener_with_shutdown(
+    listener: UnixListener,
+    tabs: Arc<Mutex<TabManager>>,
+    auth_token: Option<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let expected_token: Option<Arc<String>> = auth_token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .map(Arc::new);
     let conn_limit = Arc::new(Semaphore::new(MAX_UNIX_CONNECTIONS));
     loop {
-        let permit = match Arc::clone(&conn_limit).acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return Ok(()),
-        };
-        let (stream, _) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(err) => {
-                drop(permit);
-                tracing::warn!("unix socket accept error (retrying): {err}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let permit = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
                 continue;
+            }
+            p = Arc::clone(&conn_limit).acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return Ok(()),
+            }
+        };
+        let (stream, _) = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                drop(permit);
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            conn = listener.accept() => match conn {
+                Ok(conn) => conn,
+                Err(err) => {
+                    drop(permit);
+                    tracing::warn!("unix socket accept error (retrying): {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             }
         };
         let tabs_clone = Arc::clone(&tabs);

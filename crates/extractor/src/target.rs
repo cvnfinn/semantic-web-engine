@@ -136,7 +136,7 @@ impl<'a> Tables<'a> {
         let (mut rows, mut cells) = (HashMap::<_, Vec<_>>::new(), HashMap::<_, Vec<_>>::new());
         for i in 0..boxes.len() {
             if is_row(&boxes[i]) {
-                rows.entry(closest(boxes, i, is_table)).or_default().push(i);
+                rows.entry(table_scope(boxes, i)).or_default().push(i);
             }
             if is_cell(&boxes[i]) && boxes[i].style.display != DisplayMode::None {
                 if let Some(row) = closest(boxes, i, is_row) {
@@ -406,7 +406,9 @@ impl<'a> Tables<'a> {
             // Many libraries draw the checkbox themselves, over an `<input>` with `opacity: 0`.
             let is_input = self.boxes[i].tag == "input";
             let around = self.boxes[i].parent.filter(|_| is_input).unwrap_or(i);
-            shows(&self.boxes[i]) && closest(self.boxes, around, is_hidden).is_none()
+            shows(&self.boxes[i])
+                && self.boxes[around].style.visibility == Visibility::Visible
+                && closest(self.boxes, around, is_ancestor_hidden).is_none()
         };
         (!text.is_empty() || !inside.any(shows)).then_some(text)
     }
@@ -422,24 +424,23 @@ impl<'a> Tables<'a> {
         let all = || above.iter().copied().flatten().copied();
         let same_place = above.iter().filter(|row| row.len() == cells.len());
         let same_place = same_place.map(|row| row[n]);
+        // Below the names there can be a row of fields and buttons that filter the column.
+        let is_valid = |h: &usize| self.texts.contains_key(h) && !self.fields_only.contains(h);
         // One that stays in view while others scroll away can lie exactly over them too.
-        let mut names: Vec<usize> = same_place.clone().filter(exact).collect();
+        let mut names: Vec<usize> = same_place.clone().filter(exact).filter(is_valid).collect();
         if names.is_empty() {
-            names = all().filter(exact).collect();
+            names = all().filter(exact).filter(is_valid).collect();
         }
         if names.is_empty() {
-            names = same_place.collect();
+            names = same_place.filter(is_valid).collect();
         }
         if names.is_empty() {
             // The narrowest one, so a group header never names a column.
             let over_middle = |h: &usize| (over(*h).x..over(*h).right()).contains(&at.center().0);
-            let has_text = |h: &usize| self.texts.contains_key(h);
-            let narrowest = all().filter(over_middle).filter(has_text);
+            let narrowest = all().filter(over_middle).filter(is_valid);
             let narrowest = narrowest.min_by(|&a, &b| over(a).w.total_cmp(&over(b).w));
             names.extend(narrowest);
         }
-        // Below the names there can be a row of fields and buttons that filter the column.
-        names.retain(|h| self.texts.contains_key(h) && !self.fields_only.contains(h));
         let plain = names.iter().find(|h| !self.buttons_only.contains(h));
         plain.or(names.first()).copied()
     }
@@ -503,15 +504,21 @@ fn heading_of<'a>(
     headings: &[Heading<'a>],
     n: usize,
 ) -> Option<Heading<'a>> {
-    let before = headings[..n].last();
-    let Some(next) = headings.get(n) else {
+    // Keep dialog controls strictly scoped to headings inside their own dialog (never inherit
+    // background page headings behind the dialog, nor let outside controls inherit dialog titles).
+    let dialog = |idx: usize| closest(boxes, idx, is_dialog);
+    let my_dialog = dialog(i);
+    let same_dialog = |h: &&Heading<'a>| dialog(h.0) == my_dialog;
+    let before = headings[..n].iter().rev().find(same_dialog);
+    let Some(next) = headings[n..].iter().find(same_dialog) else {
         return before.copied();
     };
+    let next_idx = headings.iter().position(|h| h.0 == next.0).unwrap_or(n);
     // A checkbox or close button often comes before the title of its card. The card is a box around
     // both that has no other title in it, among others like it.
     let shared = |h: Option<&Heading>| h.and_then(|h| common(boxes, i, h.0));
-    let title = |h: &&Heading| h.1 <= next.1;
-    let later = headings[n + 1..].iter().find(title);
+    let title = |h: &&Heading| h.1 <= next.1 && dialog(h.0) == my_dialog;
+    let later = headings[next_idx + 1..].iter().find(title);
     let earlier = headings[..n].iter().rev().find(title);
     let is_alike = |h: &Heading| {
         let around = common(boxes, next.0, h.0);
@@ -533,7 +540,6 @@ fn heading_of<'a>(
     let own = is_card && (is_one_of_many || is_beside) && shared(Some(next)) > shared(before);
     // The headings before a dialog are on the page behind it. The next one is its title if the
     // dialog says nothing but the names of controls before that. Many have a title that is no heading.
-    let dialog = |i| closest(boxes, i, is_dialog);
     let is_control = |b: &RawLayoutBox| {
         matches!(
             classify_role(b),
@@ -542,7 +548,7 @@ fn heading_of<'a>(
     };
     let says =
         |k: usize| !squash(&boxes[k].text).is_empty() && closest(boxes, k, is_control).is_none();
-    let first = dialog(i).is_some_and(|d| dialog(next.0) == Some(d) && !(d..next.0).any(says));
+    let first = my_dialog.is_some_and(|d| dialog(next.0) == Some(d) && !(d..next.0).any(says));
     if own || first { Some(next) } else { before }.copied()
 }
 
@@ -652,9 +658,21 @@ impl SemanticExtractor {
             let named = asked_row().any(|(_, value)| !squash(value).is_empty());
             let is_text =
                 |c: &usize| !tables.text(*c).is_empty() && !tables.buttons_only.contains(c);
-            let others = tables.rows[&closest(boxes, row, is_table)]
+            let matches_under = |r: usize| match &target.under {
+                None => true,
+                Some(want) => {
+                    let before_r = headings.partition_point(|h| h.0 < r);
+                    let row_heading = heading_of(boxes, r, &headings, before_r);
+                    match row_heading {
+                        None => squash(want).is_empty(),
+                        Some((_, _, have)) => same(want, have),
+                    }
+                }
+            };
+            let others = tables.rows[&table_scope(boxes, row)]
                 .iter()
                 .filter(|&&r| r != row && !tables.cells[&r].iter().any(|&c| Some(c) == own_cell))
+                .filter(|&&r| matches_under(r))
                 .filter(|&r| named || tables.cells[r].iter().any(is_text))
                 .filter(|&&r| fitting(&tables.named_cells(r)).is_some_and(is_record));
             matches.extend(others);
@@ -729,15 +747,20 @@ impl SemanticExtractor {
                 by.extend(cells.filter(|&c| !tables.text(c).is_empty()));
                 by.extend(meant[0].3.map(|heading| heading.0));
             }
-            let control_frame = closest(boxes, by[0], |b| b.tag == "iframe");
-            by.extend(
-                closest(boxes, by[0], |b| b.tag == "label")
-                    .filter(|&l| closest(boxes, l, |b| b.tag == "iframe") == control_frame),
+            let control_frame = (
+                closest(boxes, by[0], |b| b.tag == "iframe"),
+                control.shadow_scope,
             );
+            by.extend(closest(boxes, by[0], |b| b.tag == "label").filter(|&l| {
+                (
+                    closest(boxes, l, |b| b.tag == "iframe"),
+                    boxes[l].shadow_scope,
+                ) == control_frame
+            }));
             let names_it = |i: usize| {
                 let b = &boxes[i];
                 let named_by = control.aria_labelledby.as_deref().unwrap_or_default();
-                closest(boxes, i, |b| b.tag == "iframe") == control_frame
+                (closest(boxes, i, |b| b.tag == "iframe"), b.shadow_scope) == control_frame
                     && b.style.display != DisplayMode::None
                     && b.style.visibility == Visibility::Visible
                     && b.style.opacity >= 0.05
@@ -767,6 +790,27 @@ fn is_table(b: &RawLayoutBox) -> bool {
         || b.role_attr.as_deref() == Some("treegrid")
 }
 
+/// Enclosing table scope for a row: nearest table/grid, else nearest rowgroup/list/section/dialog,
+/// else the row's direct parent so unrelated table-less `role="row"` lists never merge globally.
+fn table_scope(boxes: &[RawLayoutBox], row: usize) -> Option<usize> {
+    closest(boxes, row, is_table)
+        .or_else(|| {
+            closest(boxes, row, |b| {
+                b.role_attr.as_deref() == Some("rowgroup")
+                    || matches!(
+                        classify_role(b),
+                        Some(SemanticRole::Region(
+                            RegionKind::List
+                                | RegionKind::Section
+                                | RegionKind::Dialog
+                                | RegionKind::Form
+                        ))
+                    )
+            })
+        })
+        .or_else(|| boxes[row].parent)
+}
+
 /// Whether the label of `b` holds all the text in it.
 fn holds_text(b: &RawLayoutBox) -> bool {
     matches!(
@@ -779,11 +823,9 @@ fn is_dialog(b: &RawLayoutBox) -> bool {
     classify_role(b) == Some(SemanticRole::Region(RegionKind::Dialog))
 }
 
-fn is_hidden(b: &RawLayoutBox) -> bool {
+fn is_ancestor_hidden(b: &RawLayoutBox) -> bool {
     let style = &b.style;
-    style.display == DisplayMode::None
-        || style.visibility != Visibility::Visible
-        || style.opacity < 0.05
+    style.display == DisplayMode::None || style.opacity < 0.05
 }
 
 fn is_header(b: &RawLayoutBox) -> bool {
@@ -856,11 +898,14 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
             let mut x = raw[p].interactivity.scrollable_x || frame;
             let y = raw[p].interactivity.scrollable_y || frame;
             let (own, around) = (raw[i].rect, raw[p].rect);
-            let is_sr_label = raw[p].tag == "label"
-                && raw[p].for_attr.is_some()
-                && (raw[p].style.clipped_zero
-                    || (raw[p].style.overflow_hidden
-                        && (raw[p].rect.w <= 1.5 || raw[p].rect.h <= 1.5)));
+            let is_sr_label_box = |b: &RawLayoutBox| {
+                b.tag == "label"
+                    && b.for_attr.is_some()
+                    && (b.style.clipped_zero
+                        || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5))
+                        || b.rect.right() + page.viewport.scroll_x_px <= -20.0)
+            };
+            let is_sr_label = is_sr_label_box(&raw[p]) || is_sr_label_box(&raw[i]);
             if !(x || y || scrolled || is_sr_label)
                 && raw[p].style.overflow_hidden
                 && around.intersect(&own).is_none()

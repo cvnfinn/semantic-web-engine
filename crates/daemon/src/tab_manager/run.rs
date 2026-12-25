@@ -213,11 +213,75 @@ struct Record {
     sent: bool,
 }
 
+/// Parses a `RunRequest` from raw JSON, stripping top-level explicit `null` optional fields
+/// so SDKs or MCP clients that serialize `null` for unset optional fields deserialize cleanly.
+pub fn parse_run_request(mut val: Value) -> Result<RunRequest, String> {
+    if let Some(obj) = val.as_object_mut() {
+        obj.retain(|_, v| !v.is_null());
+    }
+    serde_json::from_value(val).map_err(|e| e.to_string())
+}
+
+/// Removes a run ledger file ONLY if it has no committed steps (safe cleanup on idle reap/eviction).
+pub(super) fn remove_uncommitted_run_record(runs: &Path, run_id: &str) {
+    let file = record_file(runs, run_id);
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        if let Ok(record) = serde_json::from_str::<Record>(&text) {
+            if record.commits.is_empty() {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
+}
+
+/// Reaps stale uncommitted run files that are no longer tracked by any open tab and are older than
+/// `max_age` so abandoned runs from closed tabs never accumulate indefinitely on disk while
+/// immediate `tab_lost` queries still succeed.
+pub(super) fn prune_stale_uncommitted_run_records(
+    runs: &Path,
+    active_run_ids: &std::collections::HashSet<String>,
+    max_age: Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(run_id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if name.starts_with('.') || active_run_ids.contains(run_id) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| now.duration_since(mt).ok())
+            .is_some_and(|age| age >= max_age);
+        if !stale {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(record) = serde_json::from_str::<Record>(&text) {
+                if record.commits.is_empty() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
 /// Where a run that is not done goes on.
 pub(super) struct OpenRun {
     pub(super) tab_id: String,
     flow: String,
     args: Args,
+    in_flight: bool,
 }
 
 /// A field that was set.
@@ -257,24 +321,37 @@ impl LastRun {
         args
     }
 
-    fn step(&self) -> &Step {
-        &self.flow.steps[self.record.next - 1]
-    }
-
-    fn current_step(&self) -> Option<&Step> {
+    fn current_step(&self) -> Result<&Step, String> {
         self.record
             .next
             .checked_sub(1)
             .and_then(|i| self.flow.steps.get(i))
+            .ok_or_else(|| {
+                format!(
+                    "run step {} out of range (flow has {} steps)",
+                    self.record.next,
+                    self.flow.steps.len()
+                )
+            })
+    }
+
+    /// The step whose fate only a person can tell, plus `(run_id, step)` for form binding.
+    pub(super) fn question_meta(&self) -> Option<(String, String, usize)> {
+        let step = self.current_step().ok()?;
+        let n = self.record.next;
+        let label = step.target.as_ref().map_or("", |t| t.label.as_str());
+        (self.record.sent && step.is_commit() && self.happened.is_none()).then(|| {
+            (
+                format!("Step {n}, {} {label:?}", step.op),
+                self.record.run_id.clone(),
+                n,
+            )
+        })
     }
 
     /// The step whose fate only a person can tell.
     pub(super) fn question(&self) -> Option<String> {
-        let step = self.current_step()?;
-        let n = self.record.next;
-        let label = step.target.as_ref().map_or("", |t| t.label.as_str());
-        (self.record.sent && step.is_commit() && self.happened.is_none())
-            .then(|| format!("Step {n}, {} {label:?}", step.op))
+        self.question_meta().map(|(text, _, _)| text)
     }
 }
 
@@ -347,9 +424,7 @@ fn secret_var(origin: &str, name: &str) -> Result<String, String> {
         ));
     }
     let port = parsed.port().map(|p| format!("_{p}")).unwrap_or_default();
-    let host = host
-        .replace('-', "__")
-        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+    let host = host.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     Ok(format!("SWE_SECRET_{host}{port}__{name}").to_uppercase())
 }
 
@@ -554,6 +629,18 @@ fn write_whole(path: &Path, text: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if let Some(grandparent) = dir.parent() {
+            if !grandparent.as_os_str().is_empty()
+                && grandparent.file_name().is_some()
+                && dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| matches!(n, "runs" | "flows"))
+            {
+                let _ =
+                    std::fs::set_permissions(grandparent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -775,20 +862,6 @@ fn make_flow(
         numbers.push(Some(n));
     }
     let used = json!(steps).to_string();
-    // Scan the entire serialized flow (including auto-prepended step 0 navigate URL and `+`-encoded
-    // query strings) for any secret value.
-    let decoded_all = decode(&used);
-    let decoded_plus = decode(&used.replace('+', "%20"));
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        let escaped = json!(secret).to_string();
-        let needle = escaped.trim_matches('"');
-        if used.contains(needle) || decoded_all.contains(secret) || decoded_plus.contains(secret) {
-            return Err("the saved flow contains the value of a secret".into());
-        }
-    }
     if let Some(name) = params
         .keys()
         .find(|n| !used.contains(&format!("{{{{{n}}}}}")))
@@ -802,6 +875,30 @@ fn make_flow(
         params,
         steps,
     };
+    // Scan the entire serialized Flow (name, origin, params, steps, auto-prepended navigate URL,
+    // `+`/percent-encoded query strings, and separator-stripped alphanumeric forms) for any secret.
+    let full_flow_json = json!(&flow).to_string();
+    let decoded_all = decode(&full_flow_json);
+    let decoded_plus = decode(&full_flow_json.replace('+', "%20"));
+    let alnum_only =
+        |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).collect() };
+    let full_alnum = alnum_only(&decoded_plus);
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        let escaped = json!(secret).to_string();
+        let needle = escaped.trim_matches('"');
+        let secret_alnum = alnum_only(secret);
+        let formatted_hit = secret_alnum.len() >= 6 && full_alnum.contains(&secret_alnum);
+        if full_flow_json.contains(needle)
+            || decoded_all.contains(secret)
+            || decoded_plus.contains(secret)
+            || formatted_hit
+        {
+            return Err("the saved flow contains the value of a secret".into());
+        }
+    }
     check(&flow)?;
     Ok((flow, numbers))
 }
@@ -856,11 +953,20 @@ struct Place {
     event_tx: broadcast::Sender<TabEvent>,
     flows: PathBuf,
     runs: PathBuf,
+    flow_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl Place {
     fn file(&self, name: &str) -> PathBuf {
         self.flows.join(format!("{name}.json"))
+    }
+
+    fn flow_lock(&self, name: &str) -> Arc<Mutex<()>> {
+        let mut map = self.flow_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(name.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     fn write(&self, record: &Record) -> Result<(), String> {
@@ -904,7 +1010,7 @@ impl Place {
         approval: Option<&str>,
     ) -> Result<bool, Stop> {
         let n = run.record.next;
-        let step = run.step().clone();
+        let step = run.current_step().map_err(Stop::before)?.clone();
         let now = step.filled(&run.args()).map_err(Stop::before)?;
         let end = Instant::now() + step.wait();
         if step.op == "handoff" {
@@ -954,7 +1060,11 @@ impl Place {
             if commit && !res.sent {
                 run.record.commits.pop();
                 run.record.sent = false;
-                let _ = self.write(&run.record);
+                if run.record.commits.is_empty() {
+                    let _ = std::fs::remove_file(record_file(&self.runs, &run.record.run_id));
+                } else if let Err(write_err) = self.write(&run.record) {
+                    return Err(Stop::before(write_err));
+                }
             }
             let can_pass = matches!(
                 halt,
@@ -1050,8 +1160,7 @@ impl Place {
             ));
         }
         let (raw, _) = self.texts(tab)?;
-        let url = now.url.as_ref().unwrap_or(&raw.url);
-        if origin_of(url).as_ref() != Ok(&run.flow.origin) {
+        if origin_of(&raw.url).as_ref() != Ok(&run.flow.origin) {
             return Err(Stop::before(format!(
                 "this step types a secret of {}, and the page is on another site",
                 run.flow.origin
@@ -1099,12 +1208,12 @@ impl Place {
                     typed.is_some_and(|typed| backend_chromium::is_same(now, typed))
                 };
                 // A field of a screen before this one cannot be read again.
-                if holds
+                if let Some(current_val) = holds
                     .as_ref()
-                    .is_some_and(|now| Some(now) != held.as_ref() && !is_same(now))
+                    .filter(|now| Some(*now) != held.as_ref() && !is_same(now))
                 {
-                    let mut reason = format!("{:?} holds {:?} now", target.label, holds.unwrap());
-                    tab.extractor.mask(&mut reason);
+                    let mut reason = format!("{:?} holds {:?} now", target.label, current_val);
+                    tab.extractor.mask_sensitive_text(&mut reason);
                     return Err(Stop::before(reason));
                 }
             }
@@ -1153,23 +1262,12 @@ impl Place {
     /// Counts the next step as done, and stores it if it was changed.
     fn advance(&self, run: &mut LastRun, worked: bool) -> Result<(), String> {
         let n = run.record.next;
-        if run.unsaved == Some(n) && worked {
-            run.unsaved = None;
-            let text = serde_json::to_string_pretty(&run.flow).map_err(|e| e.to_string())? + "\n";
-            write_whole(&self.file(&run.record.flow), &text)?;
-            run.text = text;
-        }
         let old_done_len = run.record.done.len();
         let old_next = run.record.next;
         let old_sent = run.record.sent;
         run.record.done.push(n);
         run.record.next = n + 1;
         run.record.sent = false;
-        // With a banner put away first, the changed step is still to come.
-        if run.unsaved.is_none() {
-            run.old_target = None;
-        }
-        run.happened = None;
         if !run.record.commits.is_empty() {
             if let Err(e) = self.write(&run.record) {
                 run.record.done.truncate(old_done_len);
@@ -1178,6 +1276,27 @@ impl Place {
                 return Err(e);
             }
         }
+        if run.unsaved == Some(n) && worked {
+            let flow_lock = self.flow_lock(&run.record.flow);
+            let _flow_guard = flow_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let text = serde_json::to_string_pretty(&run.flow).map_err(|e| e.to_string())? + "\n";
+            if let Err(e) = write_whole(&self.file(&run.record.flow), &text) {
+                run.record.done.truncate(old_done_len);
+                run.record.next = old_next;
+                run.record.sent = old_sent;
+                if !run.record.commits.is_empty() {
+                    let _ = self.write(&run.record);
+                }
+                return Err(e);
+            }
+            run.unsaved = None;
+            run.text = text;
+        }
+        // With a banner put away first, the changed step is still to come.
+        if run.unsaved.is_none() {
+            run.old_target = None;
+        }
+        run.happened = None;
         Ok(())
     }
 
@@ -1208,16 +1327,35 @@ impl Place {
             "not_sent"
         };
         let mut reason = stop.reason;
-        tab.extractor.mask(&mut reason);
+        tab.extractor.mask_sensitive_text(&mut reason);
+        let step_val = run.current_step().ok().map(|s| json!(s));
         let mut reply = json!({
             "stopped_at": n, "of": run.flow.steps.len(), "run_id": run.record.run_id,
             "tab_id": tab.tab_id, "step_state": state, "reason": reason,
-            "step": run.step(), "done": run.record.done, "page": self.page(tab),
+            "step": step_val, "done": run.record.done, "page": self.page(tab),
         });
-        for (key, value) in stop.more {
+        for (key, mut value) in stop.more {
+            mask_json_value(&tab.extractor, &mut value);
             reply[key] = value;
         }
         Ok(reply)
+    }
+}
+
+fn mask_json_value(extractor: &SemanticExtractor, val: &mut Value) {
+    match val {
+        Value::String(s) => extractor.mask_sensitive_text(s),
+        Value::Array(arr) => {
+            for item in arr {
+                mask_json_value(extractor, item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                mask_json_value(extractor, item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1235,8 +1373,21 @@ fn holds(tab: &TabSession, raw: &RawLayoutFrame, target: &Target) -> Option<Stri
 }
 
 /// Refuses if an unfinished run of the same task has sent something already.
+/// Fails closed if the runs directory or any run ledger cannot be read/parsed.
 fn none_sent(runs: &Path, own: &Record) -> Result<(), String> {
-    for file in std::fs::read_dir(runs).into_iter().flatten().flatten() {
+    let entries = match std::fs::read_dir(runs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot verify prior committed runs in {}: {e}",
+                runs.display()
+            ));
+        }
+    };
+    for entry in entries {
+        let file =
+            entry.map_err(|e| format!("cannot read directory entry in {}: {e}", runs.display()))?;
         let path = file.path();
         let is_record = path
             .file_name()
@@ -1245,10 +1396,22 @@ fn none_sent(runs: &Path, own: &Record) -> Result<(), String> {
         if !is_record {
             continue;
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let Ok(other) = serde_json::from_str::<Record>(&text) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot verify prior run record {}: {e}",
+                    path.display()
+                ));
+            }
         };
+        let other: Record = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "corrupt run record {} blocks commit safety verification ({e}); inspect the site and remove or fix the file before retrying",
+                path.display()
+            )
+        })?;
         let is_same = other.flow == own.flow && other.args == own.args;
         if let (true, Some(step)) = (is_same && other.run_id != own.run_id, other.commits.last()) {
             return Err(format!(
@@ -1279,7 +1442,9 @@ impl Patch {
             for (field, value) in changes {
                 fields[field] = value.clone();
             }
-            fields.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            if let Some(map) = fields.as_object_mut() {
+                map.retain(|_, v| !v.is_null());
+            }
             let mut new: Target = serde_json::from_value(fields).map_err(|e| e.to_string())?;
             new.label = back(&new.label, Some(&old.label));
             new.under = new.under.map(|text| back(&text, old.under.as_deref()));
@@ -1312,7 +1477,12 @@ impl TabManager {
         for mut step in steps {
             if step.secret {
                 if let Some(value) = step.op["value"].as_str().filter(|v| !v.is_empty()) {
-                    tab.typed_secrets.push(value.into());
+                    if !tab.typed_secrets.iter().any(|s| s == value) {
+                        if tab.typed_secrets.len() >= 256 {
+                            tab.typed_secrets.remove(0);
+                        }
+                        tab.typed_secrets.push(value.into());
+                    }
                 }
                 step.op["value"] = "".into();
             }
@@ -1384,10 +1554,11 @@ impl TabManager {
             event_tx: mgr.event_tx.clone(),
             flows: mgr.flows_dir.clone(),
             runs: mgr.runs_dir(),
+            flow_locks: Arc::clone(&mgr.flow_locks),
         })
     }
 
-    fn runs_dir(&self) -> PathBuf {
+    pub(super) fn runs_dir(&self) -> PathBuf {
         self.profile_store.root_dir().join("runs")
     }
 
@@ -1408,6 +1579,8 @@ impl TabManager {
         let text = serde_json::to_string_pretty(&flow)
             .map_err(|e| DaemonError::Refused(format!("failed to serialize flow: {e}")))?
             + "\n";
+        let flow_lock = place.flow_lock(name);
+        let _flow_guard = flow_lock.lock().unwrap_or_else(|e| e.into_inner());
         write_whole(&file, &text).map_err(DaemonError::Refused)?;
         let mut reply = json!(flow);
         reply["file"] = json!(file);
@@ -1469,7 +1642,7 @@ impl TabManager {
         let place = Self::place(tabs, &tab_id)?;
         // shortcut: other processes are only seen by what they have sent, lock a file in `runs` if
         // several are to share a data directory
-        let twin = {
+        let (twin, displaced) = {
             let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
             let TabManager { runs, tabs, .. } = &mut *mgr;
             // Include same-tab unfinished runs so two concurrent `start_run` calls targeting the
@@ -1479,25 +1652,38 @@ impl TabManager {
                 is_same && tabs.contains_key(&run.tab_id)
             };
             let twin = runs.values().find(is_twin).map(|run| run.tab_id.clone());
+            let mut displaced: Vec<(String, OpenRun)> = Vec::new();
             if twin.is_none() {
-                // Refuse starting a second run on a tab whose session is actively executing another run.
-                let tab_busy = runs.values().any(|r| r.tab_id == tab_id)
-                    && place.entry.session.try_lock().is_err();
+                // Refuse starting a second run on a tab whose run is already in-flight (or whose
+                // session lock is actively held).
+                let tab_busy = runs.values().any(|r| r.tab_id == tab_id && r.in_flight)
+                    || (runs.values().any(|r| r.tab_id == tab_id)
+                        && place.entry.session.try_lock().is_err());
                 if tab_busy {
                     return Err(refuse(format!(
                         "tab {tab_id} is busy running another task; wait for it to finish or open a new tab"
                     )));
                 }
-                // A new run in an idle tab ends the stopped one before.
-                runs.retain(|_, run| run.tab_id != tab_id);
+                // Temporarily displace any stopped run on this tab; restore if hydration fails.
+                let old_ids: Vec<String> = runs
+                    .iter()
+                    .filter(|(_, run)| run.tab_id == tab_id)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in old_ids {
+                    if let Some(old_run) = runs.remove(&id) {
+                        displaced.push((id, old_run));
+                    }
+                }
                 let open = OpenRun {
                     tab_id: tab_id.clone(),
                     flow: record.flow.clone(),
                     args: record.args.clone(),
+                    in_flight: true,
                 };
                 runs.insert(record.run_id.clone(), open);
             }
-            twin
+            (twin, displaced)
         };
         if let Some(twin) = twin {
             if req.tab_id.is_none() {
@@ -1509,11 +1695,19 @@ impl TabManager {
             )));
         }
         let mut tab = match Self::lock_hydrated_session(tabs, &place.entry, false) {
-            Ok(tab) => tab,
+            Ok(tab) => {
+                for (old_id, _) in displaced {
+                    remove_uncommitted_run_record(&runs, &old_id);
+                }
+                tab
+            }
             Err(err) => {
                 {
                     let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.runs.remove(&record.run_id);
+                    for (old_id, old_run) in displaced {
+                        mgr.runs.insert(old_id, old_run);
+                    }
                 }
                 if req.tab_id.is_none() {
                     let _ = Self::close_tab_concurrent(tabs, &tab_id);
@@ -1524,9 +1718,15 @@ impl TabManager {
         for (name, value) in &secrets {
             let mask = (name.clone(), value.clone());
             if !tab.extractor.field_masks.contains(&mask) {
+                if tab.extractor.field_masks.len() >= 256 {
+                    tab.extractor.field_masks.remove(0);
+                }
                 tab.extractor.field_masks.push(mask.clone());
             }
             if value.chars().count() >= MIN_MASK_CHARS && !tab.extractor.masks.contains(&mask) {
+                if tab.extractor.masks.len() >= 256 {
+                    tab.extractor.masks.remove(0);
+                }
                 tab.extractor.masks.push(mask);
             }
         }
@@ -1565,15 +1765,47 @@ impl TabManager {
         mut run: LastRun,
         work: impl FnOnce(&Place, &mut TabSession, &mut LastRun) -> Result<(Value, bool), String>,
     ) -> Result<Value, DaemonError> {
+        let run_id_for_guard = run.record.run_id.clone();
+        struct InFlightResetGuard {
+            tabs: Arc<Mutex<TabManager>>,
+            run_id: String,
+        }
+        impl Drop for InFlightResetGuard {
+            fn drop(&mut self) {
+                let mut mgr = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(open) = mgr.runs.get_mut(&self.run_id) {
+                    open.in_flight = false;
+                }
+            }
+        }
+        let _in_flight_guard = InFlightResetGuard {
+            tabs: Arc::clone(tabs),
+            run_id: run_id_for_guard,
+        };
+
         let allowed = tab.policy.check_url(&run.flow.origin);
         let before = tab.policy.allowed_domains.clone();
-        let result = allowed.and_then(|()| {
-            tab.policy.allowed_domains = vec![run.flow.origin.clone()];
-            Self::sync_backend_url_guard(&mut tab);
-            work(place, &mut tab, &mut run)
-        });
-        tab.policy.allowed_domains = before;
-        Self::sync_backend_url_guard(&mut tab);
+        struct PolicyRestoreGuard<'a, 'b> {
+            tab: &'a mut std::sync::MutexGuard<'b, TabSession>,
+            before: Vec<String>,
+        }
+        impl Drop for PolicyRestoreGuard<'_, '_> {
+            fn drop(&mut self) {
+                self.tab.policy.allowed_domains = std::mem::take(&mut self.before);
+                TabManager::sync_backend_url_guard(self.tab);
+            }
+        }
+        let result = {
+            let guard = PolicyRestoreGuard {
+                tab: &mut tab,
+                before,
+            };
+            allowed.and_then(|()| {
+                guard.tab.policy.allowed_domains = vec![run.flow.origin.clone()];
+                Self::sync_backend_url_guard(guard.tab);
+                work(place, guard.tab, &mut run)
+            })
+        };
         tab.last_active_ms = now_ms();
         let done = matches!(result, Ok((_, true)));
         let failed_before_start = result.is_err() && run.record.done.is_empty() && !run.record.sent;
@@ -1598,11 +1830,39 @@ impl TabManager {
         req: &RunRequest,
     ) -> Result<Value, DaemonError> {
         let (tab_id, runs) = {
-            let mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                mgr.runs.get(run_id).map(|run| run.tab_id.clone()),
-                mgr.runs_dir(),
-            )
+            let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+            let runs_dir = mgr.runs_dir();
+            if let Some(open) = mgr.runs.get_mut(run_id) {
+                if open.in_flight {
+                    return Err(DaemonError::Refused(format!(
+                        "run {run_id} is already running; wait for it to finish"
+                    )));
+                }
+                open.in_flight = true;
+                (Some(open.tab_id.clone()), runs_dir)
+            } else {
+                (None, runs_dir)
+            }
+        };
+        struct ResetContinueInFlight {
+            tabs: Arc<Mutex<TabManager>>,
+            run_id: String,
+            armed: bool,
+        }
+        impl Drop for ResetContinueInFlight {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut mgr = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(open) = mgr.runs.get_mut(&self.run_id) {
+                        open.in_flight = false;
+                    }
+                }
+            }
+        }
+        let mut continue_guard = ResetContinueInFlight {
+            tabs: Arc::clone(tabs),
+            run_id: run_id.to_string(),
+            armed: tab_id.is_some(),
         };
         let place = tab_id.and_then(|tab_id| Self::place(tabs, &tab_id).ok());
         let Some(place) = place else {
@@ -1617,13 +1877,33 @@ impl TabManager {
             .backend
             .as_mut()
             .is_some_and(|b| b.layout_frame().is_ok());
+        if !is_there {
+            let had_matching_run = tab
+                .last_run
+                .as_ref()
+                .is_some_and(|run| run.record.run_id == run_id);
+            let is_hibernated = tab.backend.is_none();
+            if !had_matching_run || is_hibernated {
+                tab.last_run.take_if(|run| run.record.run_id == run_id);
+                drop(tab);
+                let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.runs.remove(run_id);
+                continue_guard.armed = false;
+                return Err(DaemonError::Refused(tab_lost(&runs, run_id)));
+            }
+            return Err(DaemonError::Refused(
+                "tab backend temporarily unavailable; retry continue once the tab settles".into(),
+            ));
+        }
         let is_it = |run: &mut LastRun| run.record.run_id == run_id;
-        let Some(run) = tab.last_run.take_if(is_it).filter(|_| is_there) else {
+        let Some(run) = tab.last_run.take_if(is_it) else {
             drop(tab);
             let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
             mgr.runs.remove(run_id);
+            continue_guard.armed = false;
             return Err(DaemonError::Refused(tab_lost(&runs, run_id)));
         };
+        continue_guard.armed = false;
         Self::drive(tabs, &place, tab, run, |place, tab, run| {
             place.resume(tab, run, req)
         })
@@ -1646,10 +1926,11 @@ impl TabManager {
             .map(|(id, _)| id.clone())
             .collect();
         let mut removed = Vec::with_capacity(idle.len());
+        let mut removed_runs = Vec::new();
         for tab_id in idle {
             if let Some(entry) = self.tabs.remove(&tab_id) {
                 entry.closed.store(true, Ordering::SeqCst);
-                self.runs.retain(|_, r| r.tab_id != tab_id);
+                removed_runs.extend(self.remove_runs_for_tab(&tab_id));
                 self.shared
                     .takeover_tokens
                     .write()
@@ -1658,6 +1939,16 @@ impl TabManager {
                 removed.push(entry);
             }
         }
+        let runs_dir = self.runs_dir();
+        for run_id in removed_runs {
+            remove_uncommitted_run_record(&runs_dir, &run_id);
+        }
+        let active_run_ids: std::collections::HashSet<String> = self.runs.keys().cloned().collect();
+        prune_stale_uncommitted_run_records(
+            &runs_dir,
+            &active_run_ids,
+            Duration::from_millis(IDLE_RUN_MS),
+        );
         if !removed.is_empty() {
             self.sync_counters();
         }
@@ -1675,6 +1966,17 @@ impl TabManager {
         takeover_token: &str,
         happened: bool,
     ) -> Result<(), DaemonError> {
+        Self::answer_run_checked_concurrent(tabs, takeover_token, happened, None, None)
+    }
+
+    /// The answer of a person to whether a specific `(run_id, step)` has happened.
+    pub fn answer_run_checked_concurrent(
+        tabs: &Arc<Mutex<TabManager>>,
+        takeover_token: &str,
+        happened: bool,
+        expected_run_id: Option<&str>,
+        expected_step: Option<usize>,
+    ) -> Result<(), DaemonError> {
         let tab_id = {
             let mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
             mgr.shared.tab_id_for_takeover_token(takeover_token)?
@@ -1687,6 +1989,22 @@ impl TabManager {
             .unwrap_or_else(|e| e.into_inner());
         let run = tab.last_run.as_mut().filter(|run| run.question().is_some());
         let run = run.ok_or(DaemonError::Refused("no step waits for an answer".into()))?;
+        if let Some(exp_id) = expected_run_id {
+            if run.record.run_id != exp_id {
+                return Err(DaemonError::Refused(
+                    "stale takeover page (different run); reload to confirm the current step"
+                        .into(),
+                ));
+            }
+        }
+        if let Some(exp_step) = expected_step {
+            if run.record.next != exp_step {
+                return Err(DaemonError::Refused(
+                    "stale takeover page (different step); reload to confirm the current step"
+                        .into(),
+                ));
+            }
+        }
         run.happened = Some(happened);
         Ok(())
     }
@@ -1739,7 +2057,7 @@ impl Place {
             .patch
             .as_ref()
             .is_some_and(|patch| patch.target.is_some());
-        if names_any(&asked, &run.secrets) || moves && run.step().has_any(&run.secrets) {
+        if names_any(&asked, &run.secrets) || moves && run.current_step()?.has_any(&run.secrets) {
             return Err(
                 "a secret stays in its field. If the field has another name now, a person has to \
                  change the target of this step in the flow file"
@@ -1749,11 +2067,11 @@ impl Place {
         // A change that does not lead to a result must not stay.
         let old = (run.flow.clone(), run.unsaved);
         if let Some(patch) = &req.patch {
-            let mut step = run.step().clone();
+            let mut step = run.current_step()?.clone();
             let known = patch.apply(&mut step, &run.record.args)?;
             step.filled(&args).and_then(|step| step.op())?;
             if run.old_target.is_none() {
-                run.old_target = run.step().target.clone();
+                run.old_target = run.current_step()?.target.clone();
             }
             run.flow.steps[at - 1] = step;
             run.unsaved = known.then_some(at);
@@ -1762,7 +2080,7 @@ impl Place {
             (run.flow, run.unsaved) = old.clone();
             Err(reason)
         };
-        let step = run.step().clone();
+        let step = run.current_step()?.clone();
         let expect = match step.filled(&args) {
             Ok(filled) => filled.expect,
             Err(err) => return refuse(run, err),

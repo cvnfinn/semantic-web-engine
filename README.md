@@ -131,8 +131,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design specificati
 
 ### Prerequisites
 
+- **OS**: macOS or Linux (x64 / arm64); on Windows, run inside **WSL** (the daemon uses Unix domain sockets).
 - **Rust** (`cargo`) — or use Docker below.
-- **Any local Chromium browser** (Chrome, Brave, Chromium, or Edge) is auto-detected on macOS, Linux, and Windows with zero download and isolated profiles. On headless servers/CI, run `swe setup` to download pinned Chrome-for-Testing.
+- **Any local Chromium browser** (Chrome, Brave, Chromium, or Edge) is auto-detected on macOS and Linux with zero download and isolated profiles. On headless servers/CI, run `swe setup` to download pinned Chrome-for-Testing.
 
 ### 1. Build & Inspect Any Live Website (30 Seconds)
 
@@ -158,7 +159,7 @@ Point your MCP client at the built binary (or via the included zero-compile Node
   "mcpServers": {
     "semantic-web-engine": {
       "command": "/path/to/semantic-web-engine/target/release/swe",
-      "args": ["mcp", "--data-dir", ".swe-data"]
+      "args": ["mcp"]
     }
   }
 }
@@ -204,17 +205,21 @@ run {"name": "credit", "args": {"invoice": "INV-22", "amount": "8.00"}}
 
 ```bash
 # Local / remote multi-tab daemon (HTTP + WebSocket + Unix IPC + /takeover/{token})
-./target/release/swe daemon --port 7331 --backend auto --unix-socket /tmp/swe.sock --auth-token "$SWE_AUTH_TOKEN"
+# Pass SWE_AUTH_TOKEN via environment variable rather than CLI argv so it stays out of `ps`.
+SWE_AUTH_TOKEN="change-me" ./target/release/swe daemon --port 7331 --backend auto \
+  --unix-socket "$HOME/.local/state/semantic-web-engine/swe.sock"
 
 # Attach to an already-running browser instead of launching a child process
 ./target/release/swe daemon --port 7331 --cdp-url http://127.0.0.1:9222
 
-# Or deploy via Docker Compose
+# Or deploy via Docker Compose (binds 127.0.0.1:7331; set SWE_CHROME_NO_SANDBOX=1 if your container runtime disallows Chrome's user-namespace sandbox)
 SWE_AUTH_TOKEN="change-me" docker compose up --build -d
 curl http://127.0.0.1:7331/health
 ```
 
 ### 4. Use from Python or TypeScript SDKs
+
+Install locally via `pip install ./sdks/python` or import `@semantic-web-engine/client` (`sdks/typescript`):
 
 <details>
 <summary>Python SDK Example (zero external dependencies)</summary>

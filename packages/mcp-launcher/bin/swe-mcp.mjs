@@ -23,8 +23,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
 const EXPLICIT_VERSION = Boolean((process.env.SWE_VERSION || "").trim());
 const RAW_VERSION = (process.env.SWE_VERSION || pkg.version || "").trim().replace(/^v/, "");
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-if (!SEMVER_RE.test(RAW_VERSION)) {
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
+if (RAW_VERSION.length > 64 || !SEMVER_RE.test(RAW_VERSION)) {
   throw new Error(`Invalid SWE_VERSION "${RAW_VERSION}": expected semver (e.g. 0.2.0)`);
 }
 const VERSION = RAW_VERSION;
@@ -81,7 +81,11 @@ function cacheDir() {
 
 function assertAllowedDownloadUrl(rawUrl) {
   const parsed = new URL(rawUrl);
-  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  const isLoopback =
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "::1" ||
+    parsed.hostname === "[::1]";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
     throw new Error(`Refusing non-HTTPS download URL: ${rawUrl}`);
   }
@@ -135,13 +139,18 @@ async function fetchBuffer(url, timeoutMs = 120_000, maxBytes = MAX_ARCHIVE_BYTE
         return await readResponseWithLimit(res, maxBytes, url);
       }
       const err = new Error(`HTTP ${res.status} downloading ${url}`);
-      if (res.status < 500 && res.status !== 429) throw err;
+      if (res.status < 500 && res.status !== 429) {
+        err.noRetry = true;
+        throw err;
+      }
       lastErr = err;
     } catch (err) {
       lastErr = err;
       if (
         err instanceof Error &&
-        (err.message.startsWith("Refusing non-HTTPS") || err.message.includes("-byte limit"))
+        (err.noRetry ||
+          err.message.startsWith("Refusing non-HTTPS") ||
+          err.message.includes("-byte limit"))
       ) {
         throw err;
       }
@@ -253,6 +262,21 @@ async function downloadBinary() {
   return binPath;
 }
 
+function binaryVersionMatches(binPath, expectedVersion) {
+  try {
+    const res = spawnSync(binPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 3_000,
+    });
+    if (res.status !== 0) return false;
+    const out = (res.stdout || "").trim();
+    const tokens = out.split(/\s+/).map((t) => t.replace(/^v/, ""));
+    return tokens.includes(expectedVersion);
+  } catch {
+    return false;
+  }
+}
+
 async function resolveSweBinary(explicitBin) {
   if (explicitBin) {
     if (!isExecutable(explicitBin)) {
@@ -275,7 +299,14 @@ async function resolveSweBinary(explicitBin) {
   }
 
   const fromPath = findInPath("swe");
-  if (fromPath) return fromPath;
+  if (fromPath) {
+    if (process.env.SWE_USE_PATH === "1" || binaryVersionMatches(fromPath, VERSION)) {
+      return fromPath;
+    }
+    log(
+      `Ignoring PATH binary ${fromPath} (version does not match v${VERSION}; set SWE_USE_PATH=1 to force it)`,
+    );
+  }
 
   return downloadBinary();
 }

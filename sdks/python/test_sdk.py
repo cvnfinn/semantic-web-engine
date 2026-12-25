@@ -71,10 +71,15 @@ def main() -> None:
             tab_id = snap["tab_id"]
             assert "Checkout — Acme Store" in snap["shorthand"]
 
-            # Layer 1 SWE1 binary frame check
+            # Layer 1 SWE1 binary frame + plain text shorthand + WS URL helpers
             bin_frame = client.snapshot_binary(tab_id)
             assert bin_frame.kind == 1
             assert bin_frame.payload_len > 100
+            txt = client.snapshot_text(tab_id, timeout_s=5.0)
+            assert "Checkout — Acme Store" in txt
+            ws_u = client.ws_url(tab_id, binary=True, subscribe=True)
+            assert ws_u == f"ws://127.0.0.1:{port}/ws/{tab_id}?binary=true&subscribe=true", ws_u
+            assert "token=" not in ws_u
 
             # Surgical peek PNG check
             img_id = find_handle(snap["shorthand"], "coffee-grinder.jpg")
@@ -157,10 +162,15 @@ def main() -> None:
             except ValueError:
                 pass
 
-            # `from_` keyword alias maps cleanly to JSON `"from"`
+            # `from_` keyword alias, positional dict payload, None stripping, and per-call timeout_s
             try:
-                client.run(run_id="r_missing", from_=1)
+                client.run(run_id="r_missing", from_=1, patch=None, timeout_s=5.0)
                 raise AssertionError("expected HTTP 409 for unknown run_id")
+            except urllib.error.HTTPError as e:
+                assert e.code == 409, e
+            try:
+                client.run({"run_id": "r_missing", "from": 1, "dismiss": None}, timeout_s=5.0)
+                raise AssertionError("expected HTTP 409 for dict run_id payload")
             except urllib.error.HTTPError as e:
                 assert e.code == 409, e
 

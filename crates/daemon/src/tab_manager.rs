@@ -27,7 +27,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod run;
-pub use run::RunRequest;
+pub use run::{parse_run_request, RunRequest};
 
 pub const DEFAULT_MAX_TABS: usize = 100;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -401,6 +401,41 @@ pub struct TabManager {
     policy: Option<SafetyPolicy>,
     flows_dir: std::path::PathBuf,
     runs: HashMap<String, run::OpenRun>,
+    flow_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+const MAX_HIBERNATED_TABS: usize = 128;
+
+pub(crate) struct WsSubscriberGuard {
+    tabs: Arc<Mutex<TabManager>>,
+    tab_id: String,
+    active: bool,
+}
+
+impl WsSubscriberGuard {
+    pub(crate) fn set_active(&mut self, next: bool) {
+        if self.active == next {
+            return;
+        }
+        let mut mgr = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
+        if next {
+            mgr.register_ws_subscriber(&self.tab_id);
+        } else {
+            mgr.unregister_ws_subscriber(&self.tab_id);
+        }
+        self.active = next;
+    }
+}
+
+impl Drop for WsSubscriberGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.tabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unregister_ws_subscriber(&self.tab_id);
+        }
+    }
 }
 
 impl TabManager {
@@ -429,6 +464,8 @@ impl TabManager {
         max_tabs: usize,
         backend_factory: ContextBackendFactory,
     ) -> Self {
+        let data_dir_buf = data_dir.into();
+        let flows_dir = data_dir_buf.join("flows");
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let max_t = max_tabs.max(1);
         Self {
@@ -443,13 +480,14 @@ impl TabManager {
             },
             next_tab_seq: 1,
             max_tabs: max_t,
-            profile_store: Arc::new(ProfileStore::new(data_dir)),
+            profile_store: Arc::new(ProfileStore::new(data_dir_buf)),
             encoder: CompactGridEncoder::default(),
             backend_factory: Arc::new(backend_factory),
             global_site_overrides: HashMap::new(),
             policy: None,
-            flows_dir: ".swe/flows".into(),
+            flows_dir,
             runs: HashMap::new(),
+            flow_locks: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
         }
     }
@@ -935,6 +973,9 @@ impl TabManager {
         for _ in 0..8 {
             let (profile_name, explicit_loading_mode) = {
                 let tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+                if entry.closed.load(Ordering::SeqCst) {
+                    return Err(DaemonError::TabNotFound(tab.tab_id.clone()));
+                }
                 if tab.backend.is_some() {
                     return Ok(tab);
                 }
@@ -965,7 +1006,9 @@ impl TabManager {
             };
             let hydrate_res = {
                 let mut tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
-                if tab.backend.is_some() {
+                if entry.closed.load(Ordering::SeqCst) {
+                    Err(DaemonError::TabNotFound(tab.tab_id.clone()))
+                } else if tab.backend.is_some() {
                     Ok(())
                 } else {
                     Self::hydrate_tab_session_body(
@@ -1289,7 +1332,7 @@ impl TabManager {
             .remove(tab_id)
             .ok_or_else(|| DaemonError::TabNotFound(tab_id.to_string()))?;
         entry.closed.store(true, Ordering::SeqCst);
-        self.runs.retain(|_, r| r.tab_id != tab_id);
+        let _ = self.remove_runs_for_tab(tab_id);
         {
             let mut tokens = self
                 .shared
@@ -1314,7 +1357,7 @@ impl TabManager {
                 .remove(tab_id)
                 .ok_or_else(|| DaemonError::TabNotFound(tab_id.to_string()))?;
             entry.closed.store(true, Ordering::SeqCst);
-            mgr.runs.retain(|_, r| r.tab_id != tab_id);
+            let _ = mgr.remove_runs_for_tab(tab_id);
             {
                 let mut tokens = mgr
                     .shared
@@ -1329,6 +1372,58 @@ impl TabManager {
         // Drop `TabEntry` (and ChromiumBackend -> Target.closeTarget) OUTSIDE `Mutex<TabManager>`.
         drop(entry);
         Ok(())
+    }
+
+    fn remove_runs_for_tab(&mut self, tab_id: &str) -> Vec<String> {
+        let removed: Vec<String> = self
+            .runs
+            .iter()
+            .filter(|(_, r)| r.tab_id == tab_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.runs.retain(|_, r| r.tab_id != tab_id);
+        removed
+    }
+
+    fn evict_excess_hibernated_tabs(
+        &mut self,
+        keep_tab_id: &str,
+    ) -> (Vec<TabEntry>, Vec<String>, std::path::PathBuf) {
+        let mut hibernated: Vec<(u64, String)> = self
+            .tabs
+            .iter()
+            .filter(|(id, e)| {
+                id.as_str() != keep_tab_id
+                    && e.meta.read().unwrap_or_else(|p| p.into_inner()).lifecycle
+                        == TabLifecycle::Hibernated
+            })
+            .map(|(id, e)| (e.created_seq, id.clone()))
+            .collect();
+        let total_hib = hibernated.len()
+            + usize::from(self.tabs.get(keep_tab_id).is_some_and(|e| {
+                e.meta.read().unwrap_or_else(|p| p.into_inner()).lifecycle
+                    == TabLifecycle::Hibernated
+            }));
+        if total_hib <= MAX_HIBERNATED_TABS {
+            return (Vec::new(), Vec::new(), self.runs_dir());
+        }
+        hibernated.sort_by_key(|(seq, _)| *seq);
+        let to_evict = total_hib - MAX_HIBERNATED_TABS;
+        let mut evicted = Vec::with_capacity(to_evict);
+        let mut removed_runs = Vec::new();
+        for (_, id) in hibernated.into_iter().take(to_evict) {
+            if let Some(entry) = self.tabs.remove(&id) {
+                entry.closed.store(true, Ordering::SeqCst);
+                removed_runs.extend(self.remove_runs_for_tab(&id));
+                self.shared
+                    .takeover_tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|_, v| v.tab_id != id);
+                evicted.push(entry);
+            }
+        }
+        (evicted, removed_runs, self.runs_dir())
     }
 
     fn hibernate_locked_session(
@@ -1435,7 +1530,12 @@ impl TabManager {
             Self::hibernate_locked_session(&entry, &mut tab, &self.shared.takeover_tokens)
         };
         drop(old_backend);
+        let (evicted, removed_runs, runs_dir) = self.evict_excess_hibernated_tabs(tab_id);
         self.sync_counters();
+        drop(evicted);
+        for run_id in removed_runs {
+            run::remove_uncommitted_run_record(&runs_dir, &run_id);
+        }
         Ok(summary)
     }
 
@@ -1456,11 +1556,17 @@ impl TabManager {
             let mut tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
             Self::hibernate_locked_session(&entry, &mut tab, &takeover_tokens)
         };
-        {
-            let mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+        let (evicted, removed_runs, runs_dir) = {
+            let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+            let res = mgr.evict_excess_hibernated_tabs(tab_id);
             mgr.sync_counters();
-        }
+            res
+        };
         drop(old_backend);
+        drop(evicted);
+        for run_id in removed_runs {
+            run::remove_uncommitted_run_record(&runs_dir, &run_id);
+        }
         Ok(summary)
     }
 
@@ -1501,6 +1607,70 @@ impl TabManager {
                 Ok(())
             }
         }
+    }
+
+    /// Reclaims expired takeover tokens and restores zero-paint lean mode on tabs whose
+    /// takeover token TTL elapsed without an explicit handback.
+    pub fn sweep_expired_takeovers(&mut self) -> usize {
+        let now = Instant::now();
+        let expired: Vec<(String, String)> = {
+            let mut map = self
+                .shared
+                .takeover_tokens
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let dead: Vec<(String, String)> = map
+                .iter()
+                .filter(|(_, e)| e.expires_at <= now)
+                .map(|(tok, e)| (tok.clone(), e.tab_id.clone()))
+                .collect();
+            for (tok, _) in &dead {
+                map.remove(tok);
+            }
+            dead
+        };
+        let mut restored = 0usize;
+        for (tok, tab_id) in expired {
+            if let Some(entry) = self.tabs.get(&tab_id) {
+                if let Ok(mut tab) = entry.session.try_lock() {
+                    if tab.takeover_token.as_deref() == Some(tok.as_str()) {
+                        if let Some(ref mut backend) = tab.backend {
+                            backend.set_takeover_active(false);
+                        }
+                        tab.takeover_token = None;
+                        Self::remember_takeover(&mut tab, false);
+                        Self::sync_entry_meta(entry, &tab);
+                        restored += 1;
+                    }
+                }
+            }
+        }
+        // Also catch any tab whose token was already evicted from the map during an earlier sweep
+        // while the tab lock was busy.
+        let active_tokens: std::collections::HashSet<String> = self
+            .shared
+            .takeover_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for entry in self.tabs.values() {
+            if let Ok(mut tab) = entry.session.try_lock() {
+                if let Some(ref tok) = tab.takeover_token {
+                    if !active_tokens.contains(tok) {
+                        if let Some(ref mut backend) = tab.backend {
+                            backend.set_takeover_active(false);
+                        }
+                        tab.takeover_token = None;
+                        Self::remember_takeover(&mut tab, false);
+                        Self::sync_entry_meta(entry, &tab);
+                        restored += 1;
+                    }
+                }
+            }
+        }
+        restored
     }
 
     /// Auto-throttles idle background tabs (except those subscribed to push alerts or under human takeover).
@@ -1593,13 +1763,22 @@ impl TabManager {
     }
 
     /// Atomically snapshots `tab_id`, subscribes to `events`, and registers the WS subscriber
-    /// while holding ONLY `tab_id`'s per-tab lock (never blocking sibling tabs).
+    /// while holding ONLY `tab_id`'s per-tab lock (never blocking sibling tabs). Returns an RAII
+    /// `WsSubscriberGuard` immediately so cancelling the caller never leaks `ws_subscribers`.
     pub(crate) fn ws_connect_snapshot_concurrent(
         tabs: &Arc<Mutex<TabManager>>,
         tab_id: &str,
         query_subscribe: Option<bool>,
         events: &broadcast::Sender<TabEvent>,
-    ) -> Result<(SnapshotResponse, bool, broadcast::Receiver<TabEvent>), DaemonError> {
+    ) -> Result<
+        (
+            SnapshotResponse,
+            bool,
+            broadcast::Receiver<TabEvent>,
+            WsSubscriberGuard,
+        ),
+        DaemonError,
+    > {
         let (entry, encoder) = {
             let mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
             let entry = mgr
@@ -1619,7 +1798,12 @@ impl TabManager {
             m.alerts_subscribed =
                 entry.alerts_subscribed || entry.ws_subscribers.load(Ordering::SeqCst) > 0;
         }
-        Ok((snap, subscribed_init, rx))
+        let guard = WsSubscriberGuard {
+            tabs: Arc::clone(tabs),
+            tab_id: tab_id.to_string(),
+            active: subscribed_init,
+        };
+        Ok((snap, subscribed_init, rx, guard))
     }
 
     pub fn snapshot_binary(&mut self, tab_id: &str) -> Result<Vec<u8>, DaemonError> {
@@ -1817,6 +2001,11 @@ impl TabManager {
             tab.diff_engine.reset();
             Self::snapshot_locked_session(&entry, &mut tab, &self.encoder)?
         };
+        let removed_runs = self.remove_runs_for_tab(tab_id);
+        let runs_dir = self.runs_dir();
+        for run_id in removed_runs {
+            run::remove_uncommitted_run_record(&runs_dir, &run_id);
+        }
         if let Some(prev) = prev_frame {
             let diff = compute_semantic_diff(&prev, &snap.frame, 0, None, &DiffConfig::default());
             let diff_shorthand = self.encoder.encode_diff(&diff);
@@ -1876,6 +2065,14 @@ impl TabManager {
         tab.diff_engine.reset();
         let snap = Self::snapshot_locked_session(&entry, &mut tab, &encoder)?;
         drop(tab);
+        let (removed_runs, runs_dir) = {
+            let mut mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = mgr.remove_runs_for_tab(tab_id);
+            (removed, mgr.runs_dir())
+        };
+        for run_id in removed_runs {
+            run::remove_uncommitted_run_record(&runs_dir, &run_id);
+        }
 
         if let Some(prev) = prev_frame {
             let diff = compute_semantic_diff(&prev, &snap.frame, 0, None, &DiffConfig::default());
@@ -2034,9 +2231,9 @@ impl TabManager {
     ) -> Result<PeekImageFrame, DaemonError> {
         tab.lifecycle = TabLifecycle::Active;
         tab.last_active_ms = now_ms();
+        let is_inline = tab.backend.as_ref().is_some_and(|b| b.is_inline_html());
         if let Some(ref f) = tab.last_frame {
-            let is_default_inline = tab.backend.as_ref().is_some_and(|b| b.is_inline_html())
-                && f.url == "https://inline.local/";
+            let is_default_inline = is_inline && f.url == "https://inline.local/";
             if !is_default_inline && !f.url.is_empty() {
                 if let Err(reason) = tab.policy.check_url(&f.url) {
                     return Err(DaemonError::Backend(BackendError::NavigationFailed {
@@ -2044,6 +2241,18 @@ impl TabManager {
                         reason,
                     }));
                 }
+            }
+        }
+        // Also verify the live backend URL right before pixel capture so an asynchronous
+        // client-side redirect after the last snapshot cannot exfiltrate pixels of a blocked page.
+        let live_raw = Self::backend_mut(tab)?.layout_frame()?;
+        let is_live_default_inline = is_inline && live_raw.url == "https://inline.local/";
+        if !is_live_default_inline && !live_raw.url.is_empty() {
+            if let Err(reason) = tab.policy.check_url(&live_raw.url) {
+                return Err(DaemonError::Backend(BackendError::NavigationFailed {
+                    url: live_raw.url,
+                    reason,
+                }));
             }
         }
         let key = tab
@@ -2124,9 +2333,10 @@ impl TabManager {
 
         let mut matching = Vec::new();
         if let Some(ref pname) = target_profile {
-            let mut pdata = self.profile_store.load_or_create(pname)?;
-            pdata.site_loading_modes.insert(host.clone(), mode);
-            self.profile_store.save(&pdata)?;
+            let host_clone = host.clone();
+            self.profile_store.update(pname, move |pdata| {
+                pdata.site_loading_modes.insert(host_clone, mode);
+            })?;
 
             for entry in self.tabs.values() {
                 if entry.profile_name.as_deref() == Some(pname.as_str()) {
@@ -2213,9 +2423,9 @@ impl TabManager {
         tab.policy = policy.clone();
         Self::sync_backend_url_guard(&mut tab);
         if let Some(ref pname) = tab.profile_name {
-            let mut pdata = self.profile_store.load_or_create(pname)?;
-            pdata.safety_policy = policy;
-            self.profile_store.save(&pdata)?;
+            self.profile_store.update(pname, move |pdata| {
+                pdata.safety_policy = policy;
+            })?;
         }
         Ok(())
     }
@@ -2238,9 +2448,9 @@ impl TabManager {
         tab.policy = policy.clone();
         Self::sync_backend_url_guard(&mut tab);
         if let Some(ref pname) = tab.profile_name {
-            let mut pdata = profile_store.load_or_create(pname)?;
-            pdata.safety_policy = policy;
-            profile_store.save(&pdata)?;
+            profile_store.update(pname, move |pdata| {
+                pdata.safety_policy = policy;
+            })?;
         }
         Ok(())
     }
@@ -2300,12 +2510,14 @@ impl TabManager {
         );
         let policy = &tab.policy;
         let open = policy.pending_approvals.values();
-        let open = open.filter(|p| !policy.approved_tokens.contains(&p.token));
+        let open = open.filter(|p| {
+            !policy.approved_tokens.contains(&p.token) && !policy.is_pending_expired(&p.token)
+        });
         let form = |p: &PendingApproval| {
             let mut masked_summary = p.action_summary.clone();
             let mut masked_url = p.url.clone();
-            tab.extractor.mask(&mut masked_summary);
-            tab.extractor.mask(&mut masked_url);
+            tab.extractor.mask_sensitive_text(&mut masked_summary);
+            tab.extractor.mask_sensitive_text(&mut masked_url);
             format!(
                 "<form class=\"ask\" method=\"POST\" action=\"/takeover/{}/approvals/{}\">{key}\
                  The agent asks to <strong>{}</strong> on {} \
@@ -2318,14 +2530,19 @@ impl TabManager {
             )
         };
         let mut asks: String = open.map(form).collect();
-        if let Some(step) = tab.last_run.as_ref().and_then(|run| run.question()) {
+        if let Some((step_text, run_id, step_num)) =
+            tab.last_run.as_ref().and_then(|run| run.question_meta())
+        {
             asks += &format!(
                 "<form class=\"ask\" method=\"POST\" action=\"/takeover/{}/run\">{key}\
+                 <input type=\"hidden\" name=\"run_id\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"step\" value=\"{step_num}\">\
                  {} was sent, but its result did not show up. Has it happened? \
                  <button name=\"answer\" value=\"happened\">It has happened</button> \
                  <button name=\"answer\" value=\"again\">It has not, send it again</button></form>",
                 html_escape(token),
-                html_escape(&step)
+                html_escape(&run_id),
+                html_escape(&step_text)
             );
         }
         asks
@@ -2579,6 +2796,39 @@ impl TabManager {
         };
         let tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
         tab.policy.check_url(url).map_err(DaemonError::Refused)
+    }
+
+    pub(crate) fn check_takeover_current_url_concurrent(
+        tabs: &Arc<Mutex<TabManager>>,
+        token: &str,
+    ) -> Result<(), DaemonError> {
+        let entry = {
+            let mgr = tabs.lock().unwrap_or_else(|e| e.into_inner());
+            let tab_id = mgr.shared.tab_id_for_takeover_token(token)?;
+            mgr.tabs
+                .get(&tab_id)
+                .cloned()
+                .ok_or(DaemonError::TabNotFound(tab_id))?
+        };
+        let mut tab = entry.session.lock().unwrap_or_else(|e| e.into_inner());
+        let TabSession {
+            ref mut backend,
+            ref policy,
+            ..
+        } = *tab;
+        let Some(backend) = backend.as_mut() else {
+            return Ok(());
+        };
+        if let Ok(raw) = backend.layout_frame() {
+            let is_default_inline = backend.is_inline_html() && raw.url == "https://inline.local/";
+            if !is_default_inline && !raw.url.is_empty() {
+                if let Err(reason) = policy.check_url(&raw.url) {
+                    let _ = backend.navigate("about:blank");
+                    return Err(DaemonError::Refused(reason));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn render_takeover_view(&mut self, token: &str) -> Result<String, DaemonError> {

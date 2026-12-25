@@ -46,6 +46,8 @@ pub struct NodeTargetInfo {
     pub frame_offset_x: f32,
     pub frame_offset_y: f32,
     pub src: Option<String>,
+    pub srcset: Option<String>,
+    pub srcset_urls: Vec<String>,
     pub select_options: Vec<SelectOptionInfo>,
     /// The `<iframe>` around the document, if Chrome runs the two in different processes.
     pub frame_owner: Option<Arc<NodeTargetInfo>>,
@@ -186,6 +188,8 @@ pub fn capture_native_snapshot(
     deferred_image_urls: &HashSet<String>,
     logical_url_override: Option<&str>,
     last_mutation_ms: u64,
+    document_id: Option<String>,
+    nav_gen: u64,
 ) -> Result<SnapshotOutput, BackendError> {
     let main_bundle = capture_session_bundle(cdp, session_id, "", "", Duration::from_secs(15))?;
 
@@ -210,6 +214,7 @@ pub fn capture_native_snapshot(
                 pending_mutations: 0,
                 active_animations: 0,
                 last_mutation_ms,
+                document_id,
             },
             targets: HashMap::new(),
             actual_url: url,
@@ -284,6 +289,8 @@ pub fn capture_native_snapshot(
         visited_oopifs: &mut visited_oopifs,
         boxes: &mut boxes,
         targets: &mut targets,
+        top_doc_tag: document_id.as_deref().unwrap_or(""),
+        nav_gen,
     };
     let mut visited_docs: HashSet<usize> = HashSet::new();
 
@@ -321,6 +328,7 @@ pub fn capture_native_snapshot(
         pending_mutations: 0,
         active_animations: 0,
         last_mutation_ms,
+        document_id,
     };
 
     Ok(SnapshotOutput {
@@ -338,6 +346,8 @@ struct MergeCtx<'a> {
     visited_oopifs: &'a mut HashSet<usize>,
     boxes: &'a mut Vec<RawLayoutBox>,
     targets: &'a mut HashMap<RawNodeKey, NodeTargetInfo>,
+    top_doc_tag: &'a str,
+    nav_gen: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -397,16 +407,30 @@ fn emit_document(
     };
     let doc_origin = extract_origin(&doc_url);
     let frame_id = str_at(&bundle.strings, doc.get("frameId").and_then(|v| v.as_i64()));
+    // Keep frame_hash within 30 bits (`0x3FFF_FFFF`) so DOM RawNodeKeys occupy strictly
+    // the `0b00 << 62` namespace (disjoint from synthetic direct-text and spatial-row keys).
+    // Mix loaderId/nav_gen into top documents so cross-navigation backendNodeIds never collide,
+    // and disambiguate multiple `about:blank` iframes via `doc_idx` + `parent_box_idx`.
     let frame_hash: u32 = if is_top_doc {
-        0
-    } else {
-        fnv1a_32(if !frame_id.is_empty() {
-            &frame_id
-        } else if !bundle.target_id.is_empty() {
-            &bundle.target_id
+        let seed = if !ctx.top_doc_tag.is_empty() {
+            format!("top:{}:{}", ctx.top_doc_tag, ctx.nav_gen)
         } else {
-            &doc_url
-        })
+            format!("top-gen:{}", ctx.nav_gen)
+        };
+        fnv1a_32(&seed) & 0x3FFF_FFFF
+    } else {
+        let seed = if !frame_id.is_empty() {
+            format!("f:{frame_id}:{}", ctx.nav_gen)
+        } else if !bundle.target_id.is_empty() {
+            format!("t:{}:{}", bundle.target_id, ctx.nav_gen)
+        } else {
+            format!(
+                "u:{doc_url}:{doc_idx}:{}:{}",
+                parent_box_idx.unwrap_or(0),
+                ctx.nav_gen
+            )
+        };
+        fnv1a_32(&seed) & 0x3FFF_FFFF
     };
 
     let current_frame_origin = if is_top_doc {
@@ -694,6 +718,7 @@ fn emit_document(
         frame_owner: &'a Option<Arc<NodeTargetInfo>>,
         has_laid_out_desc: &'a [bool],
         has_text_desc: &'a [bool],
+        next_shadow_scope: u32,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -703,6 +728,7 @@ fn emit_document(
         parent_box: Option<usize>,
         parent_style: &ComputedStyleSummary,
         parent_paint_order: u32,
+        shadow_scope: u32,
         walk: &mut DocWalk<'_, '_>,
     ) {
         if depth > MAX_DOM_DEPTH || walk.ctx.boxes.len() >= MAX_SNAPSHOT_BOXES {
@@ -733,6 +759,12 @@ fn emit_document(
 
         // Transparently descend through #document, #document-fragment (Shadow DOM!), and <html>.
         if node_type == 9 || node_type == 11 || tag == "#document" || tag == "#document-fragment" {
+            let child_scope = if node_type == 11 || tag == "#document-fragment" {
+                walk.next_shadow_scope = walk.next_shadow_scope.saturating_add(1);
+                walk.next_shadow_scope
+            } else {
+                shadow_scope
+            };
             for &c in &walk.dom_children[u] {
                 walk_dom(
                     c,
@@ -740,6 +772,7 @@ fn emit_document(
                     parent_box,
                     parent_style,
                     parent_paint_order,
+                    child_scope,
                     walk,
                 );
             }
@@ -794,6 +827,7 @@ fn emit_document(
                 clip_rect: walk.frame_clip,
                 style,
                 frame_origin: walk.frame_origin.clone(),
+                shadow_scope,
                 ..Default::default()
             });
             return;
@@ -830,6 +864,7 @@ fn emit_document(
                         clip_rect: walk.frame_clip,
                         style,
                         frame_origin: walk.frame_origin.clone(),
+                        shadow_scope,
                         ..Default::default()
                     });
                 }
@@ -841,6 +876,7 @@ fn emit_document(
                         parent_box,
                         parent_style,
                         parent_paint_order,
+                        shadow_scope,
                         walk,
                     );
                 }
@@ -850,15 +886,18 @@ fn emit_document(
                         .filter(|b| b.parent == Some(row))
                         .fold(Rect::default(), |all, b| union_rect(all, b.rect));
                 }
-            } else if walk.has_text_desc[u] {
-                // Truly `display: none` element containing hidden text (e.g. prompt injection trap).
-                // Emit a hidden box so `extractor` strips it and accurately reports `stripped_hidden`.
+            } else if walk.has_text_desc[u] || tag == "label" {
+                // Truly `display: none` element containing hidden text (e.g. prompt injection trap)
+                // or hidden `<label for="...">` (preserve `for_attr`/`id_attr` so `dom_label_targets`
+                // blocks Blink `ax_name` from resurrecting hidden labels).
                 let mut hidden_style = parent_style.clone();
                 hidden_style.display = DisplayMode::None;
                 walk.ctx.boxes.push(RawLayoutBox {
                     key,
                     parent: parent_box,
                     tag,
+                    id_attr: attrs.get("id").cloned(),
+                    for_attr: attrs.get("for").cloned(),
                     text: collect_raw_dom_text(
                         u,
                         walk.dom_children,
@@ -868,6 +907,7 @@ fn emit_document(
                     ),
                     style: hidden_style,
                     frame_origin: walk.frame_origin.clone(),
+                    shadow_scope,
                     ..Default::default()
                 });
             }
@@ -1104,25 +1144,47 @@ fn emit_document(
             }
         }
 
-        // Dialog / modal opaque backdrop signal.
-        if aria_modal || (tag == "dialog" && style.display != DisplayMode::None) || tag == "body" {
+        // Top-layer native `dialog.showModal()` is marked modal in Blink's AXTree.
+        if tag == "dialog" && ax.is_some_and(|a| a.modal) {
+            style.is_top_layer = true;
+        }
+
+        // Dialog / modal opaque backdrop signal. Non-modal `<dialog open>` only counts as opaque
+        // if it actually paints a background (never blinding the entire viewport).
+        if aria_modal || style.is_top_layer || tag == "body" {
             style.is_opaque_backdrop = true;
         } else {
             style.is_opaque_backdrop = own_bg_alpha >= 0.35 && style.opacity >= 0.35;
         }
 
-        // Check if this <img> was deferred by our Lean Fetch interceptor.
+        // Check if this <img> was deferred by our Lean Fetch interceptor (checking both `src` and `srcset`).
         let resolved_src = src.as_deref().map(|s| resolve_url(walk.doc_url, s));
+        let srcset = attrs.get("srcset").cloned();
+        let srcset_urls: Vec<String> = srcset
+            .as_deref()
+            .map(|ss| parse_srcset_urls(walk.doc_url, ss))
+            .unwrap_or_default();
         let is_skipped_asset = tag == "img"
-            && resolved_src
+            && (resolved_src
                 .as_deref()
-                .is_some_and(|u_abs| walk.ctx.deferred_image_urls.contains(u_abs));
+                .is_some_and(|u_abs| walk.ctx.deferred_image_urls.contains(u_abs))
+                || srcset_urls
+                    .iter()
+                    .any(|u_abs| walk.ctx.deferred_image_urls.contains(u_abs)));
 
         // Do not emit `<html>` itself as a box (it has root size and can confuse parent checks);
         // pass through its style to `<body>`.
         if tag == "html" {
             for &c in &walk.dom_children[u] {
-                walk_dom(c, depth + 1, parent_box, &style, style.stacking_order, walk);
+                walk_dom(
+                    c,
+                    depth + 1,
+                    parent_box,
+                    &style,
+                    style.stacking_order,
+                    shadow_scope,
+                    walk,
+                );
             }
             return;
         }
@@ -1139,6 +1201,8 @@ fn emit_document(
             frame_offset_x: walk.frame_offset_x,
             frame_offset_y: walk.frame_offset_y,
             src: resolved_src.or_else(|| src.clone()),
+            srcset: srcset.clone(),
+            srcset_urls,
             select_options: select_options_info,
             frame_owner: walk.frame_owner.clone(),
         };
@@ -1171,6 +1235,7 @@ fn emit_document(
             placeholder,
             href,
             src: src.clone(),
+            srcset,
             alt,
             title_attr,
             select_options,
@@ -1186,6 +1251,7 @@ fn emit_document(
             style,
             interactivity,
             frame_origin: walk.frame_origin.clone(),
+            shadow_scope,
             is_skipped_asset,
         });
 
@@ -1310,6 +1376,7 @@ fn emit_document(
                     Some(box_idx),
                     &child_style_snapshot,
                     my_paint_order,
+                    shadow_scope,
                     walk,
                 );
             }
@@ -1430,6 +1497,7 @@ fn emit_document(
         frame_owner: &frame_owner,
         has_laid_out_desc: &has_laid_out_desc,
         has_text_desc: &has_text_desc,
+        next_shadow_scope: 0,
     };
 
     let root_style = ComputedStyleSummary {
@@ -1443,6 +1511,7 @@ fn emit_document(
             parent_box_idx,
             &root_style,
             base_stacking_order,
+            0,
             &mut walk,
         );
     }
@@ -1676,14 +1745,25 @@ fn parse_computed_style(
     let is_clip_val = |s: &str| matches!(s, "hidden" | "clip" | "scroll" | "auto");
     let is_scroll_val = |s: &str| matches!(s, "scroll" | "auto");
     // Only apply `overflow_hidden` clipping on containers (not `body`/`html`, where viewport clips).
-    let overflow_hidden = tag != "body"
-        && tag != "html"
-        && (is_clip_val(ov) || is_clip_val(ov_x) || is_clip_val(ov_y));
+    let is_container = tag != "body" && tag != "html";
+    let clips_x = is_container && (is_clip_val(ov) || is_clip_val(ov_x));
+    let clips_y = is_container && (is_clip_val(ov) || is_clip_val(ov_y));
+    let overflow_hidden = clips_x || clips_y;
     let scrollable_x = tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_x));
     let scrollable_y = tag != "html" && (is_scroll_val(ov) || is_scroll_val(ov_y));
 
     let pos = get(10);
-    let position_fixed_or_sticky = matches!(pos, "fixed" | "sticky");
+    let position = match pos {
+        "relative" => backend_trait::CssPosition::Relative,
+        "absolute" => backend_trait::CssPosition::Absolute,
+        "fixed" => backend_trait::CssPosition::Fixed,
+        "sticky" => backend_trait::CssPosition::Sticky,
+        _ => backend_trait::CssPosition::Static,
+    };
+    let position_fixed_or_sticky = matches!(
+        position,
+        backend_trait::CssPosition::Fixed | backend_trait::CssPosition::Sticky
+    );
     let cursor_pointer = get(11) == "pointer";
     let pointer_events_none = get(12) == "none";
 
@@ -1708,10 +1788,14 @@ fn parse_computed_style(
         stacking_order,
         is_opaque_backdrop: false, // set by caller with modal/body logic
         overflow_hidden,
+        clips_x,
+        clips_y,
         clipped_zero,
         pointer_events_none,
         cursor_pointer,
         position_fixed_or_sticky,
+        position,
+        is_top_layer: false,
     };
 
     (summary, own_bg.a, (scrollable_x, scrollable_y))
@@ -2193,7 +2277,16 @@ pub fn parse_css_color(input: &str) -> Option<Rgba> {
             let space = parts[0].to_ascii_lowercase();
             let parse_c = |p: &str| match p {
                 "none" => Some(0.0_f32),
-                _ => p.parse::<f32>().ok().filter(|v| v.is_finite()),
+                _ => {
+                    if let Some(pct) = p.strip_suffix('%') {
+                        pct.parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .map(|v| v / 100.0)
+                    } else {
+                        p.parse::<f32>().ok().filter(|v| v.is_finite())
+                    }
+                }
             };
             let a = if parts.len() >= 5 {
                 parse_alpha(parts[4]).unwrap_or(1.0)
@@ -2297,19 +2390,33 @@ fn is_hiding_clip_path(val: &str) -> bool {
         return false;
     }
     if let Some(inner) = s.strip_prefix("inset(").and_then(|r| r.strip_suffix(')')) {
-        let nums: Vec<f32> = inner
+        let tokens: Vec<&str> = inner
             .split_whitespace()
             .take_while(|t| *t != "round")
-            .filter_map(|t| t.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()))
             .collect();
-        // `inset(50%)` or `inset(50% 0)` collapses height or width to 0.
-        if nums.len() == 1 && nums[0] >= 50.0 {
-            return true;
+        let pct_nums: Vec<Option<f32>> = tokens
+            .iter()
+            .map(|t| t.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()))
+            .collect();
+        let px_nums: Vec<Option<f32>> = tokens
+            .iter()
+            .map(|t| t.strip_suffix("px").and_then(|n| n.parse::<f32>().ok()))
+            .collect();
+        // Resolve CSS 1/2/3/4-arg shorthand (`top [right [bottom [left]]]`) for percentages.
+        if !pct_nums.is_empty() && pct_nums.iter().all(Option::is_some) {
+            let v: Vec<f32> = pct_nums.into_iter().flatten().collect();
+            let (top, right, bottom, left) = match v.len() {
+                1 => (v[0], v[0], v[0], v[0]),
+                2 => (v[0], v[1], v[0], v[1]),
+                3 => (v[0], v[1], v[2], v[1]),
+                _ => (v[0], v[1], v[2], v[3]),
+            };
+            if top + bottom >= 100.0 || left + right >= 100.0 {
+                return true;
+            }
         }
-        if nums.len() >= 2 && (nums[0] >= 50.0 || nums[1] >= 50.0) {
-            return true;
-        }
-        if nums.len() >= 4 && (nums[0] + nums[2] >= 100.0 || nums[1] + nums[3] >= 100.0) {
+        // Catch large pixel inset collapses (e.g. `inset(1000px)`).
+        if px_nums.iter().flatten().any(|&p| p >= 500.0) {
             return true;
         }
     }
@@ -2321,16 +2428,84 @@ fn is_hiding_clip_path(val: &str) -> bool {
             }
         }
     }
-    if let Some(inner) = s.strip_prefix("polygon(").and_then(|r| r.strip_suffix(')')) {
-        let pts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if !pts.is_empty()
-            && pts.iter().all(|p| {
-                p.split_whitespace().all(|coord| {
-                    let n = coord.trim_end_matches("px").trim_end_matches('%');
-                    n.parse::<f32>().ok().is_some_and(|v| v.abs() <= 0.5)
-                })
+    if let Some(inner) = s.strip_prefix("ellipse(").and_then(|r| r.strip_suffix(')')) {
+        let radii: Vec<f32> = inner
+            .split_whitespace()
+            .take_while(|t| *t != "at")
+            .filter_map(|t| {
+                t.trim_end_matches("px")
+                    .trim_end_matches('%')
+                    .parse::<f32>()
+                    .ok()
             })
-        {
+            .collect();
+        if !radii.is_empty() && radii.iter().any(|&r| r <= 0.5) {
+            return true;
+        }
+    }
+    if let Some(inner) = s.strip_prefix("xywh(").and_then(|r| r.strip_suffix(')')) {
+        let nums: Vec<f32> = inner
+            .split_whitespace()
+            .take_while(|t| *t != "round")
+            .filter_map(|t| {
+                t.trim_end_matches("px")
+                    .trim_end_matches('%')
+                    .parse::<f32>()
+                    .ok()
+            })
+            .collect();
+        if nums.len() >= 4 && (nums[2] <= 1.0 || nums[3] <= 1.0) {
+            return true;
+        }
+    }
+    if let Some(inner) = s.strip_prefix("rect(").and_then(|r| r.strip_suffix(')')) {
+        let nums: Vec<f32> = inner
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .take_while(|t| *t != "round")
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| {
+                t.trim_end_matches("px")
+                    .trim_end_matches('%')
+                    .parse::<f32>()
+                    .ok()
+            })
+            .collect();
+        if nums.len() == 4 && (nums[2] - nums[0] <= 1.5 || nums[1] - nums[3] <= 1.5) {
+            return true;
+        }
+    }
+    if let Some(inner) = s.strip_prefix("path(").and_then(|r| r.strip_suffix(')')) {
+        let stripped = inner.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if stripped.is_empty() {
+            return true;
+        }
+    }
+    if let Some(inner) = s.strip_prefix("polygon(").and_then(|r| r.strip_suffix(')')) {
+        let pts: Vec<(f32, f32)> = inner
+            .split(',')
+            .filter_map(|p| {
+                let mut coords = p.split_whitespace().filter_map(|coord| {
+                    coord
+                        .trim_end_matches("px")
+                        .trim_end_matches('%')
+                        .parse::<f32>()
+                        .ok()
+                });
+                Some((coords.next()?, coords.next()?))
+            })
+            .collect();
+        if pts.len() < 3 {
+            return true;
+        }
+        // Shoelace area catches both origin-collapsed and arbitrary point-collapsed polygons
+        // like `polygon(50% 50%, 50% 50%, 50% 50%)`.
+        let mut area2 = 0.0f32;
+        for i in 0..pts.len() {
+            let (x1, y1) = pts[i];
+            let (x2, y2) = pts[(i + 1) % pts.len()];
+            area2 += x1 * y2 - x2 * y1;
+        }
+        if (area2.abs() * 0.5) <= 0.5 {
             return true;
         }
     }
@@ -2356,19 +2531,57 @@ fn is_hiding_clip(val: &str) -> bool {
 
 fn is_zero_opacity_filter(val: &str) -> bool {
     let s = val.trim().to_ascii_lowercase();
-    let Some(pos) = s.find("opacity(") else {
-        return false;
-    };
-    let rest = &s[pos + "opacity(".len()..];
-    let Some((arg, _)) = rest.split_once(')') else {
-        return false;
-    };
-    let arg = arg.trim();
-    if let Some(pct) = arg.strip_suffix('%') {
-        pct.trim().parse::<f32>().ok().is_some_and(|v| v < 5.0)
-    } else {
-        arg.parse::<f32>().ok().is_some_and(|v| v < 0.05)
+    // Scan EVERY filter function in the chain (so `opacity(0.8) opacity(0)` or `contrast(0)` cannot bypass).
+    let mut rest = s.as_str();
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open]
+            .rsplit(|c: char| c.is_whitespace() || c == ')')
+            .next()
+            .unwrap_or("");
+        let after = &rest[open + 1..];
+        let Some((arg, tail)) = after.split_once(')') else {
+            break;
+        };
+        let arg = arg.trim();
+        let parsed_frac = if let Some(pct) = arg.strip_suffix('%') {
+            pct.trim().parse::<f32>().ok().map(|v| v / 100.0)
+        } else {
+            arg.parse::<f32>().ok()
+        };
+        if matches!(name, "opacity" | "contrast" | "brightness")
+            && parsed_frac.is_some_and(|v| v.is_finite() && v < 0.05)
+        {
+            return true;
+        }
+        if name == "blur" {
+            if let Some(px) = arg
+                .strip_suffix("px")
+                .and_then(|n| n.trim().parse::<f32>().ok())
+            {
+                if px >= 12.0 {
+                    return true;
+                }
+            }
+        }
+        rest = tail;
     }
+    false
+}
+
+fn parse_srcset_urls(base_url: &str, srcset: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for candidate in srcset.split(',') {
+        let trimmed = candidate.trim();
+        if let Some(raw_url) = trimmed.split_whitespace().next() {
+            if !raw_url.is_empty() {
+                let abs = resolve_url(base_url, raw_url);
+                if !urls.contains(&abs) {
+                    urls.push(abs);
+                }
+            }
+        }
+    }
+    urls
 }
 
 /// `oklab()`, `oklch()`, `lab()` and `lch()`, which Chrome does not turn into `rgb()`.

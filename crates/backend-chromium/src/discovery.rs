@@ -29,6 +29,38 @@ pub struct ManagedBrowserManifest {
     pub executable_path: PathBuf,
 }
 
+/// Default user-private data directory (never CWD-relative `.swe-data`).
+pub fn default_user_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("semantic-web-engine");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("semantic-web-engine");
+        }
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(h)
+                .join(".local")
+                .join("state")
+                .join("semantic-web-engine");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(d).join("semantic-web-engine");
+        }
+    }
+    std::env::temp_dir().join("semantic-web-engine")
+}
+
 /// Default directory for `swe setup` managed Chrome-for-Testing binaries.
 pub fn default_browsers_dir(data_dir: Option<&Path>) -> PathBuf {
     if let Ok(env_dir) = std::env::var("SWE_BROWSERS_DIR") {
@@ -43,13 +75,13 @@ pub fn default_browsers_dir(data_dir: Option<&Path>) -> PathBuf {
     if let Some(cache) = user_cache_browsers_dir() {
         return cache;
     }
-    PathBuf::from(".swe-data").join("browsers")
+    default_user_data_dir().join("browsers")
 }
 
 pub fn user_cache_browsers_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
             PathBuf::from(h)
                 .join("Library")
                 .join("Caches")
@@ -68,7 +100,7 @@ pub fn user_cache_browsers_dir() -> Option<PathBuf> {
                 );
             }
         }
-        std::env::var_os("HOME").map(|h| {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
             PathBuf::from(h)
                 .join(".cache")
                 .join("semantic-web-engine")
@@ -77,11 +109,13 @@ pub fn user_cache_browsers_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA").map(|d| {
-            PathBuf::from(d)
-                .join("semantic-web-engine")
-                .join("browsers")
-        })
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                PathBuf::from(d)
+                    .join("semantic-web-engine")
+                    .join("browsers")
+            })
     }
 }
 
@@ -145,8 +179,12 @@ pub fn discover_browser(
 
 pub fn read_managed_manifest(browsers_dir: &Path) -> Option<ManagedBrowserManifest> {
     let manifest_path = browsers_dir.join("current.json");
+    let manifest_lmeta = std::fs::symlink_metadata(&manifest_path).ok()?;
+    if manifest_lmeta.file_type().is_symlink() || !manifest_lmeta.file_type().is_file() {
+        return None;
+    }
     #[cfg(unix)]
-    if is_world_writable(browsers_dir) || is_world_writable(&manifest_path) {
+    if is_untrusted_unix_path(browsers_dir) || is_untrusted_unix_path(&manifest_path) {
         return None;
     }
     let raw = std::fs::read_to_string(&manifest_path).ok()?;
@@ -157,8 +195,18 @@ pub fn read_managed_manifest(browsers_dir: &Path) -> Option<ManagedBrowserManife
         return None;
     }
     #[cfg(unix)]
-    if is_world_writable(&canon_exe) {
-        return None;
+    {
+        // Verify executable AND every intermediate directory from `canon_root` down to `canon_exe`.
+        let mut cur = canon_exe.as_path();
+        loop {
+            if is_untrusted_unix_path(cur) {
+                return None;
+            }
+            if cur == canon_root {
+                break;
+            }
+            cur = cur.parent()?;
+        }
     }
     Some(ManagedBrowserManifest {
         executable_path: canon_exe,
@@ -167,11 +215,32 @@ pub fn read_managed_manifest(browsers_dir: &Path) -> Option<ManagedBrowserManife
 }
 
 #[cfg(unix)]
-fn is_world_writable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| (m.permissions().mode() & 0o002) != 0)
-        .unwrap_or(false)
+fn current_process_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        tempfile::NamedTempFile::new()
+            .ok()
+            .and_then(|f| f.as_file().metadata().ok())
+            .map(|m| m.uid())
+    })
+}
+
+#[cfg(unix)]
+fn is_untrusted_unix_path(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true; // Fail closed on metadata error.
+    };
+    if (meta.permissions().mode() & 0o002) != 0 {
+        return true;
+    }
+    if let Some(euid) = current_process_uid() {
+        if meta.uid() != euid && meta.uid() != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn discover_system_browser() -> Option<DetectedBrowser> {

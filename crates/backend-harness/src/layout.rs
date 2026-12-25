@@ -580,6 +580,7 @@ pub fn compute_layout_frame(
                 .or_else(|| node.attrs.get("xlink:href"))
                 .cloned(),
             src: node.attrs.get("src").cloned(),
+            srcset: node.attrs.get("srcset").cloned(),
             alt: node.attrs.get("alt").cloned(),
             title_attr: node.attrs.get("title").cloned(),
             select_options: node.select_options.clone(),
@@ -599,6 +600,8 @@ pub fn compute_layout_frame(
                 stacking_order: stacking_order[idx],
                 is_opaque_backdrop,
                 overflow_hidden: css.overflow_hidden,
+                clips_x: css.overflow_hidden,
+                clips_y: css.overflow_hidden,
                 clipped_zero: false,
                 pointer_events_none: css.pointer_events_none,
                 cursor_pointer: css.cursor_pointer,
@@ -606,6 +609,16 @@ pub fn compute_layout_frame(
                     css.position,
                     PositionMode::Fixed | PositionMode::Sticky
                 ),
+                position: match css.position {
+                    PositionMode::Static => backend_trait::CssPosition::Static,
+                    PositionMode::Relative => backend_trait::CssPosition::Relative,
+                    PositionMode::Absolute => backend_trait::CssPosition::Absolute,
+                    PositionMode::Fixed => backend_trait::CssPosition::Fixed,
+                    PositionMode::Sticky => backend_trait::CssPosition::Sticky,
+                },
+                is_top_layer: node.tag == "dialog"
+                    && node.attrs.contains_key("open")
+                    && node.attrs.get("aria-modal").is_none_or(|v| v != "false"),
             },
             interactivity: InteractivitySignals {
                 is_focusable,
@@ -626,6 +639,7 @@ pub fn compute_layout_frame(
                 scrollable_y: css.overflow_scroll_y,
             },
             frame_origin: None,
+            shadow_scope: 0,
             is_skipped_asset: node.is_skipped_asset,
         });
 
@@ -685,6 +699,7 @@ pub fn compute_layout_frame(
         pending_mutations: 0,
         active_animations: 0,
         last_mutation_ms,
+        document_id: None,
     }
 }
 

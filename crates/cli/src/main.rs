@@ -8,9 +8,9 @@ use backend_harness::{fixtures, HarnessBackend};
 use backend_trait::{EngineBackend, LeanLoaderPolicy};
 use clap::{Parser, Subcommand, ValueEnum};
 use daemon::{
-    bind_unix_socket, build_router, run_mcp_stdio, serve_http, serve_http_with_shutdown,
-    serve_unix_listener, spawn_idle_throttler, spawn_run_sweeper, DaemonState, McpServer,
-    TabManager,
+    bind_unix_socket, build_router, run_mcp_stdio_with_shutdown, serve_http_with_shutdown,
+    serve_unix_listener_with_shutdown, spawn_idle_throttler_with_shutdown,
+    spawn_run_sweeper_with_shutdown, DaemonState, McpServer, TabManager,
 };
 use diff_engine::{compute_semantic_diff, DiffConfig};
 use extractor::SemanticExtractor;
@@ -61,6 +61,23 @@ impl From<BackendChoice> for BackendMode {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum, Debug)]
+enum CliSetupVariant {
+    #[value(name = "chrome-headless-shell")]
+    ChromeHeadlessShell,
+    #[value(name = "chrome")]
+    Chrome,
+}
+
+impl From<CliSetupVariant> for SetupVariant {
+    fn from(value: CliSetupVariant) -> Self {
+        match value {
+            CliSetupVariant::ChromeHeadlessShell => SetupVariant::ChromeHeadlessShell,
+            CliSetupVariant::Chrome => SetupVariant::Chrome,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Detect local Chrome/Chromium/Brave or install the latest Stable Chrome-for-Testing for servers/CI.
@@ -72,8 +89,8 @@ enum Commands {
         #[arg(long)]
         check_only: bool,
         /// Chrome-for-Testing variant (`chrome-headless-shell` or `chrome`).
-        #[arg(long, default_value = "chrome-headless-shell")]
-        variant: String,
+        #[arg(long, value_enum, default_value_t = CliSetupVariant::ChromeHeadlessShell)]
+        variant: CliSetupVariant,
         /// Optional expected hex SHA-256 digest of the downloaded Chrome-for-Testing zip archive (falls back to SWE_SETUP_SHA256).
         #[arg(long)]
         sha256: Option<String>,
@@ -151,7 +168,7 @@ enum Commands {
 
         /// Publicly routable base URL for generated `/takeover/{token}` links (e.g. `http://127.0.0.1:7331`
         /// or `https://swe.example.com` when binding `--host 0.0.0.0`; falls back to `SWE_PUBLIC_BASE_URL`).
-        #[arg(long)]
+        #[arg(long, alias = "takeover-base-url")]
         public_base_url: Option<String>,
         /// Where `run` keeps saved tasks (defaults to `<data_dir>/flows`).
         #[arg(long)]
@@ -176,9 +193,15 @@ enum Commands {
         /// Launch Chrome with a visible desktop window.
         #[arg(long)]
         headed: bool,
-        /// External takeover server base URL (if omitted, starts a local loopback takeover HTTP/WS server automatically).
+        /// External takeover server base URL (if loopback, binds it locally; use `--takeover-bind` + `--takeover-public-url` behind a reverse proxy).
         #[arg(long)]
         takeover_base_url: Option<String>,
+        /// Explicit local `host:port` to bind for the embedded takeover HTTP/WS server (defaults to `127.0.0.1:0`).
+        #[arg(long)]
+        takeover_bind: Option<String>,
+        /// Publicly advertised URL for `/takeover/{token}` links while still binding the local embedded takeover server (falls back to `SWE_PUBLIC_BASE_URL`).
+        #[arg(long)]
+        takeover_public_url: Option<String>,
         /// Which tools to offer.
         #[arg(long, value_enum, default_value_t = ToolChoice::Default)]
         tools: ToolChoice,
@@ -208,7 +231,7 @@ enum Commands {
 fn default_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             return PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
@@ -217,12 +240,10 @@ fn default_data_dir() -> PathBuf {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("semantic-web-engine");
-            }
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("semantic-web-engine");
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             return PathBuf::from(home)
                 .join(".local")
                 .join("state")
@@ -231,10 +252,8 @@ fn default_data_dir() -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            if !local.is_empty() {
-                return PathBuf::from(local).join("semantic-web-engine");
-            }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("semantic-web-engine");
         }
     }
     PathBuf::from(".swe-data")
@@ -245,15 +264,25 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
         return path;
     };
     if s == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             return PathBuf::from(home);
         }
     } else if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             return PathBuf::from(home).join(rest);
         }
     }
     path
+}
+
+fn expand_target_path(target: String) -> String {
+    if target.contains("://") {
+        return target;
+    }
+    expand_tilde(PathBuf::from(&target))
+        .to_str()
+        .map(String::from)
+        .unwrap_or(target)
 }
 
 fn resolve_data_dir(arg: Option<PathBuf>) -> PathBuf {
@@ -287,7 +316,10 @@ fn load_policy(tabs: &Mutex<TabManager>, file: Option<PathBuf>) {
     };
     let read = std::fs::read_to_string(&file).map_err(|e| e.to_string());
     match read.and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string())) {
-        Ok(policy) => tabs.lock().unwrap().set_policy(policy),
+        Ok(policy) => tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_policy(policy),
         Err(e) => {
             eprintln!("cannot use policy file {}: {e}", file.display());
             std::process::exit(2);
@@ -357,7 +389,7 @@ async fn main() {
                 }
                 None => None,
             };
-            if check_only || !force {
+            if check_only || (!force && expected_sha256.is_none()) {
                 if let Some(detected) = discover_browser(None, data_dir.as_deref()) {
                     println!(
                         "Detected Chromium browser ({:?}): {}",
@@ -385,16 +417,7 @@ async fn main() {
                 std::process::exit(1);
             }
 
-            let parsed_variant = match variant.as_str() {
-                "chrome-headless-shell" => SetupVariant::ChromeHeadlessShell,
-                "chrome" => SetupVariant::Chrome,
-                other => {
-                    eprintln!(
-                        "error: unknown variant `{other}` (expected `chrome-headless-shell` or `chrome`)"
-                    );
-                    std::process::exit(2);
-                }
-            };
+            let parsed_variant: SetupVariant = variant.into();
             let browsers_dir = default_browsers_dir(data_dir.as_deref());
             eprintln!(
                 "Installing latest Stable Chrome-for-Testing ({}) into {}...",
@@ -448,6 +471,7 @@ async fn main() {
             data_dir,
             full,
         } => {
+            let target = expand_target_path(target);
             let data_dir = resolve_data_dir(data_dir);
             let chrome_path = chrome_path.map(expand_tilde);
             let mut lean_policy = LeanLoaderPolicy::default();
@@ -570,6 +594,8 @@ async fn main() {
             );
         }
         Commands::Diff { before, after } => {
+            let before = expand_target_path(before);
+            let after = expand_target_path(after);
             let mut backend = HarnessBackend::default();
             let mut extractor = SemanticExtractor::default();
             let encoder = CompactGridEncoder::default();
@@ -711,12 +737,19 @@ async fn main() {
                 }
             };
             let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+            let is_wildcard_bind = matches!(bind_host.as_str(), "0.0.0.0" | "::");
             let listen_url = if bind_host.contains(':') {
                 format!("http://[{bind_host}]:{bound_port}")
             } else {
                 format!("http://{bind_host}:{bound_port}")
             };
-            let base_url = resolved_public_base.unwrap_or_else(|| listen_url.clone());
+            let base_url = resolved_public_base.unwrap_or_else(|| {
+                if is_wildcard_bind {
+                    format!("http://127.0.0.1:{bound_port}")
+                } else {
+                    listen_url.clone()
+                }
+            });
 
             let data_dir = resolve_data_dir(data_dir);
             let flows_dir = resolve_flows_dir(flows_dir, &data_dir);
@@ -733,16 +766,28 @@ async fn main() {
             tabs.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .set_flows_dir(flows_dir);
-            let sweeper_handle = spawn_run_sweeper(Arc::clone(&tabs));
-            let state = DaemonState::new(Arc::clone(&tabs), &base_url)
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let sweeper_handle =
+                spawn_run_sweeper_with_shutdown(Arc::clone(&tabs), shutdown_rx.clone());
+            let mut state = DaemonState::new(Arc::clone(&tabs), &base_url)
                 .with_auth_token(resolved_token.clone())
-                .with_admin_token(resolved_admin_token);
+                .with_admin_token(resolved_admin_token)
+                .with_shutdown(shutdown_rx.clone());
+            if is_wildcard_bind {
+                // When listening on 0.0.0.0 / ::, permit requests addressed by the remote host IP/DNS.
+                state = state.with_allowed_hosts(None);
+            }
             let app = build_router(state);
 
             let throttler_handle = if idle_throttle_secs > 0 {
                 let threshold = std::time::Duration::from_secs(idle_throttle_secs);
                 let sweep = std::time::Duration::from_secs(idle_throttle_secs.clamp(1, 5));
-                Some(spawn_idle_throttler(Arc::clone(&tabs), threshold, sweep))
+                Some(spawn_idle_throttler_with_shutdown(
+                    Arc::clone(&tabs),
+                    threshold,
+                    sweep,
+                    shutdown_rx.clone(),
+                ))
             } else {
                 None
             };
@@ -760,9 +805,16 @@ async fn main() {
                 bound_unix_socket = Some(sock.clone());
                 let tabs_unix = Arc::clone(&tabs);
                 let unix_token = resolved_token.clone();
+                let unix_shutdown = shutdown_rx.clone();
                 let sock_display = sock.display().to_string();
                 unix_handle = Some(tokio::spawn(async move {
-                    if let Err(e) = serve_unix_listener(unix_listener, tabs_unix, unix_token).await
+                    if let Err(e) = serve_unix_listener_with_shutdown(
+                        unix_listener,
+                        tabs_unix,
+                        unix_token,
+                        unix_shutdown,
+                    )
+                    .await
                     {
                         eprintln!("unix socket error: {e}");
                     }
@@ -773,14 +825,23 @@ async fn main() {
             eprintln!(
                 "Semantic Web Engine daemon listening on {listen_url} (public_base_url={base_url}, backend={backend:?}, max_tabs={max_tabs}, auth={auth_label}, idle_throttle_secs={idle_throttle_secs})"
             );
-            let serve_res = serve_http_with_shutdown(listener, app, shutdown_signal()).await;
-            sweeper_handle.abort();
-            if let Some(h) = throttler_handle {
-                h.abort();
-            }
-            if let Some(h) = unix_handle {
-                h.abort();
-            }
+            let tx_for_sig = shutdown_tx.clone();
+            let serve_res = serve_http_with_shutdown(listener, app, async move {
+                shutdown_signal().await;
+                let _ = tx_for_sig.send(true);
+            })
+            .await;
+            let _ = shutdown_tx.send(true);
+            let drain = async {
+                let _ = sweeper_handle.await;
+                if let Some(h) = throttler_handle {
+                    let _ = h.await;
+                }
+                if let Some(h) = unix_handle {
+                    let _ = h.await;
+                }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
             if let Some(sock) = bound_unix_socket {
                 let _ = std::fs::remove_file(sock);
             }
@@ -799,6 +860,8 @@ async fn main() {
             chrome_path,
             headed,
             takeover_base_url,
+            takeover_bind,
+            takeover_public_url,
             tools,
             policy,
             flows_dir,
@@ -815,88 +878,158 @@ async fn main() {
                 chromium_cfg,
             )));
             load_policy(&tabs, policy);
-            tabs.lock().unwrap().set_flows_dir(flows_dir);
-            spawn_run_sweeper(Arc::clone(&tabs));
+            tabs.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_flows_dir(flows_dir);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let sweeper_handle =
+                spawn_run_sweeper_with_shutdown(Arc::clone(&tabs), shutdown_rx.clone());
 
-            // Start a local loopback HTTP/WS takeover server so `takeover_start` always serves
-            // live interactive browser URLs backed by this MCP process's in-process `TabManager`.
-            let effective_takeover_url = match takeover_base_url {
-                Some(raw) => {
-                    let trimmed = raw.trim().trim_end_matches('/').to_string();
-                    let parsed = match url::Url::parse(&trimmed) {
-                        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
-                        _ => {
-                            eprintln!("error: --takeover-base-url must be a valid http:// or https:// URL");
-                            std::process::exit(2);
-                        }
-                    };
-                    if let Some(h) = parsed.host_str() {
-                        if is_loopback_host(h) {
-                            let bind_h = h.trim_start_matches('[').trim_end_matches(']');
-                            let bind_p = parsed.port_or_known_default().unwrap_or(0);
-                            if let Ok(listener) =
-                                tokio::net::TcpListener::bind((bind_h, bind_p)).await
-                            {
-                                let actual_port =
-                                    listener.local_addr().map(|a| a.port()).unwrap_or(bind_p);
-                                let base = if bind_p == 0 {
-                                    format!("{}://{}:{actual_port}", parsed.scheme(), h)
-                                } else {
-                                    trimmed.clone()
-                                };
-                                let internal_token =
-                                    format!("mcp_{}", uuid::Uuid::new_v4().simple());
-                                let state = DaemonState::new(Arc::clone(&tabs), &base)
-                                    .with_auth_token(Some(internal_token));
-                                let app = build_router(state);
-                                tokio::spawn(async move {
-                                    let _ = serve_http(listener, app).await;
-                                });
-                                base
-                            } else {
-                                eprintln!(
-                                    "warning: --takeover-base-url `{trimmed}` could not be bound locally; ensure traffic is forwarded to this MCP process"
-                                );
-                                trimmed
-                            }
-                        } else {
-                            trimmed
-                        }
-                    } else {
-                        trimmed
+            let explicit_public = takeover_public_url
+                .or_else(|| std::env::var("SWE_PUBLIC_BASE_URL").ok())
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref pub_url) = explicit_public {
+                if !pub_url.starts_with("http://") && !pub_url.starts_with("https://") {
+                    eprintln!("error: --takeover-public-url / SWE_PUBLIC_BASE_URL must start with http:// or https://");
+                    std::process::exit(2);
+                }
+            }
+            let legacy_base = takeover_base_url
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref legacy) = legacy_base {
+                match url::Url::parse(legacy) {
+                    Ok(u) if matches!(u.scheme(), "http" | "https") => {}
+                    _ => {
+                        eprintln!(
+                            "error: --takeover-base-url must be a valid http:// or https:// URL"
+                        );
+                        std::process::exit(2);
                     }
                 }
-                None => match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            }
+
+            // Decide local bind target for the embedded takeover HTTP/WS server.
+            let bind_target: Option<String> = if let Some(b) = takeover_bind {
+                Some(b)
+            } else if explicit_public.is_some() {
+                Some("127.0.0.1:0".to_string())
+            } else if let Some(ref legacy) = legacy_base {
+                let parsed = url::Url::parse(legacy).ok();
+                if let Some(h) = parsed.as_ref().and_then(|u| u.host_str()) {
+                    if is_loopback_host(h) {
+                        let bind_h = h.trim_start_matches('[').trim_end_matches(']');
+                        let bind_p = parsed
+                            .as_ref()
+                            .and_then(|u| u.port_or_known_default())
+                            .unwrap_or(0);
+                        Some(if bind_h.contains(':') {
+                            format!("[{bind_h}]:{bind_p}")
+                        } else {
+                            format!("{bind_h}:{bind_p}")
+                        })
+                    } else {
+                        // Legacy non-loopback `--takeover-base-url`: bind local loopback anyway so
+                        // a reverse proxy or port forward can reach the embedded takeover server.
+                        Some("127.0.0.1:0".to_string())
+                    }
+                } else {
+                    Some("127.0.0.1:0".to_string())
+                }
+            } else {
+                Some("127.0.0.1:0".to_string())
+            };
+
+            let mut takeover_srv_handle = None;
+            let effective_takeover_url = match bind_target {
+                Some(ref addr_spec) => match tokio::net::TcpListener::bind(addr_spec).await {
                     Ok(listener) => {
-                        let addr = match listener.local_addr() {
+                        let local_addr = match listener.local_addr() {
                             Ok(a) => a,
                             Err(e) => {
                                 eprintln!("mcp takeover listener addr error: {e}");
                                 std::process::exit(1);
                             }
                         };
-                        let base = format!("http://{addr}");
+                        let local_url = format!("http://{local_addr}");
+                        let advertised = if let Some(pub_url) = explicit_public {
+                            pub_url
+                        } else if let Some(legacy) = legacy_base {
+                            if let Ok(u) = url::Url::parse(&legacy) {
+                                if u.port() == Some(0) {
+                                    format!(
+                                        "{}://{}:{}",
+                                        u.scheme(),
+                                        u.host_str().unwrap_or("127.0.0.1"),
+                                        local_addr.port()
+                                    )
+                                } else {
+                                    legacy
+                                }
+                            } else {
+                                legacy
+                            }
+                        } else {
+                            local_url.clone()
+                        };
                         // Protect non-takeover daemon routes with a random ephemeral UUID bearer token
                         // so only `/takeover/{token}` capability links and `/health` are reachable.
                         let internal_token = format!("mcp_{}", uuid::Uuid::new_v4().simple());
-                        let state = DaemonState::new(Arc::clone(&tabs), &base)
-                            .with_auth_token(Some(internal_token));
+                        let state = DaemonState::new(Arc::clone(&tabs), &advertised)
+                            .with_auth_token(Some(internal_token))
+                            .with_shutdown(shutdown_rx.clone());
                         let app = build_router(state);
-                        tokio::spawn(async move {
-                            let _ = serve_http(listener, app).await;
-                        });
-                        base
+                        let mut srv_shutdown = shutdown_rx.clone();
+                        takeover_srv_handle = Some(tokio::spawn(async move {
+                            let _ = serve_http_with_shutdown(listener, app, async move {
+                                while !*srv_shutdown.borrow() {
+                                    if srv_shutdown.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await;
+                        }));
+                        if advertised != local_url {
+                            eprintln!(
+                                "Embedded takeover server listening on {local_url} (advertised as {advertised})"
+                            );
+                        }
+                        advertised
                     }
                     Err(e) => {
-                        eprintln!("warning: could not bind local takeover server: {e}");
-                        "http://127.0.0.1:7331".to_string()
+                        let fallback = explicit_public
+                            .or(legacy_base)
+                            .unwrap_or_else(|| "http://127.0.0.1:7331".to_string());
+                        eprintln!(
+                            "warning: could not bind local takeover server on `{addr_spec}`: {e}; using {fallback}"
+                        );
+                        fallback
                     }
                 },
+                None => explicit_public
+                    .or(legacy_base)
+                    .unwrap_or_else(|| "http://127.0.0.1:7331".to_string()),
             };
 
+            let tx_sig = shutdown_tx.clone();
+            let sig_handle = tokio::spawn(async move {
+                shutdown_signal().await;
+                let _ = tx_sig.send(true);
+            });
             let mcp = McpServer::new(Arc::clone(&tabs), effective_takeover_url)
                 .with_all_tools(tools == ToolChoice::All);
-            let res = run_mcp_stdio(mcp).await;
+            let res = run_mcp_stdio_with_shutdown(mcp, shutdown_rx.clone()).await;
+            let _ = shutdown_tx.send(true);
+            sig_handle.abort();
+            let drain = async {
+                let _ = sweeper_handle.await;
+                if let Some(h) = takeover_srv_handle {
+                    let _ = h.await;
+                }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
             let _ = tokio::task::spawn_blocking(move || drop(tabs)).await;
             if let Err(e) = res {
                 eprintln!("mcp stdio error: {e}");
@@ -908,6 +1041,8 @@ async fn main() {
             markdown_out,
             json_out,
         } => {
+            let markdown_out = markdown_out.map(expand_tilde);
+            let json_out = json_out.map(expand_tilde);
             let report = bench::run_benchmarks(iterations);
             let md = bench::format_markdown_report(&report);
             println!("{md}");

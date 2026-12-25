@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "semantic-web-engine"
+version = "0.1.0"
+description = "Zero-dependency Python client for the Semantic Web Engine daemon (shorthand + SWE1 binary IR)"
+readme = "../../README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["browser", "llm", "mcp", "cdp", "semantic-web-engine"]
+
+[project.optional-dependencies]
+binary = ["msgpack>=1.0"]
+
+[project.urls]
+Homepage = "https://github.com/cvnfinn/semantic-web-engine"
+Repository = "https://github.com/cvnfinn/semantic-web-engine"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["semantic_web_engine*"]

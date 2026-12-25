@@ -84,6 +84,53 @@ impl TakeoverBridge for ChromiumTakeoverBridge {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn acquire_screencast_viewer(&self) {
+        let prev = self
+            .event_state
+            .screencast_viewers
+            .fetch_add(1, Ordering::SeqCst);
+        if prev == 0 && self.event_state.takeover_active.load(Ordering::SeqCst) {
+            let (vw, vh) = self.viewport_size();
+            let _ = self.cdp.send_fire_and_forget(
+                Some(&self.session_id),
+                "Page.startScreencast",
+                json!({
+                    "format": "jpeg",
+                    "quality": 75,
+                    "maxWidth": vw,
+                    "maxHeight": vh,
+                    "everyNthFrame": 1
+                }),
+            );
+            self.prime_initial_frame();
+        }
+    }
+
+    fn release_screencast_viewer(&self) {
+        let mut cur = self.event_state.screencast_viewers.load(Ordering::SeqCst);
+        let prev = loop {
+            if cur == 0 {
+                break 0;
+            }
+            match self.event_state.screencast_viewers.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(old) => break old,
+                Err(next) => cur = next,
+            }
+        };
+        if prev == 1 {
+            let _ = self.cdp.send_fire_and_forget(
+                Some(&self.session_id),
+                "Page.stopScreencast",
+                json!({}),
+            );
+        }
+    }
+
     fn send_input(&self, event: TakeoverInputEvent) -> Result<(), BackendError> {
         if !self.event_state.takeover_active.load(Ordering::SeqCst) {
             return Err(BackendError::Unavailable(

@@ -469,6 +469,8 @@ pub struct SemanticNode {
 pub struct OcclusionNotice {
     pub region: String,
     pub occluded_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_stable_key: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -601,12 +603,20 @@ pub struct BatchSummary {
 pub enum NodeFieldDelta {
     Value { new: Option<String> },
     Label { new: String },
+    Role { new: SemanticRole },
+    Href { new: Option<String> },
+    Placeholder { new: Option<String> },
+    Clues { new: Vec<String> },
     Checked { new: Option<bool> },
     Disabled { new: bool },
     Readonly { new: bool },
+    Focused { new: bool },
+    Required { new: bool },
+    SkippedAsset { new: bool },
     Expanded { new: Option<bool> },
     Selected { new: bool },
     Options { new: Vec<String> },
+    Reparented { new_parent_path: Option<String> },
     Moved { new_rect_px: Rect },
 }
 

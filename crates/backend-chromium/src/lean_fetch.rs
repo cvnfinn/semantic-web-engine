@@ -1,13 +1,15 @@
 use backend_trait::{LeanLoaderPolicy, LeanNetworkStats, ResourceDecision, ResourceKind, UrlGuard};
 use semantic_ir::LoadingMode;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct LeanFetchState {
     pub policy: LeanLoaderPolicy,
     pub page_mode: LoadingMode,
     pub peek_allowlist: HashSet<String>,
+    /// Tracks redirect targets for allowlisted peek URLs (`original_url -> redirected_url`).
+    pub peek_redirect_map: HashMap<String, String>,
     pub deferred_image_urls: HashSet<String>,
     pub stats: LeanNetworkStats,
     pub url_guard: Option<UrlGuard>,
@@ -35,6 +37,7 @@ impl LeanFetchState {
             policy,
             page_mode,
             peek_allowlist: HashSet::new(),
+            peek_redirect_map: HashMap::new(),
             deferred_image_urls: HashSet::new(),
             stats: LeanNetworkStats::default(),
             url_guard: None,
@@ -46,6 +49,7 @@ impl LeanFetchState {
         self.stats = LeanNetworkStats::default();
         self.deferred_image_urls.clear();
         self.peek_allowlist.clear();
+        self.peek_redirect_map.clear();
         self.last_blocked_document = None;
         self.page_mode = if takeover_active {
             LoadingMode::Full
@@ -56,7 +60,7 @@ impl LeanFetchState {
 
     /// Evaluates a CDP `Fetch.requestPaused` event and returns `true` if the request should
     /// continue, or `false` if it should be aborted with `BlockedByClient`.
-    pub fn should_continue(&mut self, resource_type: &str, url: &str) -> bool {
+    pub fn should_continue(&mut self, resource_type: &str, url: &str, is_main_frame: bool) -> bool {
         // Always enforce network-layer URL guard on Document navigations/redirects, even in Full/takeover mode.
         if resource_type == "Document"
             && !url.starts_with("data:")
@@ -65,7 +69,11 @@ impl LeanFetchState {
         {
             if let Some(ref guard) = self.url_guard {
                 if let Err(reason) = guard(url) {
-                    self.last_blocked_document = Some((url.to_string(), reason));
+                    // Only surface main-frame document denials as navigation failures so a blocked
+                    // third-party <iframe> does not abort an allowed top-level page load.
+                    if is_main_frame {
+                        self.last_blocked_document = Some((url.to_string(), reason));
+                    }
                     return false;
                 }
             }

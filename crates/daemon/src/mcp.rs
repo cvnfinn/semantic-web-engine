@@ -1,4 +1,4 @@
-use crate::tab_manager::TabManager;
+use crate::tab_manager::{parse_run_request, TabManager};
 use action_policy::{ActionOp, BatchHalt};
 use base64::Engine;
 use semantic_ir::{
@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 
 const MAX_MCP_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MCP_BATCH_OPS: usize = 128;
+const MAX_MCP_IN_FLIGHT: usize = 16;
 
 /// Model Context Protocol (MCP) JSON-RPC 2.0 server backed directly by `TabManager`.
 #[derive(Clone)]
@@ -555,7 +556,7 @@ impl McpServer {
     }
 
     fn tool_run(&self, args: Value) -> Result<Value, String> {
-        let req = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        let req = parse_run_request(args)?;
         let reply = TabManager::run_concurrent(&self.tabs, req).map_err(|e| e.to_string())?;
         Ok(json!({ "content": [{ "type": "text", "text": reply.to_string() }] }))
     }
@@ -616,15 +617,40 @@ async fn read_bounded_mcp_line<R: AsyncBufRead + Unpin>(
     Ok(Some(false))
 }
 
-/// Runs the MCP server over newline-delimited stdin/stdout (standard MCP stdio transport).
-pub async fn run_mcp_stdio(server: McpServer) -> std::io::Result<()> {
-    run_mcp_io(server, tokio::io::stdin(), tokio::io::stdout()).await
+fn never_shutdown() -> tokio::sync::watch::Receiver<bool> {
+    static TX: std::sync::OnceLock<tokio::sync::watch::Sender<bool>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::watch::channel(false).0)
+        .subscribe()
 }
 
-pub(crate) async fn run_mcp_io<R, W>(
+/// Runs the MCP server over newline-delimited stdin/stdout (standard MCP stdio transport).
+pub async fn run_mcp_stdio(server: McpServer) -> std::io::Result<()> {
+    run_mcp_stdio_with_shutdown(server, never_shutdown()).await
+}
+
+/// Runs the MCP server over stdio until EOF or `shutdown_rx` signals `true`, dispatching
+/// concurrent JSON-RPC requests with bounded concurrency so slow tabs never block sibling calls.
+pub async fn run_mcp_stdio_with_shutdown(
+    server: McpServer,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    run_mcp_io_with_shutdown(server, tokio::io::stdin(), tokio::io::stdout(), shutdown_rx).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_mcp_io<R, W>(server: McpServer, input: R, output: W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    run_mcp_io_with_shutdown(server, input, output, never_shutdown()).await
+}
+
+pub(crate) async fn run_mcp_io_with_shutdown<R, W>(
     server: McpServer,
     input: R,
     mut output: W,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -632,59 +658,100 @@ where
 {
     let mut reader = BufReader::new(input);
     let mut buf = Vec::new();
+    let in_flight_sem = Arc::new(tokio::sync::Semaphore::new(MAX_MCP_IN_FLIGHT));
+    let (reply_tx, mut reply_rx) =
+        tokio::sync::mpsc::channel::<Option<String>>(MAX_MCP_IN_FLIGHT * 2);
+    let mut pending: usize = 0;
+    let mut eof = false;
+    let mut shutting_down = *shutdown_rx.borrow();
 
-    while let Some(oversized) =
-        read_bounded_mcp_line(&mut reader, &mut buf, MAX_MCP_LINE_BYTES).await?
-    {
-        if oversized {
-            if let Ok(reply) = serde_json::to_string(&err_resp(
-                Value::Null,
-                -32700,
-                format!("Parse error: request line exceeds {MAX_MCP_LINE_BYTES} byte limit"),
-            )) {
-                output.write_all(reply.as_bytes()).await?;
-                output.write_all(b"\n").await?;
-                output.flush().await?;
-            }
-            continue;
+    loop {
+        if (eof || shutting_down) && pending == 0 {
+            break;
         }
-        let Ok(line) = std::str::from_utf8(&buf) else {
-            if let Ok(reply) = serde_json::to_string(&err_resp(
-                Value::Null,
-                -32700,
-                "Parse error: invalid UTF-8 input".into(),
-            )) {
-                output.write_all(reply.as_bytes()).await?;
-                output.write_all(b"\n").await?;
-                output.flush().await?;
+        tokio::select! {
+            biased;
+            maybe_reply = reply_rx.recv(), if pending > 0 => {
+                match maybe_reply {
+                    Some(Some(reply)) => {
+                        pending = pending.saturating_sub(1);
+                        output.write_all(reply.as_bytes()).await?;
+                        output.write_all(b"\n").await?;
+                        output.flush().await?;
+                    }
+                    Some(None) => {
+                        pending = pending.saturating_sub(1);
+                    }
+                    None => {
+                        pending = 0;
+                    }
+                }
             }
-            continue;
-        };
-        let trimmed = line.trim().to_string();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let srv = server.clone();
-        let trimmed_for_err = trimmed.clone();
-        let reply_opt = match tokio::task::spawn_blocking(move || srv.handle_line(&trimmed)).await {
-            Ok(opt) => opt,
-            Err(join_err) => {
-                let id = serde_json::from_str::<Value>(&trimmed_for_err)
-                    .ok()
-                    .and_then(|v| v.get("id").cloned())
-                    .unwrap_or(Value::Null);
-                serde_json::to_string(&err_resp(
-                    id,
-                    -32603,
-                    format!("Internal error: worker task failed: {join_err}"),
-                ))
-                .ok()
+            changed = shutdown_rx.changed(), if !shutting_down => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    shutting_down = true;
+                }
             }
-        };
-        if let Some(reply) = reply_opt {
-            output.write_all(reply.as_bytes()).await?;
-            output.write_all(b"\n").await?;
-            output.flush().await?;
+            line_res = read_bounded_mcp_line(&mut reader, &mut buf, MAX_MCP_LINE_BYTES), if !eof && !shutting_down && pending < MAX_MCP_IN_FLIGHT => {
+                let Some(oversized) = line_res? else {
+                    eof = true;
+                    continue;
+                };
+                if oversized {
+                    if let Ok(reply) = serde_json::to_string(&err_resp(
+                        Value::Null,
+                        -32700,
+                        format!("Parse error: request line exceeds {MAX_MCP_LINE_BYTES} byte limit"),
+                    )) {
+                        output.write_all(reply.as_bytes()).await?;
+                        output.write_all(b"\n").await?;
+                        output.flush().await?;
+                    }
+                    continue;
+                }
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    if let Ok(reply) = serde_json::to_string(&err_resp(
+                        Value::Null,
+                        -32700,
+                        "Parse error: invalid UTF-8 input".into(),
+                    )) {
+                        output.write_all(reply.as_bytes()).await?;
+                        output.write_all(b"\n").await?;
+                        output.flush().await?;
+                    }
+                    continue;
+                };
+                let trimmed = line.trim().to_string();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&in_flight_sem).acquire_owned().await else {
+                    break;
+                };
+                let srv = server.clone();
+                let tx = reply_tx.clone();
+                pending += 1;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let trimmed_for_err = trimmed.clone();
+                    let reply_opt = match tokio::task::spawn_blocking(move || srv.handle_line(&trimmed)).await {
+                        Ok(opt) => opt,
+                        Err(join_err) => {
+                            let id = serde_json::from_str::<Value>(&trimmed_for_err)
+                                .ok()
+                                .and_then(|v| v.get("id").cloned())
+                                .unwrap_or(Value::Null);
+                            serde_json::to_string(&err_resp(
+                                id,
+                                -32603,
+                                format!("Internal error: worker task failed: {join_err}"),
+                            ))
+                            .ok()
+                        }
+                    };
+                    let _ = tx.send(reply_opt).await;
+                });
+            }
         }
     }
     Ok(())
@@ -715,6 +782,30 @@ fn err_resp(id: Value, code: i32, message: String) -> JsonRpcResponse {
 }
 
 fn tool_definitions() -> Value {
+    let target_properties = json!({
+        "role": { "type": "string", "enum": ["button", "link", "input", "select", "tab", "menu_item", "switch"], "description": "input is also a checkbox, radio button or text area. select is also a combobox. An option of a list that the page draws itself is a menu_item" },
+        "label": { "type": "string", "description": "The whole label. Case and spaces do not matter" },
+        "row": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Column header to whole cell text, e.g. {\"Invoice\": \"INV-10\"}. Case matters in the cell text. An empty cell is \"\". A column without a header is \"1\", \"2\", ... For a control outside of table rows: {}" },
+        "under": { "type": "string", "description": "Text of the last heading before the control, or of the next one if the control comes before the title of its own card, or \"\" if there is none" }
+    });
+    let target_patch_schema = json!({
+        "type": "object",
+        "description": "Only the fields that change: role, label, row, under (pass null for row or under to clear it)",
+        "additionalProperties": false,
+        "properties": {
+            "role": { "type": "string", "enum": ["button", "link", "input", "select", "tab", "menu_item", "switch"] },
+            "label": { "type": "string" },
+            "row": { "type": ["object", "null"], "additionalProperties": { "type": "string" } },
+            "under": { "type": ["string", "null"] }
+        }
+    });
+    let dismiss_schema = json!({
+        "type": "object",
+        "description": "A control, like {\"role\": \"button\", \"label\": \"Close\"}, to click first if it is there, now and in later runs",
+        "required": ["role", "label"],
+        "additionalProperties": false,
+        "properties": target_properties
+    });
     let op = json!({
         "type": "object",
         "required": ["op"],
@@ -727,12 +818,7 @@ fn tool_definitions() -> Value {
                 "description": "Names the control instead of `id`. Searches the whole page, also what is out of view, scrolls to it, and stops without acting unless exactly one control fits. Rows that a long list has not drawn yet are not searched or counted, so scroll or filter it first. Prefer this for a control in a table row.",
                 "required": ["role", "label"],
                 "additionalProperties": false,
-                "properties": {
-                    "role": { "type": "string", "enum": ["button", "link", "input", "select", "tab", "menu_item", "switch"], "description": "input is also a checkbox, radio button or text area. select is also a combobox. An option of a list that the page draws itself is a menu_item" },
-                    "label": { "type": "string", "description": "The whole label. Case and spaces do not matter" },
-                    "row": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Column header to whole cell text, e.g. {\"Invoice\": \"INV-10\"}. Case matters in the cell text. An empty cell is \"\". A column without a header is \"1\", \"2\", ... For a control outside of table rows: {}" },
-                    "under": { "type": "string", "description": "Text of the last heading before the control, or of the next one if the control comes before the title of its own card, or \"\" if there is none" }
-                }
+                "properties": target_properties
             },
             "value": { "type": "string", "description": "fill: the text. select: the whole text of the option, or its value" },
             "checked": { "type": "boolean", "description": "check: the wanted state" },
@@ -909,12 +995,12 @@ fn tool_definitions() -> Value {
                         "type": "object",
                         "description": "What changes in the step it stopped at",
                         "properties": {
-                            "target": { "type": "object", "description": "Only the fields that change: role, label, row, under" },
+                            "target": target_patch_schema,
                             "expect": { "type": "string", "description": "A whole text that the page shows once the step has worked" },
                             "wait_s": { "type": "number", "description": "How long to wait for the control and for the result" }
                         }
                     },
-                    "dismiss": { "type": "object", "description": "A control, like {\"role\": \"button\", \"label\": \"Close\"}, to click first if it is there, now and in later runs" },
+                    "dismiss": dismiss_schema,
                     "approval_token": { "type": "string", "description": "From the stop reply, once a person has approved the step" }
                 }
             }

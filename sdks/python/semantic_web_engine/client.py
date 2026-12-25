@@ -126,6 +126,7 @@ class SweClient:
         body: Optional[Dict[str, Any]] = None,
         expect_bytes: bool = False,
         send_auth: bool = True,
+        timeout_s: Optional[float] = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -135,8 +136,9 @@ class SweClient:
         if send_auth and self.auth_token:
             headers["Authorization"] = f"Bearer {self.auth_token}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        effective_timeout = self.timeout_s if timeout_s is None else timeout_s
         try:
-            with self._opener.open(req, timeout=self.timeout_s) as resp:
+            with self._opener.open(req, timeout=effective_timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
             # The daemon says in the body what was wrong with the request.
@@ -154,8 +156,8 @@ class SweClient:
             return None
         return json.loads(raw.decode("utf-8"))
 
-    def health(self) -> Dict[str, Any]:
-        return self._req("GET", "/health", send_auth=False)
+    def health(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        return self._req("GET", "/health", send_auth=False, timeout_s=timeout_s)
 
     def open_tab(
         self,
@@ -164,6 +166,7 @@ class SweClient:
         profile: Optional[str] = None,
         loading_mode: Optional[str] = None,
         alerts_subscribed: bool = False,
+        timeout_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"alerts_subscribed": alerts_subscribed}
         if url is not None:
@@ -174,33 +177,79 @@ class SweClient:
             payload["profile"] = profile
         if loading_mode is not None:
             payload["loading_mode"] = loading_mode
-        return self._req("POST", "/tabs", payload)
+        return self._req("POST", "/tabs", payload, timeout_s=timeout_s)
 
-    def list_tabs(self) -> List[Dict[str, Any]]:
-        return self._req("GET", "/tabs")
+    def list_tabs(self, timeout_s: Optional[float] = None) -> List[Dict[str, Any]]:
+        return self._req("GET", "/tabs", timeout_s=timeout_s)
 
-    def close_tab(self, tab_id: str) -> None:
-        self._req("DELETE", f"/tabs/{_validate_segment('tab_id', tab_id)}")
+    def close_tab(self, tab_id: str, timeout_s: Optional[float] = None) -> None:
+        self._req(
+            "DELETE",
+            f"/tabs/{_validate_segment('tab_id', tab_id)}",
+            timeout_s=timeout_s,
+        )
 
-    def hibernate_tab(self, tab_id: str) -> Dict[str, Any]:
-        return self._req("POST", f"/tabs/{_validate_segment('tab_id', tab_id)}/hibernate", {})
+    def hibernate_tab(self, tab_id: str, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        return self._req(
+            "POST",
+            f"/tabs/{_validate_segment('tab_id', tab_id)}/hibernate",
+            {},
+            timeout_s=timeout_s,
+        )
 
-    def snapshot(self, tab_id: str) -> Dict[str, Any]:
-        return self._req("GET", f"/tabs/{_validate_segment('tab_id', tab_id)}/snapshot")
+    def snapshot(self, tab_id: str, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        return self._req(
+            "GET",
+            f"/tabs/{_validate_segment('tab_id', tab_id)}/snapshot",
+            timeout_s=timeout_s,
+        )
 
-    def snapshot_binary(self, tab_id: str) -> SweBinaryFrame:
+    def snapshot_text(self, tab_id: str, timeout_s: Optional[float] = None) -> str:
+        raw = self._req(
+            "GET",
+            f"/tabs/{_validate_segment('tab_id', tab_id)}/snapshot?format=text",
+            expect_bytes=True,
+            timeout_s=timeout_s,
+        )
+        return raw.decode("utf-8")
+
+    def snapshot_binary(self, tab_id: str, timeout_s: Optional[float] = None) -> SweBinaryFrame:
         raw = self._req(
             "GET",
             f"/tabs/{_validate_segment('tab_id', tab_id)}/snapshot?format=binary",
             expect_bytes=True,
+            timeout_s=timeout_s,
         )
         return parse_swe1_header(raw)
 
-    def navigate(self, tab_id: str, url: str) -> Dict[str, Any]:
+    def ws_url(
+        self,
+        tab_id: str,
+        *,
+        binary: bool = False,
+        subscribe: Optional[bool] = None,
+    ) -> str:
+        """Build the WebSocket URL for `tab_id` (authenticate via `Authorization: Bearer` header)."""
+        tid = _validate_segment("tab_id", tab_id)
+        parsed = urllib.parse.urlsplit(self.base_url)
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        params: List[str] = []
+        if binary:
+            params.append("binary=true")
+        if subscribe is not None:
+            params.append(f"subscribe={'true' if subscribe else 'false'}")
+        query = "&".join(params)
+        base_path = parsed.path.rstrip("/")
+        return urllib.parse.urlunsplit((ws_scheme, parsed.netloc, f"{base_path}/ws/{tid}", query, ""))
+
+    def navigate(
+        self, tab_id: str, url: str, timeout_s: Optional[float] = None
+    ) -> Dict[str, Any]:
         return self._req(
             "POST",
             f"/tabs/{_validate_segment('tab_id', tab_id)}/navigate",
             {"url": url},
+            timeout_s=timeout_s,
         )
 
     def act(
@@ -208,25 +257,49 @@ class SweClient:
         tab_id: str,
         batch: List[Dict[str, Any]],
         approval_token: Optional[str] = None,
+        timeout_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"batch": batch}
         if approval_token is not None:
             body["approval_token"] = approval_token
-        return self._req("POST", f"/tabs/{_validate_segment('tab_id', tab_id)}/act", body)
+        return self._req(
+            "POST",
+            f"/tabs/{_validate_segment('tab_id', tab_id)}/act",
+            body,
+            timeout_s=timeout_s,
+        )
 
-    def run(self, **request: Any) -> Dict[str, Any]:
+    def run(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        timeout_s: Optional[float] = None,
+        **request: Any,
+    ) -> Dict[str, Any]:
         """Save a task done in a tab, do it again, or continue it where it stopped.
 
-        Takes the fields of the `run` tool: `save=`, `name=` or `run_id=`, and what goes with it.
-        Use `from_=` as a Python-safe alias for the JSON `from` field.
-        A run can take minutes, so give the client a `timeout_s` to match.
+        Accepts either a dict (`client.run({"save": ..., "from": 1})`) or keyword arguments
+        (`client.run(save=..., from_=1)`). Top-level `None` values are stripped automatically.
+        Pass `timeout_s=` to override the default client timeout for long-running tasks.
         """
-        payload = dict(request)
-        if "from_" in payload and "from" not in payload:
-            payload["from"] = payload.pop("from_")
-        return self._req("POST", "/run", payload)
+        merged: Dict[str, Any] = {}
+        if payload is not None:
+            if not isinstance(payload, dict):
+                raise TypeError("run() positional payload must be a dict")
+            merged.update(payload)
+        merged.update(request)
+        if "from_" in merged and "from" not in merged:
+            merged["from"] = merged.pop("from_")
+        cleaned = {k: v for k, v in merged.items() if v is not None}
+        return self._req("POST", "/run", cleaned, timeout_s=timeout_s)
 
-    def peek(self, tab_id: str, handle: int, max_dim: int = 192) -> bytes:
+    def peek(
+        self,
+        tab_id: str,
+        handle: int,
+        max_dim: int = 192,
+        timeout_s: Optional[float] = None,
+    ) -> bytes:
         tid = _validate_segment("tab_id", tab_id)
         h = _validate_u32("handle", handle)
         dim = _validate_u32("max_dim", max_dim)
@@ -234,6 +307,7 @@ class SweClient:
             "GET",
             f"/tabs/{tid}/peek/{h}?max_dim={dim}",
             expect_bytes=True,
+            timeout_s=timeout_s,
         )
 
     def start_takeover(self, tab_id: str) -> Dict[str, Any]:

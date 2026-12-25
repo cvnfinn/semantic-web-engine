@@ -53,18 +53,31 @@ impl DomDocument {
         loading_mode: LoadingMode,
         lean_policy: &LeanLoaderPolicy,
     ) -> Self {
+        Self::parse_html_with_key_base(url, html, loading_mode, lean_policy, 0)
+    }
+
+    pub fn parse_html_with_key_base(
+        url: &str,
+        html: &str,
+        loading_mode: LoadingMode,
+        lean_policy: &LeanLoaderPolicy,
+        doc_gen: u64,
+    ) -> Self {
         let rc_dom = parse_document(RcDom::default(), Default::default())
             .from_utf8()
             .read_from(&mut html.as_bytes())
             .expect("reading HTML from memory slice cannot fail");
 
+        // Pack doc_gen into upper bits (staying inside 0b00 << 62 DOM key namespace) so keys
+        // never collide across navigations.
+        let key_prefix = (doc_gen & 0x3FFF_FFFF) << 32;
         let mut doc = Self {
             url: url.to_string(),
             title: String::new(),
             nodes: Vec::new(),
             root: 0,
             stylesheet: Stylesheet::default(),
-            next_key: 1,
+            next_key: key_prefix | 1,
             network_stats: LeanNetworkStats {
                 requests_allowed: 1, // main document
                 ..Default::default()
@@ -301,27 +314,39 @@ impl DomDocument {
                 let mut opt_disabled = Vec::new();
                 let mut selected_val = None;
                 let kids = self.nodes[i].children.clone();
+                let mut option_nodes = Vec::new();
                 for &c in &kids {
                     if self.nodes[c].tag == "option" {
-                        let txt = self.collect_subtree_text(c);
-                        let attr_val = self.nodes[c].attrs.get("value").cloned();
-                        let is_disabled = self.nodes[c].attrs.contains_key("disabled");
-                        let label = if txt.is_empty() {
-                            attr_val.clone().unwrap_or_default()
-                        } else {
-                            txt
-                        };
-                        if self.nodes[c].attrs.contains_key("selected") {
-                            selected_val = Some(label.clone());
+                        option_nodes.push((c, false));
+                    } else if self.nodes[c].tag == "optgroup" {
+                        let group_disabled = self.nodes[c].attrs.contains_key("disabled");
+                        for &gc in &self.nodes[c].children {
+                            if self.nodes[gc].tag == "option" {
+                                option_nodes.push((gc, group_disabled));
+                            }
                         }
-                        if let Some(v) = attr_val.filter(|v| !v.is_empty()) {
-                            opt_values.push(v);
-                        } else {
-                            opt_values.push(label.clone());
-                        }
-                        opt_disabled.push(is_disabled);
-                        opts.push(label);
                     }
+                }
+                for (c, group_disabled) in option_nodes {
+                    let txt = self.collect_subtree_text(c);
+                    let attr_val = self.nodes[c].attrs.get("value").cloned();
+                    let is_disabled =
+                        group_disabled || self.nodes[c].attrs.contains_key("disabled");
+                    let label = if txt.is_empty() {
+                        attr_val.clone().unwrap_or_default()
+                    } else {
+                        txt
+                    };
+                    if self.nodes[c].attrs.contains_key("selected") {
+                        selected_val = Some(label.clone());
+                    }
+                    if let Some(v) = attr_val.filter(|v| !v.is_empty()) {
+                        opt_values.push(v);
+                    } else {
+                        opt_values.push(label.clone());
+                    }
+                    opt_disabled.push(is_disabled);
+                    opts.push(label);
                 }
                 if selected_val.is_none() {
                     selected_val = opts.first().cloned();
