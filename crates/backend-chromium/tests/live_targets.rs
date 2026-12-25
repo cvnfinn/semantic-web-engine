@@ -2250,6 +2250,47 @@ async fn options_of_a_list_box_can_be_clicked_and_its_button_says_what_is_chosen
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn virtualized_select_options_without_role_option_can_be_picked() {
+    // Mirrors rc-select / Ant Design v6 virtualized <Select>:
+    // - combobox input sets aria-expanded="true" + aria-controls="vlist"
+    // - popup has a 0x0 overflow:hidden SR role="listbox" id="vlist" alongside a visible sibling
+    //   list whose option rows are clickable <div>s carrying only aria-disabled (no role="option").
+    let page = concat!(
+        "<style>.dd{position:absolute;top:50px;left:10px;width:140px;overflow:hidden;background:#fff}",
+        ".sr{width:0;height:0;overflow:hidden}",
+        ".opt{height:32px;line-height:32px;cursor:pointer}",
+        ".hdr{height:24px;line-height:24px;color:#666}</style>",
+        "<input role=combobox aria-label=User aria-expanded=false aria-controls=vlist readonly ",
+        "onclick=\"this.setAttribute('aria-expanded','true');document.getElementById('dd').hidden=false\">",
+        "<div id=dd class=dd hidden><div>",
+        "<div id=vlist class=sr role=listbox>",
+        "<div role=option aria-label=Jack aria-selected=false>jack</div>",
+        "<div role=option aria-label=Lucy aria-selected=true>lucy</div>",
+        "</div>",
+        "<div><div class=hdr>Team</div>",
+        "<div class=opt aria-disabled=false onclick=\"document.getElementById('out').textContent='jack';document.getElementById('dd').hidden=true\"><div>Jack</div></div>",
+        "<div class=opt aria-disabled=false onclick=\"document.getElementById('out').textContent='lucy'\"><div>Lucy</div></div>",
+        "<div class=opt aria-disabled=true onclick=\"document.getElementById('out').textContent='bad'\"><div>Disabled</div></div>",
+        "</div></div></div>"
+    );
+    check(&[
+        (
+            "pick virtualized Jack option",
+            page,
+            r#"[{"op":"click","target":{"role":"select","label":"User"}},{"op":"click","target":{"role":"menu_item","label":"Jack"}}]"#,
+            "jack",
+        ),
+        (
+            "refuse disabled virtualized option",
+            page,
+            r#"[{"op":"click","target":{"role":"select","label":"User"}},{"op":"click","target":{"role":"menu_item","label":"Disabled"}}]"#,
+            "TargetDisabled { id: 2 }, none",
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_of_the_page_before_does_not_slow_down_the_next_clicks() {
     let page = "<script>const again=location.search;fetch('/endless')</script><button onclick=\"again?document.getElementById('out').textContent='done':location='/?2'\">Next</button>";
     let page = page.replace("fetch('/endless')", "again||fetch('/endless')");

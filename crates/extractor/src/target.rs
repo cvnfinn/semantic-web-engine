@@ -885,6 +885,23 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
         // Never unclip CSS `clipped_zero` traps or extreme offscreen `-9999px` hiding traps.
         let is_offscreen_trap =
             raw[i].rect.x <= -5000.0 || raw[i].rect.y <= -5000.0 || raw[i].rect.x >= 500_000.0;
+        let is_sr_label_box = |b: &RawLayoutBox| {
+            b.tag == "label"
+                && b.for_attr.is_some()
+                && (b.style.clipped_zero
+                    || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5))
+                    || b.rect.right() + page.viewport.scroll_x_px <= -20.0)
+        };
+        let is_sr_listbox_box = |b: &RawLayoutBox| {
+            b.role_attr
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("listbox"))
+                && b.id_attr.is_some()
+                && (b.style.clipped_zero
+                    || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5))
+                    || b.rect.right() + page.viewport.scroll_x_px <= -20.0)
+        };
+        let mut inside_sr_listbox = is_sr_listbox_box(&raw[i]);
         let mut up = raw[i].parent;
         let mut scrolled = false;
         let mut steps = 0usize;
@@ -894,19 +911,13 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
             }
             steps += 1;
             up = raw[p].parent;
+            inside_sr_listbox |= is_sr_listbox_box(&raw[p]);
             let frame = raw[p].tag == "iframe";
             let mut x = raw[p].interactivity.scrollable_x || frame;
             let y = raw[p].interactivity.scrollable_y || frame;
             let (own, around) = (raw[i].rect, raw[p].rect);
-            let is_sr_label_box = |b: &RawLayoutBox| {
-                b.tag == "label"
-                    && b.for_attr.is_some()
-                    && (b.style.clipped_zero
-                        || (b.style.overflow_hidden && (b.rect.w <= 1.5 || b.rect.h <= 1.5))
-                        || b.rect.right() + page.viewport.scroll_x_px <= -20.0)
-            };
             let is_sr_label = is_sr_label_box(&raw[p]) || is_sr_label_box(&raw[i]);
-            if !(x || y || scrolled || is_sr_label)
+            if !(x || y || scrolled || is_sr_label || inside_sr_listbox)
                 && raw[p].style.overflow_hidden
                 && around.intersect(&own).is_none()
             {
@@ -919,7 +930,7 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
                 }
             }
             scrolled |= x || y;
-            if is_offscreen_trap || raw[i].style.clipped_zero {
+            if is_offscreen_trap || raw[i].style.clipped_zero || inside_sr_listbox {
                 continue;
             }
             // A box comes after the ones around it, so that one is already in its place.
@@ -938,6 +949,7 @@ fn without_scrolling(raw: &RawLayoutFrame) -> RawLayoutFrame {
         if (scrolled || raw[i].clip_rect == Some(Rect::default()))
             && !is_offscreen_trap
             && !raw[i].style.clipped_zero
+            && !inside_sr_listbox
         {
             boxes[i].clip_rect = None;
         }

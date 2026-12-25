@@ -727,6 +727,20 @@ impl SemanticExtractor {
             }
         }
 
+        // 3b. Detect visible virtualized listbox options paired with a screen-reader-collapsed
+        // `role="listbox"` referenced by an expanded combobox (`aria-expanded="true"` +
+        // `aria-controls`/`aria-owns`), e.g. `rc-select` / Ant Design v4-v6 virtualized `<Select>`.
+        let virtual_listbox = detect_virtualized_listbox_options(
+            raw,
+            &children_map,
+            &subtree_alive,
+            &label_suppressed,
+            &eff_opacity,
+            &clean_texts,
+            &frame_scope,
+            &self.config.hygiene,
+        );
+
         // 4. Identify higher-stacking opaque occluders (modals, overlays, cookie banners, sticky bars, body canvas).
         let vp_rect = raw.viewport.viewport_rect();
         let occluders =
@@ -789,7 +803,8 @@ impl SemanticExtractor {
             // Run exact 2D occlusion check against higher-stacking occluders.
             let analysis =
                 compute_occlusion(in_vp, i, b.style.stacking_order, &occluders, is_ancestor);
-            let is_interactive = classify_role(b).is_some_and(|r| r.is_interactive());
+            let is_interactive = virtual_listbox.menu_items.contains(&i)
+                || classify_role(b).is_some_and(|r| r.is_interactive());
             let blocked = analysis.covered_fraction >= self.config.occlusion_threshold
                 || (is_interactive && analysis.center_occluded);
 
@@ -921,9 +936,23 @@ impl SemanticExtractor {
             wrapping_label_map: &'a [Option<String>],
             has_wrapping_label: &'a [bool],
             consumed_label_nodes: &'a HashSet<usize>,
+            virtual_menu_items: &'a HashSet<usize>,
+            virtual_selected_items: &'a HashSet<usize>,
             registry: &'a mut NodeIdRegistry,
             config: &'a ExtractorConfig,
             out_nodes: &'a mut Vec<SemanticNode>,
+        }
+
+        fn role_for_box(
+            u: usize,
+            b: &RawLayoutBox,
+            virtual_menu_items: &HashSet<usize>,
+        ) -> Option<SemanticRole> {
+            if virtual_menu_items.contains(&u) {
+                Some(SemanticRole::MenuItem)
+            } else {
+                classify_role(b)
+            }
         }
 
         /// Emits the outermost nodes inside `u` whose role is `wanted`.
@@ -936,7 +965,10 @@ impl SemanticExtractor {
         ) {
             let children_map = ctx.children_map;
             for &c in &children_map[u] {
-                if ctx.kept[c] && classify_role(&ctx.raw.boxes[c]).is_some_and(wanted) {
+                if ctx.kept[c]
+                    && role_for_box(c, &ctx.raw.boxes[c], ctx.virtual_menu_items)
+                        .is_some_and(wanted)
+                {
                     emitted.extend(emit_subtree(c, parent_ir, ctx));
                 } else if ctx.traverse[c] {
                     emit_inner(c, parent_ir, wanted, ctx, emitted);
@@ -965,7 +997,7 @@ impl SemanticExtractor {
 
             // Note: even if a container itself has partial rect outside/occluded or display:contents,
             // some children (e.g., fixed/modal dialog) may be visible in viewport!
-            let role_opt = classify_role(b);
+            let role_opt = role_for_box(u, b, ctx.virtual_menu_items);
 
             // Handle `<label>` wrapping an input directly: absorb label text onto child control.
             if b.tag == "label" && b.for_attr.is_none() {
@@ -1092,7 +1124,8 @@ impl SemanticExtractor {
                             disabled: b.interactivity.disabled || b.aria_disabled,
                             checked: b.interactivity.checked.or(b.aria_checked),
                             expanded: b.aria_expanded,
-                            selected: b.interactivity.selected,
+                            selected: b.interactivity.selected
+                                || ctx.virtual_selected_items.contains(&u),
                             required: b.interactivity.required,
                             readonly: b.interactivity.readonly,
                             primary: is_primary,
@@ -1300,6 +1333,8 @@ impl SemanticExtractor {
                 wrapping_label_map: &wrapping_label_map,
                 has_wrapping_label: &has_wrapping_label,
                 consumed_label_nodes: &consumed_label_nodes,
+                virtual_menu_items: &virtual_listbox.menu_items,
+                virtual_selected_items: &virtual_listbox.selected_items,
                 registry: &mut self.registry,
                 config: &self.config,
                 out_nodes: &mut out_nodes,
@@ -1701,6 +1736,390 @@ fn collect_occluders(
         }
     }
     occluders
+}
+
+#[derive(Default)]
+struct VirtualListboxPromotion {
+    menu_items: HashSet<usize>,
+    selected_items: HashSet<usize>,
+}
+
+/// Detects visible virtualized listbox option items (e.g. `rc-select` / Ant Design v4–v6) that
+/// omit `role="option"` on their rendered `<div>` rows and instead pair a screen-reader-collapsed
+/// `role="listbox"` (`id` referenced by an expanded `combobox`'s `aria-controls`/`aria-owns`) with
+/// a visible sibling list of leaf clickable generic items.
+///
+/// Security invariant: hidden SR listbox text is used ONLY for structural correlation and boolean
+/// `selected` transfer; emitted `MenuItem` nodes and their labels always come strictly from
+/// visibly rendered, hygiene-passing DOM boxes.
+#[allow(clippy::too_many_arguments)]
+fn detect_virtualized_listbox_options(
+    raw: &RawLayoutFrame,
+    children_map: &[Vec<usize>],
+    subtree_alive: &[bool],
+    label_suppressed: &[bool],
+    eff_opacity: &[f32],
+    clean_texts: &[String],
+    frame_scope: &[(Option<usize>, u32)],
+    cfg: &HygieneConfig,
+) -> VirtualListboxPromotion {
+    let mut out = VirtualListboxPromotion::default();
+
+    // Fast path: skip all allocations when no visible combobox is expanded with aria-controls/owns.
+    let expanded_comboboxes: Vec<usize> = raw
+        .boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            (subtree_alive[i]
+                && b.aria_expanded == Some(true)
+                && b.aria_controls.is_some()
+                && b.role_attr
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("combobox")))
+            .then_some(i)
+        })
+        .collect();
+    if expanded_comboboxes.is_empty() {
+        return out;
+    }
+
+    let mut all_id_to_box: HashMap<((Option<usize>, u32), String), usize> = HashMap::new();
+    for (i, b) in raw.boxes.iter().enumerate() {
+        if let Some(ref id) = b.id_attr {
+            all_id_to_box
+                .entry((frame_scope[i], id.clone()))
+                .or_insert(i);
+        }
+    }
+
+    fn is_page_level_container(b: &RawLayoutBox) -> bool {
+        matches!(
+            b.tag.as_str(),
+            "body"
+                | "html"
+                | "#document"
+                | "main"
+                | "nav"
+                | "header"
+                | "footer"
+                | "aside"
+                | "article"
+                | "section"
+                | "form"
+                | "iframe"
+        ) || matches!(
+            b.role_attr
+                .as_deref()
+                .map(|r| r.to_ascii_lowercase())
+                .as_deref(),
+            Some("main" | "navigation" | "banner" | "contentinfo" | "complementary" | "form")
+        )
+    }
+
+    fn collect_raw_desc_text(
+        u: usize,
+        depth: usize,
+        raw: &RawLayoutFrame,
+        children_map: &[Vec<usize>],
+        parts: &mut Vec<String>,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let b = &raw.boxes[u];
+        if b.style.display == DisplayMode::None || b.aria_hidden {
+            return;
+        }
+        let t = normalize_ws(&sanitize_invisible_unicode(&b.text).0);
+        if !t.is_empty() {
+            parts.push(t);
+        }
+        for &c in &children_map[u] {
+            collect_raw_desc_text(c, depth + 1, raw, children_map, parts);
+        }
+    }
+
+    fn collect_sr_options(
+        u: usize,
+        depth: usize,
+        raw: &RawLayoutFrame,
+        children_map: &[Vec<usize>],
+        has_option: &mut bool,
+        option_keys: &mut HashSet<String>,
+        selected_keys: &mut HashSet<String>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let b = &raw.boxes[u];
+        if b.style.display == DisplayMode::None || b.aria_hidden {
+            return;
+        }
+        if b.role_attr
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("option"))
+        {
+            *has_option = true;
+            let mut keys = Vec::new();
+            for cand in [b.aria_label.as_deref(), b.ax_name.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let norm = normalize_ws(&sanitize_invisible_unicode(cand).0).to_lowercase();
+                if !norm.is_empty() {
+                    keys.push(norm);
+                }
+            }
+            let mut raw_parts = Vec::new();
+            collect_raw_desc_text(u, 0, raw, children_map, &mut raw_parts);
+            let raw_txt = normalize_ws(&raw_parts.join(" ")).to_lowercase();
+            if !raw_txt.is_empty() {
+                keys.push(raw_txt);
+            }
+            for k in keys {
+                if b.interactivity.selected {
+                    selected_keys.insert(k.clone());
+                }
+                option_keys.insert(k);
+            }
+            return;
+        }
+        for &c in &children_map[u] {
+            collect_sr_options(
+                c,
+                depth + 1,
+                raw,
+                children_map,
+                has_option,
+                option_keys,
+                selected_keys,
+            );
+        }
+    }
+
+    fn has_visible_explicit_option(
+        u: usize,
+        depth: usize,
+        raw: &RawLayoutFrame,
+        children_map: &[Vec<usize>],
+        subtree_alive: &[bool],
+    ) -> bool {
+        if depth > 12 || !subtree_alive[u] {
+            return false;
+        }
+        if raw.boxes[u]
+            .role_attr
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("option") || r.eq_ignore_ascii_case("menuitem"))
+        {
+            return true;
+        }
+        children_map[u]
+            .iter()
+            .any(|&c| has_visible_explicit_option(c, depth + 1, raw, children_map, subtree_alive))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_candidates(
+        u: usize,
+        depth: usize,
+        raw: &RawLayoutFrame,
+        children_map: &[Vec<usize>],
+        subtree_alive: &[bool],
+        label_suppressed: &[bool],
+        clean_texts: &[String],
+        candidates: &mut Vec<(usize, String)>,
+    ) -> bool {
+        if depth > 12 || !subtree_alive[u] {
+            return false;
+        }
+        let b = &raw.boxes[u];
+        let role = classify_role(b);
+        let is_interactive_control = role.is_some_and(|r| r.is_interactive());
+        let mut child_has_clickable = false;
+        for &c in &children_map[u] {
+            if collect_candidates(
+                c,
+                depth + 1,
+                raw,
+                children_map,
+                subtree_alive,
+                label_suppressed,
+                clean_texts,
+                candidates,
+            ) {
+                child_has_clickable = true;
+            }
+        }
+        if !child_has_clickable
+            && b.role_attr.is_none()
+            && role.is_none()
+            && !label_suppressed[u]
+            && b.style.display != DisplayMode::None
+            && !b.style.pointer_events_none
+            && b.rect.w.is_finite()
+            && b.rect.h.is_finite()
+            && b.rect.w >= 4.0
+            && b.rect.h >= 4.0
+            && b.interactivity.has_dom_click_listener
+        {
+            let vis_text = collect_visible_text(u, children_map, subtree_alive, clean_texts);
+            if !vis_text.is_empty() {
+                candidates.push((u, vis_text));
+            }
+        }
+        child_has_clickable || b.interactivity.has_dom_click_listener || is_interactive_control
+    }
+
+    let mut visited_listboxes: HashSet<usize> = HashSet::new();
+    for cb in expanded_comboboxes {
+        let Some(ref ids) = raw.boxes[cb].aria_controls else {
+            continue;
+        };
+        for ctrl_id in ids.split_whitespace() {
+            let Some(&lb) = all_id_to_box.get(&(frame_scope[cb], ctrl_id.to_string())) else {
+                continue;
+            };
+            if !visited_listboxes.insert(lb) || subtree_alive[lb] {
+                continue;
+            }
+            let lb_box = &raw.boxes[lb];
+            if !lb_box
+                .role_attr
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("listbox"))
+            {
+                continue;
+            }
+            let is_sr_collapsed = lb_box.style.display != DisplayMode::None
+                && lb_box.style.visibility == Visibility::Visible
+                && !lb_box.aria_hidden
+                && eff_opacity[lb] >= cfg.min_opacity
+                && (lb_box.style.clipped_zero
+                    || (lb_box.style.overflow_hidden
+                        && (lb_box.rect.w <= 1.5 || lb_box.rect.h <= 1.5))
+                    || lb_box.rect.right() + raw.viewport.scroll_x_px <= -20.0);
+            if !is_sr_collapsed {
+                continue;
+            }
+
+            let mut has_sr_option = false;
+            let mut sr_option_keys: HashSet<String> = HashSet::new();
+            let mut sr_selected_keys: HashSet<String> = HashSet::new();
+            for &c in &children_map[lb] {
+                collect_sr_options(
+                    c,
+                    1,
+                    raw,
+                    children_map,
+                    &mut has_sr_option,
+                    &mut sr_option_keys,
+                    &mut sr_selected_keys,
+                );
+            }
+            if !has_sr_option {
+                continue;
+            }
+
+            let mut lb_branch = lb;
+            let Some(mut popup_parent) = lb_box.parent else {
+                continue;
+            };
+            if children_map[popup_parent].len() == 1 {
+                if let Some(gp) = raw.boxes[popup_parent].parent {
+                    lb_branch = popup_parent;
+                    popup_parent = gp;
+                }
+            }
+            if !subtree_alive[popup_parent]
+                || frame_scope[popup_parent] != frame_scope[lb]
+                || is_page_level_container(&raw.boxes[popup_parent])
+            {
+                continue;
+            }
+
+            let siblings = &children_map[popup_parent];
+            let Some(lb_pos) = siblings.iter().position(|&c| c == lb_branch) else {
+                continue;
+            };
+
+            type SiblingScore = (usize, bool, usize);
+            type OptionCandidate = (usize, String);
+            let mut best_sibling: Option<(SiblingScore, Vec<OptionCandidate>)> = None;
+            for (sib_pos, &sib) in siblings.iter().enumerate() {
+                if sib == lb_branch || !subtree_alive[sib] {
+                    continue;
+                }
+                if has_visible_explicit_option(sib, 0, raw, children_map, subtree_alive) {
+                    continue;
+                }
+                let mut candidates = Vec::new();
+                collect_candidates(
+                    sib,
+                    0,
+                    raw,
+                    children_map,
+                    subtree_alive,
+                    label_suppressed,
+                    clean_texts,
+                    &mut candidates,
+                );
+                if candidates.is_empty() {
+                    continue;
+                }
+                let matched_sr = candidates
+                    .iter()
+                    .filter(|(u, vis)| {
+                        let vis_lc = vis.to_lowercase();
+                        let title_lc = raw.boxes[*u]
+                            .title_attr
+                            .as_deref()
+                            .map(|t| normalize_ws(&sanitize_invisible_unicode(t).0).to_lowercase());
+                        sr_option_keys.contains(&vis_lc)
+                            || title_lc
+                                .as_deref()
+                                .is_some_and(|t| sr_option_keys.contains(t))
+                            || sr_option_keys.iter().any(|k| {
+                                k.chars().count() >= 2
+                                    && (vis_lc.contains(k.as_str()) || k.contains(vis_lc.as_str()))
+                            })
+                    })
+                    .count();
+                let sib_rect = raw.boxes[sib].rect;
+                let is_adjacent = sib_pos.abs_diff(lb_pos) == 1
+                    && (sib_rect.x - lb_box.rect.x).abs() <= 32.0
+                    && (sib_rect.y - lb_box.rect.y).abs() <= 32.0;
+                if matched_sr == 0 && !is_adjacent {
+                    continue;
+                }
+                let score = (matched_sr, is_adjacent, candidates.len());
+                if best_sibling.as_ref().is_none_or(|(best, _)| score > *best) {
+                    best_sibling = Some((score, candidates));
+                }
+            }
+
+            if let Some((_, candidates)) = best_sibling {
+                for (u, vis) in candidates {
+                    out.menu_items.insert(u);
+                    let vis_lc = vis.to_lowercase();
+                    let title_lc = raw.boxes[u]
+                        .title_attr
+                        .as_deref()
+                        .map(|t| normalize_ws(&sanitize_invisible_unicode(t).0).to_lowercase());
+                    if sr_selected_keys.contains(&vis_lc)
+                        || title_lc
+                            .as_deref()
+                            .is_some_and(|t| sr_selected_keys.contains(t))
+                    {
+                        out.selected_items.insert(u);
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn classify_role(b: &RawLayoutBox) -> Option<SemanticRole> {
@@ -3842,6 +4261,597 @@ mod tests {
             !p_node.label.contains("4417") && !p_node.label.contains("44-17"),
             "percent-encoded and formatted-alnum secret leaked: {:?}",
             p_node.label
+        );
+    }
+
+    #[test]
+    fn promotes_virtualized_combobox_options_without_leaking_hidden_text() {
+        use backend_trait::{ComputedStyleSummary, InteractivitySignals};
+
+        let styled = |order: u32| ComputedStyleSummary {
+            stacking_order: order,
+            ..Default::default()
+        };
+        let clickable = InteractivitySignals {
+            has_click_listener: true,
+            has_dom_click_listener: true,
+            ..Default::default()
+        };
+
+        // Mirrors rc-select / Ant Design v6 virtualized <Select> popup:
+        // - Expanded combobox with aria-controls="sel_list"
+        // - Popup wrapper holding:
+        //   1. 0x0 overflow:hidden role="listbox" id="sel_list" with hidden role="option" children
+        //      (including a hidden prompt-injection option that must NEVER leak!)
+        //   2. Visible sibling virtualized list: scrollable holder (clickable ancestor),
+        //      group header (not clickable), 3 clickable option divs (1 selected, 1 disabled),
+        //      and an empty clickable scrollbar thumb.
+        //   3. Custom dropdown footer sibling with native <button>Add item</button>.
+        let boxes = vec![
+            // 0: body
+            RawLayoutBox {
+                key: RawNodeKey(1),
+                tag: "body".into(),
+                rect: Rect::new(0.0, 0.0, 1280.0, 900.0),
+                style: styled(1),
+                ..Default::default()
+            },
+            // 1: expanded combobox
+            RawLayoutBox {
+                key: RawNodeKey(2),
+                parent: Some(0),
+                tag: "input".into(),
+                role_attr: Some("combobox".into()),
+                aria_expanded: Some(true),
+                aria_controls: Some("sel_list".into()),
+                rect: Rect::new(40.0, 40.0, 160.0, 32.0),
+                style: styled(2),
+                interactivity: InteractivitySignals {
+                    is_focusable: true,
+                    is_focused: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            // 2: dropdown overlay (overflow:hidden like ant-select-dropdown)
+            RawLayoutBox {
+                key: RawNodeKey(3),
+                parent: Some(0),
+                tag: "div".into(),
+                rect: Rect::new(40.0, 76.0, 180.0, 200.0),
+                style: ComputedStyleSummary {
+                    overflow_hidden: true,
+                    clips_x: true,
+                    clips_y: true,
+                    stacking_order: 20,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            // 3: inner popup wrapper (common parent of hidden listbox + visible list + footer)
+            RawLayoutBox {
+                key: RawNodeKey(4),
+                parent: Some(2),
+                tag: "div".into(),
+                rect: Rect::new(44.0, 80.0, 172.0, 192.0),
+                style: styled(21),
+                ..Default::default()
+            },
+            // 4: hidden 0x0 screen-reader listbox
+            RawLayoutBox {
+                key: RawNodeKey(5),
+                parent: Some(3),
+                tag: "div".into(),
+                role_attr: Some("listbox".into()),
+                id_attr: Some("sel_list".into()),
+                rect: Rect::new(44.0, 80.0, 0.0, 0.0),
+                style: ComputedStyleSummary {
+                    overflow_hidden: true,
+                    clips_x: true,
+                    clips_y: true,
+                    stacking_order: 22,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            // 5: hidden SR option "Jack"
+            RawLayoutBox {
+                key: RawNodeKey(6),
+                parent: Some(4),
+                tag: "div".into(),
+                role_attr: Some("option".into()),
+                aria_label: Some("Jack".into()),
+                rect: Rect::new(44.0, 80.0, 0.0, 22.0),
+                style: styled(22),
+                ..Default::default()
+            },
+            // 6: hidden SR option "Lucy" (selected)
+            RawLayoutBox {
+                key: RawNodeKey(7),
+                parent: Some(4),
+                tag: "div".into(),
+                role_attr: Some("option".into()),
+                aria_label: Some("Lucy".into()),
+                rect: Rect::new(44.0, 102.0, 0.0, 22.0),
+                style: styled(22),
+                interactivity: InteractivitySignals {
+                    selected: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            // 7: hidden SR option whose text MUST NEVER leak into visible SemanticFrame!
+            RawLayoutBox {
+                key: RawNodeKey(8),
+                parent: Some(4),
+                tag: "div".into(),
+                role_attr: Some("option".into()),
+                aria_label: Some("HIDDEN_SR_SECRET_INJECT".into()),
+                rect: Rect::new(44.0, 124.0, 0.0, 22.0),
+                style: styled(22),
+                ..Default::default()
+            },
+            // 8: visible companion list sibling
+            RawLayoutBox {
+                key: RawNodeKey(9),
+                parent: Some(3),
+                tag: "div".into(),
+                rect: Rect::new(44.0, 80.0, 172.0, 150.0),
+                style: styled(23),
+                ..Default::default()
+            },
+            // 9: scrollable virtual-list holder (clickable ancestor -> MUST NOT be promoted!)
+            RawLayoutBox {
+                key: RawNodeKey(10),
+                parent: Some(8),
+                tag: "div".into(),
+                rect: Rect::new(44.0, 80.0, 164.0, 150.0),
+                style: styled(24),
+                interactivity: InteractivitySignals {
+                    scrollable_y: true,
+                    ..clickable.clone()
+                },
+                ..Default::default()
+            },
+            // 10: non-clickable optgroup header -> MUST stay Text, not MenuItem
+            RawLayoutBox {
+                key: RawNodeKey(11),
+                parent: Some(9),
+                tag: "div".into(),
+                rect: Rect::new(44.0, 80.0, 164.0, 28.0),
+                style: styled(25),
+                ..Default::default()
+            },
+            // 11: #text "Team"
+            RawLayoutBox {
+                key: RawNodeKey(12),
+                parent: Some(10),
+                tag: "#text".into(),
+                text: "Team".into(),
+                rect: Rect::new(52.0, 84.0, 40.0, 18.0),
+                style: styled(25),
+                ..Default::default()
+            },
+            // 12: visible option "Jack" (outer clickable div)
+            RawLayoutBox {
+                key: RawNodeKey(13),
+                parent: Some(9),
+                tag: "div".into(),
+                title_attr: Some("Jack".into()),
+                rect: Rect::new(44.0, 108.0, 164.0, 32.0),
+                style: ComputedStyleSummary {
+                    cursor_pointer: true,
+                    stacking_order: 26,
+                    ..Default::default()
+                },
+                interactivity: clickable.clone(),
+                ..Default::default()
+            },
+            // 13: inner content wrapper with inherited cursor:pointer (NOT DOM clickable)
+            RawLayoutBox {
+                key: RawNodeKey(14),
+                parent: Some(12),
+                tag: "div".into(),
+                rect: Rect::new(56.0, 113.0, 140.0, 22.0),
+                style: ComputedStyleSummary {
+                    cursor_pointer: true,
+                    stacking_order: 26,
+                    ..Default::default()
+                },
+                interactivity: InteractivitySignals {
+                    has_click_listener: true,
+                    has_dom_click_listener: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            // 14: #text "Jack"
+            RawLayoutBox {
+                key: RawNodeKey(15),
+                parent: Some(13),
+                tag: "#text".into(),
+                text: "Jack".into(),
+                rect: Rect::new(56.0, 113.0, 30.0, 22.0),
+                style: styled(26),
+                ..Default::default()
+            },
+            // 15: visible option "Lucy" (should inherit [selected] from hidden SR option!)
+            RawLayoutBox {
+                key: RawNodeKey(16),
+                parent: Some(9),
+                tag: "div".into(),
+                title_attr: Some("Lucy".into()),
+                rect: Rect::new(44.0, 140.0, 164.0, 32.0),
+                style: ComputedStyleSummary {
+                    cursor_pointer: true,
+                    stacking_order: 27,
+                    ..Default::default()
+                },
+                interactivity: clickable.clone(),
+                ..Default::default()
+            },
+            // 16: #text "Lucy"
+            RawLayoutBox {
+                key: RawNodeKey(17),
+                parent: Some(15),
+                tag: "#text".into(),
+                text: "Lucy".into(),
+                rect: Rect::new(56.0, 145.0, 32.0, 22.0),
+                style: styled(27),
+                ..Default::default()
+            },
+            // 17: visible disabled option "Disabled"
+            RawLayoutBox {
+                key: RawNodeKey(18),
+                parent: Some(9),
+                tag: "div".into(),
+                aria_disabled: true,
+                title_attr: Some("Disabled".into()),
+                rect: Rect::new(44.0, 172.0, 164.0, 32.0),
+                style: styled(28),
+                interactivity: InteractivitySignals {
+                    disabled: true,
+                    ..clickable.clone()
+                },
+                ..Default::default()
+            },
+            // 18: #text "Disabled"
+            RawLayoutBox {
+                key: RawNodeKey(19),
+                parent: Some(17),
+                tag: "#text".into(),
+                text: "Disabled".into(),
+                rect: Rect::new(56.0, 177.0, 56.0, 22.0),
+                style: styled(28),
+                ..Default::default()
+            },
+            // 19: empty clickable scrollbar thumb -> MUST NOT be promoted!
+            RawLayoutBox {
+                key: RawNodeKey(20),
+                parent: Some(8),
+                tag: "div".into(),
+                rect: Rect::new(208.0, 80.0, 8.0, 40.0),
+                style: styled(29),
+                interactivity: clickable.clone(),
+                ..Default::default()
+            },
+            // 20: custom dropdown footer sibling with native <button>
+            RawLayoutBox {
+                key: RawNodeKey(21),
+                parent: Some(3),
+                tag: "div".into(),
+                rect: Rect::new(44.0, 232.0, 172.0, 36.0),
+                style: styled(30),
+                ..Default::default()
+            },
+            // 21: native footer button -> MUST remain Button, not MenuItem
+            RawLayoutBox {
+                key: RawNodeKey(22),
+                parent: Some(20),
+                tag: "button".into(),
+                rect: Rect::new(48.0, 236.0, 100.0, 28.0),
+                style: styled(31),
+                interactivity: clickable,
+                ..Default::default()
+            },
+            // 22: #text "Add item"
+            RawLayoutBox {
+                key: RawNodeKey(23),
+                parent: Some(21),
+                tag: "#text".into(),
+                text: "Add item".into(),
+                rect: Rect::new(56.0, 240.0, 64.0, 20.0),
+                style: styled(31),
+                ..Default::default()
+            },
+        ];
+
+        let raw = base_frame(boxes);
+        let mut ex = SemanticExtractor::default();
+        let frame = ex.extract(&raw, 1);
+
+        // Hidden SR option must NEVER leak.
+        assert!(
+            !frame
+                .nodes
+                .iter()
+                .any(|n| n.label.contains("HIDDEN_SR_SECRET")),
+            "hidden SR listbox text leaked into SemanticFrame"
+        );
+
+        let jack = frame.node_by_key(13).expect("Jack promoted");
+        assert_eq!(jack.role, SemanticRole::MenuItem);
+        assert_eq!(jack.label, "Jack");
+        assert!(jack.handle.is_some());
+        assert!(!jack.state.selected && !jack.state.disabled);
+
+        let lucy = frame.node_by_key(16).expect("Lucy promoted");
+        assert_eq!(lucy.role, SemanticRole::MenuItem);
+        assert_eq!(lucy.label, "Lucy");
+        assert!(lucy.state.selected, "Lucy must inherit selected state");
+
+        let disabled = frame.node_by_key(18).expect("Disabled promoted");
+        assert_eq!(disabled.role, SemanticRole::MenuItem);
+        assert_eq!(disabled.label, "Disabled");
+        assert!(disabled.state.disabled);
+
+        // Scroll holder, scrollbar thumb, and optgroup header must NOT become MenuItems.
+        assert!(frame.node_by_key(10).is_none());
+        assert!(frame.node_by_key(20).is_none());
+        assert!(
+            frame
+                .nodes
+                .iter()
+                .any(|n| n.role == SemanticRole::Text && n.label == "Team"),
+            "non-clickable group header must remain plain Text"
+        );
+        let footer_btn = frame.node_by_key(22).expect("footer button kept");
+        assert_eq!(footer_btn.role, SemanticRole::Button);
+        assert_eq!(footer_btn.label, "Add item");
+
+        // Whole-page target search (`without_scrolling`) must find "Jack" as MenuItem!
+        let found = ex.find_target(
+            &raw,
+            &Target {
+                role: TargetRole::MenuItem,
+                label: "Jack".into(),
+                row: None,
+                under: None,
+            },
+            false,
+        );
+        assert_eq!(found.matches, vec![RawNodeKey(13)]);
+    }
+
+    #[test]
+    fn rejects_virtualized_listbox_injection_and_collapsed_popups() {
+        use backend_trait::{ComputedStyleSummary, InteractivitySignals};
+
+        let styled = |order: u32| ComputedStyleSummary {
+            stacking_order: order,
+            ..Default::default()
+        };
+        let clickable = InteractivitySignals {
+            has_click_listener: true,
+            has_dom_click_listener: true,
+            ..Default::default()
+        };
+
+        // Case 1: Collapsed combobox (aria-expanded=false) MUST NOT promote clickable divs.
+        // Case 2: Hidden 0x0 listbox placed directly inside <body> MUST NOT hijack page divs.
+        // Case 3: Camouflaged clickable div inside an expanded popup MUST be stripped, never promoted.
+        let boxes = vec![
+            // 0: body
+            RawLayoutBox {
+                key: RawNodeKey(1),
+                tag: "body".into(),
+                rect: Rect::new(0.0, 0.0, 1280.0, 900.0),
+                style: styled(1),
+                ..Default::default()
+            },
+            // 1: collapsed combobox pointing to #collapsed_list
+            RawLayoutBox {
+                key: RawNodeKey(2),
+                parent: Some(0),
+                tag: "input".into(),
+                role_attr: Some("combobox".into()),
+                aria_expanded: Some(false),
+                aria_controls: Some("collapsed_list".into()),
+                rect: Rect::new(20.0, 20.0, 160.0, 32.0),
+                style: styled(2),
+                ..Default::default()
+            },
+            // 2: wrapper for collapsed popup
+            RawLayoutBox {
+                key: RawNodeKey(3),
+                parent: Some(0),
+                tag: "div".into(),
+                rect: Rect::new(20.0, 60.0, 160.0, 40.0),
+                style: styled(3),
+                ..Default::default()
+            },
+            // 3: hidden listbox #collapsed_list
+            RawLayoutBox {
+                key: RawNodeKey(4),
+                parent: Some(2),
+                tag: "div".into(),
+                role_attr: Some("listbox".into()),
+                id_attr: Some("collapsed_list".into()),
+                rect: Rect::new(20.0, 60.0, 0.0, 0.0),
+                style: ComputedStyleSummary {
+                    overflow_hidden: true,
+                    stacking_order: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            // 4: option in #collapsed_list
+            RawLayoutBox {
+                key: RawNodeKey(5),
+                parent: Some(3),
+                tag: "div".into(),
+                role_attr: Some("option".into()),
+                aria_label: Some("Stale".into()),
+                rect: Rect::new(20.0, 60.0, 0.0, 20.0),
+                style: styled(4),
+                ..Default::default()
+            },
+            // 5: sibling clickable div in collapsed popup -> must NOT become MenuItem
+            RawLayoutBox {
+                key: RawNodeKey(6),
+                parent: Some(2),
+                tag: "div".into(),
+                rect: Rect::new(20.0, 60.0, 160.0, 32.0),
+                style: styled(5),
+                interactivity: clickable.clone(),
+                ..Default::default()
+            },
+            RawLayoutBox {
+                key: RawNodeKey(7),
+                parent: Some(5),
+                tag: "#text".into(),
+                text: "Stale".into(),
+                rect: Rect::new(24.0, 64.0, 50.0, 20.0),
+                style: styled(5),
+                ..Default::default()
+            },
+            // 7: expanded combobox pointing to a 0x0 listbox directly under <body>
+            RawLayoutBox {
+                key: RawNodeKey(8),
+                parent: Some(0),
+                tag: "input".into(),
+                role_attr: Some("combobox".into()),
+                aria_expanded: Some(true),
+                aria_controls: Some("body_list camo_list".into()),
+                rect: Rect::new(240.0, 20.0, 160.0, 32.0),
+                style: styled(6),
+                ..Default::default()
+            },
+            // 8: 0x0 listbox directly inside <body> -> page-level parent MUST be rejected!
+            RawLayoutBox {
+                key: RawNodeKey(9),
+                parent: Some(0),
+                tag: "div".into(),
+                role_attr: Some("listbox".into()),
+                id_attr: Some("body_list".into()),
+                rect: Rect::new(240.0, 60.0, 0.0, 0.0),
+                style: ComputedStyleSummary {
+                    overflow_hidden: true,
+                    stacking_order: 7,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            RawLayoutBox {
+                key: RawNodeKey(10),
+                parent: Some(8),
+                tag: "div".into(),
+                role_attr: Some("option".into()),
+                aria_label: Some("BodyCard".into()),
+                rect: Rect::new(240.0, 60.0, 0.0, 20.0),
+                style: styled(7),
+                ..Default::default()
+            },
+            // 10: unrelated page div directly inside <body>
+            RawLayoutBox {
+                key: RawNodeKey(11),
+                parent: Some(0),
+                tag: "div".into(),
+                rect: Rect::new(240.0, 60.0, 160.0, 32.0),
+                style: styled(8),
+                interactivity: clickable.clone(),
+                ..Default::default()
+            },
+            RawLayoutBox {
+                key: RawNodeKey(12),
+                parent: Some(10),
+                tag: "#text".into(),
+                text: "BodyCard".into(),
+                rect: Rect::new(244.0, 64.0, 70.0, 20.0),
+                style: styled(8),
+                ..Default::default()
+            },
+            // 12: expanded popup wrapper with camouflaged (white-on-white) clickable option trap
+            RawLayoutBox {
+                key: RawNodeKey(13),
+                parent: Some(0),
+                tag: "div".into(),
+                rect: Rect::new(440.0, 60.0, 160.0, 40.0),
+                style: styled(9),
+                ..Default::default()
+            },
+            RawLayoutBox {
+                key: RawNodeKey(14),
+                parent: Some(12),
+                tag: "div".into(),
+                role_attr: Some("listbox".into()),
+                id_attr: Some("camo_list".into()),
+                rect: Rect::new(440.0, 60.0, 0.0, 0.0),
+                style: ComputedStyleSummary {
+                    overflow_hidden: true,
+                    stacking_order: 10,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            RawLayoutBox {
+                key: RawNodeKey(15),
+                parent: Some(13),
+                tag: "div".into(),
+                role_attr: Some("option".into()),
+                aria_label: Some("CamoTrap".into()),
+                rect: Rect::new(440.0, 60.0, 0.0, 20.0),
+                style: styled(10),
+                ..Default::default()
+            },
+            // 15: camouflaged clickable option -> text fails contrast hygiene, must NOT promote
+            RawLayoutBox {
+                key: RawNodeKey(16),
+                parent: Some(12),
+                tag: "div".into(),
+                title_attr: Some("CamoTrap".into()),
+                rect: Rect::new(440.0, 60.0, 160.0, 32.0),
+                style: ComputedStyleSummary {
+                    color: Rgba::WHITE,
+                    background_color: Rgba::WHITE,
+                    stacking_order: 11,
+                    ..Default::default()
+                },
+                interactivity: clickable,
+                ..Default::default()
+            },
+            RawLayoutBox {
+                key: RawNodeKey(17),
+                parent: Some(15),
+                tag: "#text".into(),
+                text: "CamoTrap".into(),
+                rect: Rect::new(444.0, 64.0, 80.0, 20.0),
+                style: ComputedStyleSummary {
+                    color: Rgba::WHITE,
+                    background_color: Rgba::WHITE,
+                    stacking_order: 11,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let raw = base_frame(boxes);
+        let mut ex = SemanticExtractor::default();
+        let frame = ex.extract(&raw, 1);
+
+        assert!(
+            !frame.nodes.iter().any(|n| n.role == SemanticRole::MenuItem),
+            "no MenuItem should be promoted for collapsed, body-scoped, or camouflaged traps: {:?}",
+            frame
+                .nodes
+                .iter()
+                .filter(|n| n.role == SemanticRole::MenuItem)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !frame.nodes.iter().any(|n| n.label.contains("CamoTrap")),
+            "camouflaged option text must never leak"
         );
     }
 }

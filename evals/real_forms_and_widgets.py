@@ -297,7 +297,7 @@ def run_widgets(client: SweClient) -> dict[str, Any]:
     }
     client.close_tab(t)
 
-    # 5. Ant Design v6 Select
+    # 5. Ant Design v6 Select (virtualized popup with SR-collapsed role=listbox + clickable option divs)
     t = client.open_tab("https://ant.design/components/select")["tab_id"]
     time.sleep(2.0)
     s0 = client.snapshot(t)["shorthand"]
@@ -307,11 +307,15 @@ def run_widgets(client: SweClient) -> dict[str, Any]:
         time.sleep(0.5)
         r2 = client.act(t, [{"op": "click", "target": {"role": "menu_item", "label": "Jack"}}])
         time.sleep(0.4)
+        sh = client.snapshot(t)["shorthand"]
+        readback_ok = any(
+            f"#{m.group(1)} sel " in ln and '"Jack"' in ln for ln in sh.splitlines()
+        )
         out["antd_v6_select"] = {
-            "passed": r1.get("halt") is None and r2.get("halt") is None,
+            "passed": r1.get("halt") is None and r2.get("halt") is None and readback_ok,
             "open_halt": r1.get("halt"),
             "pick_halt": r2.get("halt"),
-            "note": "AntD v6 virtualized Select puts role=option on a hidden screen-reader list while visible popup divs carry only aria-disabled and CSS classes",
+            "readback_ok": readback_ok,
         }
     else:
         out["antd_v6_select"] = {"passed": False, "err": "no select handle found"}

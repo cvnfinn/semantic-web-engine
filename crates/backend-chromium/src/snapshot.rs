@@ -998,6 +998,12 @@ fn emit_document(
             .get("aria-disabled")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let aria_labelledby = attrs.get("aria-labelledby").cloned();
+        let aria_controls = match (attrs.get("aria-controls"), attrs.get("aria-owns")) {
+            (Some(c), Some(o)) if c != o => Some(format!("{c} {o}")),
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(o)) => Some(o.clone()),
+            (None, None) => None,
+        };
         let mut role_attr = attrs.get("role").cloned();
         let aria_label = attrs.get("aria-label").cloned();
         let mut ax_name: Option<String> = None;
@@ -1064,6 +1070,7 @@ fn emit_document(
             None
         };
 
+        let has_dom_click = walk.is_clickable.contains(&u) || attrs.contains_key("onclick");
         let mut interactivity = InteractivitySignals {
             is_focusable: attrs.contains_key("tabindex")
                 || matches!(
@@ -1071,9 +1078,8 @@ fn emit_document(
                     "a" | "button" | "input" | "select" | "textarea"
                 ),
             is_focused: false,
-            has_click_listener: walk.is_clickable.contains(&u)
-                || attrs.contains_key("onclick")
-                || style.cursor_pointer,
+            has_click_listener: has_dom_click || style.cursor_pointer,
+            has_dom_click_listener: has_dom_click,
             has_input_listener: matches!(tag.as_str(), "input" | "textarea" | "select")
                 || attrs.contains_key("oninput")
                 || attrs.contains_key("onchange"),
@@ -1219,6 +1225,7 @@ fn emit_document(
             aria_label,
             ax_name,
             aria_labelledby,
+            aria_controls,
             aria_hidden,
             aria_modal,
             aria_expanded,

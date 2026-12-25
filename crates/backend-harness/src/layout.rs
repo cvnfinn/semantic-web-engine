@@ -536,6 +536,12 @@ pub fn compute_layout_frame(
             aria_label: node.attrs.get("aria-label").cloned(),
             ax_name: None,
             aria_labelledby: node.attrs.get("aria-labelledby").cloned(),
+            aria_controls: match (node.attrs.get("aria-controls"), node.attrs.get("aria-owns")) {
+                (Some(c), Some(o)) if c != o => Some(format!("{c} {o}")),
+                (Some(c), _) => Some(c.clone()),
+                (None, Some(o)) => Some(o.clone()),
+                (None, None) => None,
+            },
             aria_hidden: node
                 .attrs
                 .get("aria-hidden")
@@ -624,6 +630,8 @@ pub fn compute_layout_frame(
                 is_focusable,
                 is_focused: node.focused,
                 has_click_listener: has_click,
+                has_dom_click_listener: node.attrs.contains_key("onclick")
+                    || node.attrs.contains_key("data-onclick"),
                 has_input_listener: matches!(node.tag.as_str(), "input" | "textarea" | "select")
                     || node.attrs.contains_key("data-oninput"),
                 disabled: node.attrs.contains_key("disabled"),

@@ -114,6 +114,10 @@ pub struct InteractivitySignals {
     pub is_focusable: bool,
     pub is_focused: bool,
     pub has_click_listener: bool,
+    /// True when the element itself has a direct DOM click handler (`DOMSnapshot.nodes.isClickable`
+    /// or inline `onclick`), distinct from inherited CSS `cursor: pointer`.
+    #[serde(default)]
+    pub has_dom_click_listener: bool,
     pub has_input_listener: bool,
     pub disabled: bool,
     pub readonly: bool,
@@ -136,6 +140,9 @@ pub struct RawLayoutBox {
     pub aria_label: Option<String>,
     pub ax_name: Option<String>,
     pub aria_labelledby: Option<String>,
+    /// Space-separated element IDs from `aria-controls` / `aria-owns`.
+    #[serde(default)]
+    pub aria_controls: Option<String>,
     pub aria_hidden: bool,
     pub aria_modal: bool,
     pub aria_expanded: Option<bool>,
@@ -185,6 +192,7 @@ impl Default for RawLayoutBox {
             aria_label: None,
             ax_name: None,
             aria_labelledby: None,
+            aria_controls: None,
             aria_hidden: false,
             aria_modal: false,
             aria_expanded: None,
